@@ -94,6 +94,7 @@ if(NOT WIN32)
         ../drv_leia/leia_lift_depth.c
         ../drv_leia/leia_lift_depth.h)
     file(STRINGS "${NEURD_SDK_ROOT}/include/NeurD.h" _lc_cpu_ex REGEX "NeurD_convert_stream_cpu_ex[ ]*[(]")
+    file(STRINGS "${NEURD_SDK_ROOT}/include/NeurD.h" _lc_vk REGEX "NeurD_convert_stream_vk_ex[ ]*[(]")
     function(leia_conv_configure_posix tgt)
         target_include_directories(${tgt} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
@@ -106,6 +107,10 @@ if(NOT WIN32)
         if(_lc_cpu_ex)
             target_compile_definitions(${tgt} PRIVATE DXR_LEIA_NEURD_HAS_CPU_EX)
         endif()
+        if(_lc_vk AND _lc_cpu_ex)
+            # The runtime's POSIX GPU lane: OPAQUE_FD in, OPAQUE_FD views out.
+            target_compile_definitions(${tgt} PRIVATE DXR_LEIA_NEURD_HAS_VK)
+        endif()
         set_target_properties(${tgt} PROPERTIES
             CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
             POSITION_INDEPENDENT_CODE ON)
@@ -115,6 +120,9 @@ if(NOT WIN32)
         set(_lc_cpu_ex_note "NeurD_convert_stream_cpu_ex: look-around + float depth")
     else()
         set(_lc_cpu_ex_note "headers predate NeurD_convert_stream_cpu_ex (< 0.5.0): fixed pair only")
+    endif()
+    if(_lc_vk AND _lc_cpu_ex)
+        set(_lc_cpu_ex_note "${_lc_cpu_ex_note}; NeurD_convert_stream_vk_ex: GPU lane (OPAQUE_FD)")
     endif()
     message(STATUS "Leia conversion provider: building DisplayXR-LeiaConversion.so (CPU transport; NeurD "
                    "headers at ${NEURD_SDK_ROOT}; ${_lc_cpu_ex_note})")

@@ -65,10 +65,14 @@
 #include "util/u_logging.h"
 
 #include <atomic>
+#include <cstdarg>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
+#include <unistd.h>
 #include <new>
 #include <vector>
 
@@ -230,6 +234,18 @@ struct leia_conv
 #ifdef LEIA_CONV_CPU_TRANSPORT
 	bool cpu_up = false;      //!< [S] only: warm() succeeded (no device to own)
 	std::vector<uint8_t> bgr; //!< [S] only: the packed BGR8 input NeurD reads
+	//! [S] only: per-stage timing of lc_stream_convert, logged every TimingLog seconds.
+	struct conv_timing
+	{
+		uint64_t stream = ~0ull;
+		uint64_t window_start_ns = 0;
+		uint64_t last_end_ns = 0;
+		uint32_t frames = 0, failed = 0;
+		uint32_t in_w = 0, in_h = 0, in_fmt = 0, out_w = 0, out_h = 0;
+		uint64_t gap_ns = 0, gap_max_ns = 0;
+		uint64_t pack_ns = 0, neurd_ns = 0, neurd_max_ns = 0, write_ns = 0, total_ns = 0;
+	} tm;
+	int64_t timing_period_s = -1; //!< -1 = setting not read yet; 0 = off
 #else
 	struct leia_conv_d3d11 *dx = nullptr;   //!< [S] only
 #endif
@@ -349,6 +365,18 @@ views_have_depth(const struct snapshot &s)
 #endif
 }
 
+//! POSIX: the loaded NeurD converts the runtime's GPU-lane images (OPAQUE_FD).
+bool
+views_vk(const struct snapshot &s)
+{
+#ifdef DXR_LEIA_NEURD_HAS_VK
+	return s.activated && s.status.module_status == LEIA_LIFT_MODULE_READY && s.status.vk_interop;
+#else
+	(void)s;
+	return false;
+#endif
+}
+
 bool
 views_offaxis(const struct snapshot &s)
 {
@@ -409,8 +437,13 @@ fill_cap(const struct snapshot &s, uint32_t index, struct xrt_conv_capability *c
 	c->lanes = XRT_CONV_LANE_STREAM;
 	c->input_kinds = XRT_CONV_INPUT_MONO;
 #ifdef LEIA_CONV_CPU_TRANSPORT
-	// Host memory only; the runtime copies GPU images to host memory for this lane.
+	// Host memory; plus, once the loaded NeurD has _vk (after warm: the describe
+	// moves), the runtime's POSIX GPU lane -- OPAQUE_FD, linear, finished at
+	// hand-over both ways -- so frames never leave the GPU.
 	c->import_memory_kinds = XRT_CONV_MEM_CPU;
+	if (c->task == XRT_CONV_TASK_VIEWS_MONO && views_vk(s)) {
+		c->import_memory_kinds |= XRT_CONV_MEM_VK_OPAQUE_FD;
+	}
 	c->import_sync_kinds = 1u << XRT_CONV_SYNC_NONE;
 #else
 	c->import_memory_kinds = XRT_CONV_MEM_CPU | XRT_CONV_MEM_WIN32_NT_HANDLE;
@@ -493,6 +526,7 @@ describe_key_of(const struct snapshot &s)
 	auto mix = [&k](uint64_t v) { k = (k ^ v) * 1099511628211ull; };
 	mix(views_have_depth(s) ? 1u : 0u);
 	mix(views_offaxis(s) ? 1u : 0u);
+	mix(views_vk(s) ? 1u : 0u);
 	mix(views_own_autoconv(s) ? 1u : 0u);
 	mix(metric_depth(s) ? 1u : 0u);
 	mix(s.licence_class);
@@ -951,6 +985,143 @@ lc_stream_get_output_desc(struct xrt_conversion_plugin_instance *inst,
  * as on the Windows arm (its leia_lift_neurd_convert), so the module builds the
  * same camera. Sync is NONE both ways: the targets are complete on return.
  */
+uint64_t
+tm_now_ns()
+{
+	return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+//! TimingLog setting: seconds between timing lines (default 5, 0 = off).
+int64_t
+timing_period_s(leia_conv *d)
+{
+	if (d->timing_period_s < 0) {
+		char v[16] = {};
+		d->timing_period_s = 5;
+		if (host_setting("TimingLog", v, sizeof(v))) {
+			char *end = nullptr;
+			const long n = strtol(v, &end, 10);
+			if (end != v && n >= 0 && n <= 3600) {
+				d->timing_period_s = n;
+			}
+		}
+	}
+	return d->timing_period_s;
+}
+
+/*!
+ * One frame's stage times into the window; logs and restarts the window once it
+ * spans the TimingLog period. gap = from the end of the previous convert of the
+ * stream to the start of this one: time spent outside the provider (the runtime's
+ * readback, IPC, waiting for a new frame).
+ */
+void
+timing_record(leia_conv *d,
+              uint64_t stream,
+              const struct xrt_conv_image &img,
+              uint32_t out_w,
+              uint32_t out_h,
+              bool ok,
+              uint64_t t_start,
+              uint64_t t_packed,
+              uint64_t t_converted,
+              uint64_t t_end)
+{
+	const int64_t period = timing_period_s(d);
+	if (period == 0) {
+		return;
+	}
+	auto &t = d->tm;
+	if (t.stream != stream) {
+		t = {};
+		t.stream = stream;
+		t.window_start_ns = t_start;
+	}
+	if (t.last_end_ns != 0) {
+		const uint64_t gap = t_start - t.last_end_ns;
+		t.gap_ns += gap;
+		t.gap_max_ns = std::max(t.gap_max_ns, gap);
+	}
+	t.last_end_ns = t_end;
+	t.in_w = img.width;
+	t.in_h = img.height;
+	t.in_fmt = img.format;
+	if (!ok) {
+		t.failed++;
+	} else {
+		t.frames++;
+		t.out_w = out_w;
+		t.out_h = out_h;
+		t.pack_ns += t_packed - t_start;
+		const uint64_t nd = t_converted - t_packed;
+		t.neurd_ns += nd;
+		t.neurd_max_ns = std::max(t.neurd_max_ns, nd);
+		t.write_ns += t_end - t_converted;
+		t.total_ns += t_end - t_start;
+	}
+	const uint64_t span = t_end - t.window_start_ns;
+	if (span < (uint64_t)period * 1000000000ull) {
+		return;
+	}
+	const double n = t.frames > 0 ? (double)t.frames : 1.0;
+	const double calls = (double)(t.frames + t.failed);
+	const double ms = 1e-6;
+	U_LOG_W("Leia conversion: timing stream %llu %.1f fps (%u ok, %u failed in %.1f s) in %ux%u fmt %u -> %ux%u | "
+	        "per frame ms: pack %.2f, neurd %.2f (max %.2f), write %.2f, provider %.2f | outside provider %.2f "
+	        "(max %.2f)",
+	        (unsigned long long)stream, (double)t.frames / ((double)span * 1e-9), t.frames, t.failed,
+	        (double)span * 1e-9, t.in_w, t.in_h, t.in_fmt, t.out_w, t.out_h, (double)t.pack_ns * ms / n,
+	        (double)t.neurd_ns * ms / n, (double)t.neurd_max_ns * ms, (double)t.write_ns * ms / n,
+	        (double)t.total_ns * ms / n, calls > 1 ? (double)t.gap_ns * ms / (calls - 1) : 0.0,
+	        (double)t.gap_max_ns * ms);
+	// The host's log sink never reaches this provider (it exports only
+	// xrtConversionPluginNegotiate, so the host's dlsym of u_log_set_sink fails and
+	// U_LOG goes to the host's stderr): also append the line to a file of our own,
+	// $XDG_STATE_HOME/displayxr/leia-conversion-timing.log.
+	{
+		static FILE *f = nullptr;
+		static bool tried = false;
+		if (!tried) {
+			tried = true;
+			const char *xdg = getenv("XDG_STATE_HOME");
+			const char *home = getenv("HOME");
+			char path[512];
+			if (xdg != nullptr && xdg[0] != '\0') {
+				snprintf(path, sizeof(path), "%s/displayxr/leia-conversion-timing.log", xdg);
+			} else if (home != nullptr) {
+				snprintf(path, sizeof(path), "%s/.local/state/displayxr/leia-conversion-timing.log", home);
+			} else {
+				path[0] = '\0';
+			}
+			f = path[0] != '\0' ? fopen(path, "a") : nullptr;
+		}
+		if (f != nullptr) {
+			const time_t now = time(nullptr);
+			struct tm lt;
+			localtime_r(&now, &lt);
+			char ts[32];
+			strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &lt);
+			fprintf(f,
+			        "%s pid %d stream %llu %.1f fps (%u ok, %u failed in %.1f s) in %ux%u fmt %u -> %ux%u | per "
+			        "frame ms: pack %.2f, neurd %.2f (max %.2f), write %.2f, provider %.2f | outside provider "
+			        "%.2f (max %.2f)\n",
+			        ts, (int)getpid(), (unsigned long long)stream, (double)t.frames / ((double)span * 1e-9),
+			        t.frames, t.failed, (double)span * 1e-9, t.in_w, t.in_h, t.in_fmt, t.out_w, t.out_h,
+			        (double)t.pack_ns * ms / n, (double)t.neurd_ns * ms / n, (double)t.neurd_max_ns * ms,
+			        (double)t.write_ns * ms / n, (double)t.total_ns * ms / n,
+			        calls > 1 ? (double)t.gap_ns * ms / (calls - 1) : 0.0, (double)t.gap_max_ns * ms);
+			fflush(f);
+		}
+	}
+	const uint64_t keep_end = t.last_end_ns;
+	t = {};
+	t.stream = stream;
+	t.window_start_ns = t_end;
+	t.last_end_ns = keep_end;
+}
+
 xrt_result_t
 lc_stream_convert(struct xrt_conversion_plugin_instance *inst,
                   uint64_t stream,
@@ -970,8 +1141,20 @@ lc_stream_convert(struct xrt_conversion_plugin_instance *inst,
 	}
 	out->written = 0;
 	const struct xrt_conv_image &img = in->images[0];
-	if (img.memory_kind != XRT_CONV_MEM_CPU || img.cpu_ptr == nullptr || img.width == 0 || img.height == 0) {
-		LIFT_LOG_ONCE("Leia conversion: input memory kind 0x%x not importable (host memory only on this arm)",
+	// The runtime's POSIX GPU lane: input and views target both OPAQUE_FD.
+	const bool gpu = img.memory_kind == XRT_CONV_MEM_VK_OPAQUE_FD;
+	if (gpu) {
+		const struct xrt_conv_image &t = out->views;
+		const bool rgba = img.format == XRT_CONV_FMT_RGBA8_UNORM || img.format == XRT_CONV_FMT_RGBA8_SRGB;
+		if (t.memory_kind != XRT_CONV_MEM_VK_OPAQUE_FD || !rgba || img.row_stride == 0 || t.row_stride == 0 ||
+		    t.array_layer != 0 || img.width == 0 || img.height == 0) {
+			LIFT_LOG_ONCE("Leia conversion: GPU input (format %u, stride %u) with views target kind 0x%x "
+			              "(format %u, stride %u) not convertible (RGBA8 OPAQUE_FD both ways)",
+			              img.format, img.row_stride, t.memory_kind, t.format, t.row_stride);
+			return XRT_ERROR_OUTPUT_REQUEST_FAILURE;
+		}
+	} else if (img.memory_kind != XRT_CONV_MEM_CPU || img.cpu_ptr == nullptr || img.width == 0 || img.height == 0) {
+		LIFT_LOG_ONCE("Leia conversion: input memory kind 0x%x not importable (host memory or the GPU lane)",
 		              img.memory_kind);
 		return XRT_ERROR_OUTPUT_REQUEST_FAILURE;
 	}
@@ -981,12 +1164,15 @@ lc_stream_convert(struct xrt_conversion_plugin_instance *inst,
 		leia_lift_neurd_stream_reset(d->lift, s.lift_id); // cut / seek: fresh temporal state
 	}
 
-	d->bgr.resize((size_t)img.width * img.height * 3u);
-	if (!leia_conv_cpu_pack_bgr8(img.cpu_ptr, img.byte_size, img.width, img.height, img.row_stride, img.format,
-	                             d->bgr.data())) {
-		LIFT_LOG_ONCE("Leia conversion: CPU input %ux%u format %u stride %u not importable", img.width, img.height,
-		              img.format, img.row_stride);
-		return XRT_ERROR_OUTPUT_REQUEST_FAILURE;
+	const uint64_t t_start = tm_now_ns();
+	if (!gpu) {
+		d->bgr.resize((size_t)img.width * img.height * 3u);
+		if (!leia_conv_cpu_pack_bgr8(img.cpu_ptr, img.byte_size, img.width, img.height, img.row_stride,
+		                             img.format, d->bgr.data())) {
+			LIFT_LOG_ONCE("Leia conversion: CPU input %ux%u format %u stride %u not importable", img.width,
+			              img.height, img.format, img.row_stride);
+			return XRT_ERROR_OUTPUT_REQUEST_FAILURE;
+		}
 	}
 
 	// ---- Parameters: the runtime decided everything; translate units only
@@ -1018,16 +1204,33 @@ lc_stream_convert(struct xrt_conversion_plugin_instance *inst,
 
 	struct leia_conv_bgr8_image src = {d->bgr.data(), img.width, img.height, img.width * 3u};
 	struct leia_conv_bgr8_image res = {};
-	if (!leia_lift_neurd_convert_cpu(d->lift, s.lift_id, &src, &lp, vfloats > 0 ? vps : nullptr, vfloats, &res)) {
+	const uint64_t t_packed = tm_now_ns();
+	bool conv_ok;
+	if (gpu) {
+		const struct xrt_conv_image &t = out->views;
+		const struct leia_conv_vk_image vin = {(int)img.handle,  img.import_key, img.byte_size,
+		                                       img.width,        img.height,     img.row_stride};
+		const struct leia_conv_vk_image vviews = {(int)t.handle, t.import_key, t.byte_size,
+		                                          t.width,       t.height,     t.row_stride};
+		conv_ok = leia_lift_neurd_convert_vk(d->lift, s.lift_id, &vin, &lp, vfloats > 0 ? vps : nullptr, vfloats,
+		                                     &vviews);
+	} else {
+		conv_ok =
+		    leia_lift_neurd_convert_cpu(d->lift, s.lift_id, &src, &lp, vfloats > 0 ? vps : nullptr, vfloats, &res);
+	}
+	if (!conv_ok) {
+		const uint64_t t_fail = tm_now_ns();
+		timing_record(d, stream, img, 0, 0, false, t_start, t_packed, t_fail, t_fail);
 		return XRT_ERROR_OUTPUT_REQUEST_FAILURE; // the runtime keeps the previous result
 	}
+	const uint64_t t_converted = tm_now_ns();
 
 	uint32_t written = 0;
 	if (out->views.memory_kind != 0) {
 		const struct xrt_conv_image &t = out->views;
-		if (t.memory_kind != XRT_CONV_MEM_CPU || t.cpu_ptr == nullptr || t.array_layer != 0 ||
-		    !leia_conv_cpu_write_views(res.data, res.width, res.height, res.stride, 2u, t.cpu_ptr, t.byte_size,
-		                               t.width, t.height, t.row_stride, t.format)) {
+		if (!gpu && (t.memory_kind != XRT_CONV_MEM_CPU || t.cpu_ptr == nullptr || t.array_layer != 0 ||
+		             !leia_conv_cpu_write_views(res.data, res.width, res.height, res.stride, 2u, t.cpu_ptr,
+		                                        t.byte_size, t.width, t.height, t.row_stride, t.format))) {
 			LIFT_LOG_ONCE("Leia conversion: views target (kind 0x%x, %ux%u, format %u) not writable",
 			              t.memory_kind, t.width, t.height, t.format);
 			return XRT_ERROR_OUTPUT_REQUEST_FAILURE;
@@ -1108,6 +1311,8 @@ lc_stream_convert(struct xrt_conversion_plugin_instance *inst,
 			}
 		}
 	}
+	timing_record(d, stream, img, out->views.width, out->views.height, true, t_start, t_packed, t_converted,
+	              tm_now_ns());
 	refresh_status(d); // latency EMA for est_latency_ms (a status read, no NeurD call)
 	return XRT_SUCCESS;
 }
@@ -1408,6 +1613,60 @@ struct xrt_conversion_plugin_iface g_iface = {
 
 } // namespace
 
+#ifdef LEIA_CONV_CPU_TRANSPORT
+namespace {
+/*!
+ * Dev aid: DXR_LEIA_CONV_LOG=<path> in the host's environment mirrors this
+ * provider's own log lines into that file. On POSIX the host's sink never
+ * reaches a provider (single export: its dlsym of u_log_set_sink fails), so
+ * they otherwise go to the host's stderr, which nobody keeps.
+ */
+FILE *g_log_file = nullptr;
+std::mutex g_log_mtx;
+
+void
+file_sink(const char *file, int line, const char *func, enum u_logging_level level, const char *format, va_list args,
+          void *data)
+{
+	(void)file;
+	(void)line;
+	(void)data;
+	std::lock_guard<std::mutex> lk(g_log_mtx);
+	if (g_log_file == nullptr) {
+		return;
+	}
+	const time_t now = time(nullptr);
+	struct tm lt;
+	localtime_r(&now, &lt);
+	char ts[32];
+	strftime(ts, sizeof(ts), "%H:%M:%S", &lt);
+	fprintf(g_log_file, "%s [%d] [%s] ", ts, (int)level, func != nullptr ? func : "");
+	vfprintf(g_log_file, format, args);
+	fputc('\n', g_log_file);
+	fflush(g_log_file);
+}
+
+void
+log_file_init()
+{
+	static bool done = false;
+	if (done) {
+		return;
+	}
+	done = true;
+	const char *path = getenv("DXR_LEIA_CONV_LOG");
+	if (path == nullptr || path[0] == '\0') {
+		return;
+	}
+	g_log_file = fopen(path, "a");
+	if (g_log_file != nullptr) {
+		u_log_set_sink(file_sink, nullptr);
+		U_LOG_W("Leia conversion: provider log mirrored to %s (pid %d)", path, (int)getpid());
+	}
+}
+} // namespace
+#endif
+
 /*!
  * The DLL's only export. Stores @p host (valid until process end), hosts the
  * NeurD module the provider way (settings through the host, no activation
@@ -1424,6 +1683,9 @@ xrtConversionPluginNegotiate(uint32_t runtime_api_version,
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	*out_plugin_api_version = XRT_CONVERSION_PLUGIN_API_VERSION_CURRENT;
+#ifdef LEIA_CONV_CPU_TRANSPORT
+	log_file_init();
+#endif
 	if (runtime_api_version != XRT_CONVERSION_PLUGIN_API_VERSION_CURRENT) {
 		*out_iface = nullptr;
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;

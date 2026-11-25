@@ -61,6 +61,37 @@ leia_lift_neurd_convert_cpu(struct leia_lift_neurd *lift,
                             uint32_t viewpoint_floats,
                             struct leia_conv_bgr8_image *out);
 
+/*!
+ * A GPU image the runtime shares with this provider (XRT_CONV_MEM_VK_OPAQUE_FD,
+ * the POSIX conversion-host GPU lane): rows of @p stride bytes from offset 0 of
+ * an allocation of @p allocation_size bytes, never a dedicated allocation.
+ * @p fd is borrowed for the call; @p key (the image's import_key) is stable for
+ * the memory's lifetime, so the module imports each key once.
+ */
+struct leia_conv_vk_image
+{
+	int fd;
+	uint64_t key;
+	uint64_t allocation_size;
+	uint32_t width, height, stride;
+};
+
+/*!
+ * As leia_lift_neurd_convert_cpu, GPU to GPU: RGBA8 @p in on stream @p id into
+ * the RGBA8 side-by-side @p views target (2 x width by height), with the same
+ * parameters and camera, through NeurD_convert_stream_vk_ex. Needs the status'
+ * vk_interop. No float depth on this path (the stream's aux depth is not
+ * refreshed). [S] only. Never throws.
+ */
+bool
+leia_lift_neurd_convert_vk(struct leia_lift_neurd *lift,
+                           uint64_t id,
+                           const struct leia_conv_vk_image *in,
+                           const struct leia_lift_neurd_params *params,
+                           const float *viewpoints_m,
+                           uint32_t viewpoint_floats,
+                           const struct leia_conv_vk_image *views);
+
 #ifdef __cplusplus
 }
 #endif

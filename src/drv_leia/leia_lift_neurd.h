@@ -319,6 +319,9 @@ struct leia_lift_neurd_status
 	bool own_autoconv;
 	uint64_t latency_ns; //!< EMA of a full convert; 0 = none yet
 	uint64_t nd_luid;    //!< NeurD's D3D11 adapter LUID (READY), else 0
+	//! POSIX arm, READY: the loaded NeurD converts GPU images shared as OPAQUE_FD
+	//! (NeurD_convert_stream_vk_ex, RGBA8 in and out). Always false on Windows.
+	bool vk_interop;
 };
 
 void
