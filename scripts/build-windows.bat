@@ -122,11 +122,16 @@ set SR_VKSTAMP_TAG=sr-sdk-v1.36.4.17537-vkstamp
 :: DXR_LEIA_HAS_SR_MULTI_VIEWER is lit and MULTI_VIEWER=on works on a multi-viewer runtime.
 :: 3493 (q4 headers) had compiled the multi-viewer code out. On a plain q4/rc1 runtime the
 :: multi-viewer slots are reserved NULLs, so the plug-in reports multi-viewer 'not offered'.
-set SR_V2_TAG=sr-sdk-v2-1.39.0.3666
-set SR_V2_DIR=LeiaSR-SDK-1.39.0+3666.5e31c7e710-win64-Release
+:: 3810 = LeiaSR release-candidate/david-q1-2027 (1.40) at c4d8313a0 (sr-sdk-v2-1.40.0.3810,
+:: run 46156679784). A superset of 3666: appends 125 WeaverSetSimulatedViewers (#971) and
+:: 126 DisplayGetRecommendedViewScale (SR_HAS_DISPLAY_RECOMMENDED_VIEW_SCALE, q4 #974), so
+:: the per-view size comes from the explicit scale call where the runtime has it (#607 keeps
+:: the texture-size fallback for older runtimes, which answer FUNCTION_UNSUPPORTED).
+set SR_V2_TAG=sr-sdk-v2-1.40.0.3810
+set SR_V2_DIR=LeiaSR-SDK-1.40.0+3810.c4d8313a01-win64-Release
 :: sha256 of the SR_V2_DIR zip -- the download is refused on a mismatch. KEEP IN SYNC
 :: with build-windows.yml (check_sr_pins.py asserts it).
-set SR_V2_SHA256=d60785bfdb6aacbdb242e17235dd9745da99db259906788f67d794771cddb19c
+set SR_V2_SHA256=4e035f752c9bda6c20e06154e742624ee7178ce8c07b38c038cb0772d7efa321
 set TARGET=%~1
 if "%TARGET%"=="" set TARGET=all
 
