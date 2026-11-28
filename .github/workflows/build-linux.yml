@@ -500,13 +500,18 @@ jobs:
       # this pin drv_leia_linux compiles out MANUAL eye tracking (#534) and the
       # MANAGED weaver-state rule (#537); the shipped .deb is MANAGED-only. Same
       # tarball layout.
-      SR_TAG: 1.39.0.3495
+      #
+      # 1.39.0.3803 (sr-sdk-v1.39.0.3803, q4 f8529a9c0, prod-deb run 46149083750): adds
+      # srDisplayGetRecommendedViewScale (SR_HAS_DISPLAY_RECOMMENDED_VIEW_SCALE, LeiaSR #974), the
+      # explicit per-view scale. drv_leia_linux keeps the texture-size fallback for older
+      # runtimes. Same tarball layout.
+      SR_TAG: 1.39.0.3803
       # The exact asset and its sha256. The download is pinned to this name
       # and refused on a hash mismatch: a re-uploaded asset under the same tag
       # must be a deliberate pin change, never a silent swap. Move all three
       # together.
-      SR_SDK_ASSET: LeiaSR-SDK-1.39.0.3495-linux64.tar.gz
-      SR_SDK_SHA256: e06f60908f76210d046460a013f271115bcf9a0a805c8bbdc3a0fab3a32c4639
+      SR_SDK_ASSET: LeiaSR-SDK-1.39.0.3803-linux64.tar.gz
+      SR_SDK_SHA256: 8c36c54074402e25c699f410a02b1fb393b547ddc09f8c3cb6ef0c22d61bcbee
       # Private Leia artifact repo hosting every sr-sdk-v* release (see
       # build-windows.yml). Read with LEIALOFT_GITHUB_TOKEN.
       SR_SDK_REPO: LeiaInc/SR-SDK-Windows-Releases-Internal-Public
