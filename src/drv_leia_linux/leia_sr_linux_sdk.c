@@ -826,9 +826,10 @@ sr_ctx_refresh_display_info_locked(void)
 	static bool logged;
 	if (!logged) {
 		U_LOG_I(
-		    "leia_sr_sdk: display %dx%d px, %.1fx%.1f cm, at (%d,%d), recommended %dx%d "
+		    "leia_sr_sdk: display %dx%d px, %.1fx%.1f cm, at (%d,%d), recommended %ux%u "
 		    "per view, nominal viewer Z %.0f mm, refresh %.3f Hz %s",
-		    px_w, px_h, w_cm, h_cm, (int)rect.left, (int)rect.top, rec_w, rec_h, nz, info.refresh_mhz / 1000.0,
+		    px_w, px_h, w_cm, h_cm, (int)rect.left, (int)rect.top, info.recommended_view_width,
+		    info.recommended_view_height, nz, info.refresh_mhz / 1000.0,
 		    refresh_src);
 		logged = true;
 	}
