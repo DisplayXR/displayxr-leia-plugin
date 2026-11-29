@@ -485,6 +485,8 @@ struct leia_cnsdk
 	std::atomic<uint32_t> panel_now_h{0};
 	// #206: measured weave->scanout residual in ns (0 = unknown/untrusted).
 	std::atomic<uint64_t> weave_to_scanout_ns{0};
+	//! When that horizon was handed over (os_monotonic): what it counts from.
+	std::atomic<int64_t> weave_to_scanout_at_ns{0};
 	std::atomic<int32_t> window_display_id{-1};
 };
 
@@ -3442,8 +3444,11 @@ leia_cnsdk_set_predicted_scanout(struct leia_cnsdk *cnsdk, uint64_t weave_to_sca
 	if (cnsdk == NULL) {
 		return;
 	}
-	// Stored raw. The conversion to CNSDK's absolute monotonic target happens
-	// at the weave (see leia_cnsdk_weave), not here.
+	// Stored raw, with the instant it was given: the horizon counts from the
+	// caller's weave start, which is this call (the runtime makes it right
+	// before the weave). The conversion to CNSDK's absolute monotonic target
+	// happens at the weave (see leia_cnsdk_weave), not here.
+	cnsdk->weave_to_scanout_at_ns.store(os_monotonic_get_ns(), std::memory_order_relaxed);
 	cnsdk->weave_to_scanout_ns.store(weave_to_scanout_ns, std::memory_order_relaxed);
 }
 
@@ -3714,18 +3719,27 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
 		const uint64_t residual_ns =
 		    cnsdk->weave_to_scanout_ns.load(std::memory_order_relaxed);
 		if (residual_ns != 0) {
-			const int64_t target_ns =
-			    (int64_t)os_monotonic_get_ns() + (int64_t)residual_ns;
+			// The horizon counts from the instant the runtime handed it over
+			// (its weave start), not from here: the two are 0.1-1 ms apart and
+			// that gap varies, which showed up as jitter in the spacing of
+			// consecutive targets (CNSDK reads the refresh rate off that
+			// spacing). A hand-over older than 50 ms is not this weave's:
+			// count from now, as before.
+			const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+			const int64_t at_ns = cnsdk->weave_to_scanout_at_ns.load(std::memory_order_relaxed);
+			const int64_t from_ns = at_ns != 0 && now_ns - at_ns >= 0 && now_ns - at_ns < 50000000LL ? at_ns : now_ns;
+			const int64_t target_ns = from_ns + (int64_t)residual_ns;
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 			if (cnsdk->fn_set_predicted_scanout != nullptr) {
 				cnsdk->fn_set_predicted_scanout(cnsdk->interlacer, target_ns);
 			}
 #endif
-			// One WARN per distinct horizon in ms — lifecycle-rate, never
-			// per frame.
+			// One WARN when the horizon has moved 3 ms or more from the last
+			// one logged: lifecycle-rate, never per frame (a horizon that sits
+			// on a millisecond boundary logged on most frames).
 			static int64_t s_last_ms = INT64_MIN;
 			const int64_t ms = (int64_t)(residual_ns / 1000000ULL);
-			if (ms != s_last_ms) {
+			if (s_last_ms == INT64_MIN || ms - s_last_ms >= 3 || s_last_ms - ms >= 3) {
 				s_last_ms = ms;
 				U_LOG_W("#206: weave-time horizon %lld ms (target %lld) -> %s",
 				        (long long)ms, (long long)target_ns,
