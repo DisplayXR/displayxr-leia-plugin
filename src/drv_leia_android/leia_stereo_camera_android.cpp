@@ -816,7 +816,8 @@ constexpr int64_t kUserCalibUnreachableRetryNs = 30000 * kNsPerMs;
  * The display config read directly from the display-config service
  * (leia_display_config_android.h), not through a CNSDK core: before the pairs
  * are first listed (bounded, kDcfgFirstReadMs), then again on every camera
- * open, on g_dcfg_worker. A record that changes moves the pair's calibration
+ * open and every DISPLAY_CONFIG_CHANGED broadcast of the calibration app, on
+ * g_dcfg_worker. A record that changes moves the pair's calibration
  * generation, which the runtime polls.
  */
 constexpr int64_t kDcfgFirstReadMs = 1500;
@@ -1775,9 +1776,11 @@ refresh_user_calib_locked()
 
 /*
  * The direct display-config read's triggers: the first listing (synchronous,
- * bounded), then a worker that re-reads on every camera open and re-applies
- * the pairs' calibration, which moves a pair's generation only when what it
- * publishes changed.
+ * bounded), then a worker that re-reads on request — every camera open (the
+ * fallback that works with every calibration app, including the ones that
+ * send no broadcast) and every DISPLAY_CONFIG_CHANGED broadcast — and
+ * re-applies the pairs' calibration, which moves a pair's generation only when
+ * what it publishes changed.
  */
 std::mutex g_dcfg_init_mu;
 bool g_dcfg_first_done = false;
@@ -1793,6 +1796,16 @@ dcfg_request(const std::string &reason)
 	g_dcfg_req_reason = g_dcfg_req ? g_dcfg_req_reason + " + " + reason : reason;
 	g_dcfg_req = true;
 	g_dcfg_req_cv.notify_one();
+}
+
+//! The receiver's thread: the calibration app wrote the display config.
+void
+dcfg_on_change(const char *what)
+{
+	const std::string w = what != nullptr && what[0] != '\0' ? what : "?";
+	SCAM_LOG_W("leia stereo camera (android): DISPLAY_CONFIG_CHANGED (what=%s): re-reading the display config",
+	           w.c_str());
+	dcfg_request("DISPLAY_CONFIG_CHANGED what=" + w);
 }
 
 void
@@ -1821,10 +1834,10 @@ dcfg_worker()
 /*!
  * Before the pairs are first listed: read the display config from the
  * display-config service, bounded by kDcfgFirstReadMs (a timeout lists them
- * with what else applies and the source line says why), and start the
- * re-read worker. Retried on the next call while the host's JavaVM /
- * Context is not published yet (the pairs are not listed before that either,
- * #505). No lock held.
+ * with what else applies and the source line says why), register the
+ * DISPLAY_CONFIG_CHANGED receiver and start the re-read worker. Retried on the
+ * next call while the host's JavaVM / Context is not published yet (the pairs
+ * are not listed before that either, #505). No lock held.
  */
 void
 dcfg_first()
@@ -1843,8 +1856,17 @@ dcfg_first()
 	}
 	g_dcfg_first_done = true;
 	dcfg_refresh(kDcfgFirstReadMs, "before the first listing");
-	// The worker lives as long as the process: keep this .so mapped even if
-	// the runtime ever unloads it.
+	std::string why;
+	if (leia_dcfg_watch(dcfg_on_change, why)) {
+		SCAM_LOG_W("leia stereo camera (android): listening for com.leiainc.calibrationapp.DISPLAY_CONFIG_CHANGED; "
+		           "the display config is also re-read on every camera open");
+	} else {
+		SCAM_LOG_W("leia stereo camera (android): no DISPLAY_CONFIG_CHANGED receiver (%s); the display config is "
+		           "re-read on every camera open only",
+		           why.c_str());
+	}
+	// The worker (and the receiver's native callback) live as long as the
+	// process: keep this .so mapped even if the runtime ever unloads it.
 	Dl_info info;
 	if (dladdr((void *)&dcfg_worker, &info) != 0 && info.dli_fname != nullptr) {
 		dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
@@ -2982,9 +3004,9 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		}
 		c->desc = g_pairs[index];
 	}
-	// Re-read the display config on every open, off this thread (a calibration
-	// saved while the camera was closed); a changed record moves the pair's
-	// calibration generation, which the runtime polls.
+	// The fallback for a missed (or never sent) DISPLAY_CONFIG_CHANGED: re-read
+	// the display config on every open, off this thread; a changed record moves
+	// the pair's calibration generation, which the runtime polls.
 	dcfg_request("camera open");
 	c->lsub = left_is_sub(c->desc);
 	c->w = c->desc.eye_w;

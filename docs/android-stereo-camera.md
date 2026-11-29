@@ -165,7 +165,16 @@ that times out lists it with what else applies, and the source line says
 why: `served display config record skipped (the display-config service could
 not be read (no connection within 1500 ms) and no CNSDK core ...)`). The
 display config is read again **on every camera open** (off the camera's
-thread), and the choice is re-made on every enumerate. Whenever the source
+thread) and **on every `com.leiainc.calibrationapp.DISPLAY_CONFIG_CHANGED`**
+broadcast (extra `what` = `reset` | `overwrite`; the calibration app sends it
+after the display-config service's write returns, on every write path: Save,
+Repair, Restore, undo). The receiver is registered at run time by the same
+dex (`RECEIVER_EXPORTED`, no permission, its own `HandlerThread`); a
+calibration app that predates the broadcast is covered by the re-read on
+open. `STEREO_CALIBRATION_UPDATED` is deliberately not used: it fires before
+the service's cache reset, so a re-read can still get the old config, and it
+misses Repair and plain Saves. The choice is also re-made on every
+enumerate. Whenever the source
 that wins or the numbers the pair publishes change, the pair's **calibration
 generation** moves (`calibration generation N -> N+1 (...)` WARN). The runtime
 (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`, displayxr-runtime

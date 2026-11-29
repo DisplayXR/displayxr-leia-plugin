@@ -10,12 +10,13 @@
  * the first listing of the camera no core of the process may have read it yet
  * (measured on the tablet: 1.4 s later). This reads it itself, the way the
  * CNSDK core does: bind com.leialoft.display.config's ConfigServiceReadWrite
- * and call readDisplayConfig, bounded.
+ * and call readDisplayConfig, bounded. It also registers a receiver for the
+ * calibration app's com.leiainc.calibrationapp.DISPLAY_CONFIG_CHANGED.
  *
- * That needs Java (a ServiceConnection), carried as a dex
+ * Both need Java (a ServiceConnection, a BroadcastReceiver), carried as a dex
  * built from java/com/leia/displayxr/scam/DisplayConfigBridge.java and loaded
  * with InMemoryDexClassLoader. A build without it (no javac / Android SDK at
- * build time) makes the read fail with a reason.
+ * build time) makes both calls fail with a reason.
  */
 
 #pragma once
@@ -32,3 +33,11 @@
  */
 bool
 leia_dcfg_read(int64_t timeout_ms, std::string &json, std::string &why);
+
+/*!
+ * Register (once per process) the DISPLAY_CONFIG_CHANGED receiver; @p on_change
+ * runs on the receiver's own thread with the broadcast's "what" extra ("reset",
+ * "overwrite", or "" when absent). false = @p why.
+ */
+bool
+leia_dcfg_watch(void (*on_change)(const char *what), std::string &why);

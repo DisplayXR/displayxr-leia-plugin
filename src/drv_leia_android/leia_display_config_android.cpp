@@ -10,6 +10,7 @@
 
 #include <jni.h>
 
+#include <atomic>
 #include <cstddef>
 #include <mutex>
 
@@ -27,9 +28,10 @@ constexpr const char *kBridgeClass = "com.leia.displayxr.scam.DisplayConfigBridg
 std::mutex g_bridge_mu;
 bool g_bridge_tried = false;
 jclass g_bridge = nullptr; //!< global ref, or nullptr
-jmethodID g_read = nullptr;
+jmethodID g_read = nullptr, g_watch = nullptr;
 jfieldID g_last_error = nullptr;
 std::string g_bridge_why;
+std::atomic<void (*)(const char *)> g_on_change{nullptr};
 
 struct env_scope
 {
@@ -112,6 +114,16 @@ jstr(JNIEnv *env, jstring s)
 	return r;
 }
 
+void JNICALL
+native_config_changed(JNIEnv *env, jclass, jstring what)
+{
+	void (*cb)(const char *) = g_on_change.load();
+	if (cb != nullptr) {
+		const std::string w = jstr(env, what);
+		cb(w.c_str());
+	}
+}
+
 //! Load the bridge class once (g_bridge_mu held).
 bool
 bridge_locked(JNIEnv *env, jobject ctx, std::string &why)
@@ -151,9 +163,16 @@ bridge_locked(JNIEnv *env, jobject ctx, std::string &why)
 			g_bridge_why = std::string("loading ") + kBridgeClass + " failed: " + g_bridge_why;
 			break;
 		}
+		JNINativeMethod nm = {(char *)"nativeConfigChanged", (char *)"(Ljava/lang/String;)V",
+		                      (void *)native_config_changed};
+		if (env->RegisterNatives(cls, &nm, 1) != JNI_OK || take_exception(env, g_bridge_why)) {
+			g_bridge_why = "RegisterNatives failed: " + g_bridge_why;
+			break;
+		}
 		g_read = env->GetStaticMethodID(cls, "read", "(Landroid/content/Context;J)Ljava/lang/String;");
+		g_watch = env->GetStaticMethodID(cls, "watch", "(Landroid/content/Context;)Z");
 		g_last_error = env->GetStaticFieldID(cls, "lastError", "Ljava/lang/String;");
-		if (take_exception(env, g_bridge_why) || g_read == nullptr || g_last_error == nullptr) {
+		if (take_exception(env, g_bridge_why) || g_read == nullptr || g_watch == nullptr || g_last_error == nullptr) {
 			g_bridge_why = "bridge methods missing: " + g_bridge_why;
 			break;
 		}
@@ -204,6 +223,42 @@ leia_dcfg_read(int64_t timeout_ms, std::string &json, std::string &why)
 	return ok;
 #else
 	(void)timeout_ms;
+	why = "plug-in built without the display-config bridge (no javac / Android SDK at build time)";
+	return false;
+#endif
+}
+
+bool
+leia_dcfg_watch(void (*on_change)(const char *what), std::string &why)
+{
+#ifdef DXR_LEIA_HAVE_DCFG_DEX
+	env_scope e;
+	if (!e.acquire(why)) {
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_bridge_mu);
+		if (!bridge_locked(e.env, e.ctx, why)) {
+			return false;
+		}
+	}
+	g_on_change.store(on_change);
+	JNIEnv *env = e.env;
+	env->PushLocalFrame(8);
+	const jboolean ok = env->CallStaticBooleanMethod(g_bridge, g_watch, e.ctx);
+	bool res = false;
+	if (take_exception(env, why)) {
+		why = "DisplayConfigBridge.watch threw: " + why;
+	} else if (!ok) {
+		why = jstr(env, (jstring)env->GetStaticObjectField(g_bridge, g_last_error));
+		env->ExceptionClear();
+	} else {
+		res = true;
+	}
+	env->PopLocalFrame(nullptr);
+	return res;
+#else
+	(void)on_change;
 	why = "plug-in built without the display-config bridge (no javac / Android SDK at build time)";
 	return false;
 #endif
