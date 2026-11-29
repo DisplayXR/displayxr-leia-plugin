@@ -757,3 +757,260 @@ leia_scam_served_to_factory(const struct leia_scam_served_stereo *s,
 	*out = f;
 	return LEIA_SCAM_SERVED_FULL;
 }
+
+/*
+ *
+ * The display config's "stereoCalibrations" section, as the display-config
+ * service serves it (readDisplayConfig): CNSDK's leia_stereo_calibration
+ * contract (deviceConfig.h), parsed here so the plug-in does not depend on a
+ * CNSDK core of the process having read its config.
+ *
+ */
+
+//! "dist": [k1, k2, p1, p2, k3, k4, k5, k6] (up to 8, zero-padded).
+static bool
+parse_dist(struct jcur *c, double d[8], bool *too_many)
+{
+	memset(d, 0, 8 * sizeof(double));
+	if (!jeat(c, '[')) {
+		return false;
+	}
+	if (jeat(c, ']')) {
+		return true;
+	}
+	int n = 0;
+	do {
+		double v = 0.0;
+		if (!jnumber(c, &v)) {
+			return false;
+		}
+		if (n < 8) {
+			d[n] = v;
+		} else {
+			*too_many = true;
+		}
+		n++;
+	} while (jeat(c, ','));
+	return jeat(c, ']');
+}
+
+//! "lens0": {"fx":..,"fy":..,"cx":..,"cy":..,"dist":[..], ...}
+static bool
+parse_served_lens(struct jcur *c, double *fx, double *fy, double *cx, double *cy, double d[8], bool *bad)
+{
+	if (!jeat(c, '{')) {
+		return false;
+	}
+	int have = 0;
+	if (!jeat(c, '}')) {
+		do {
+			char key[16];
+			if (!jstring(c, key, sizeof(key)) || !jeat(c, ':')) {
+				return false;
+			}
+			bool ok;
+			if (strcmp(key, "fx") == 0) {
+				ok = jnumber(c, fx);
+				have |= 1;
+			} else if (strcmp(key, "fy") == 0) {
+				ok = jnumber(c, fy);
+				have |= 2;
+			} else if (strcmp(key, "cx") == 0) {
+				ok = jnumber(c, cx);
+				have |= 4;
+			} else if (strcmp(key, "cy") == 0) {
+				ok = jnumber(c, cy);
+				have |= 8;
+			} else if (strcmp(key, "dist") == 0) {
+				ok = parse_dist(c, d, bad);
+			} else {
+				ok = jskip(c, 4);
+			}
+			if (!ok) {
+				return false;
+			}
+		} while (jeat(c, ','));
+		if (!jeat(c, '}')) {
+			return false;
+		}
+	}
+	if (have != 15) {
+		*bad = true;
+	}
+	return true;
+}
+
+//! [a, b, c]
+static bool
+parse_vec3(struct jcur *c, double v[3])
+{
+	return jeat(c, '[') && jnumber(c, &v[0]) && jeat(c, ',') && jnumber(c, &v[1]) && jeat(c, ',') &&
+	       jnumber(c, &v[2]) && jeat(c, ']');
+}
+
+//! One entry. false = the JSON does not parse; @p keep = false drops a well-formed but unusable entry.
+static bool
+parse_served_entry(struct jcur *c, struct leia_scam_served_stereo *s, bool *keep)
+{
+	memset(s, 0, sizeof(*s));
+	*keep = false;
+	if (!jeat(c, '{')) {
+		return false;
+	}
+	int schema = -1;
+	bool bad = false, have_size = false, have_R = false, have_T = false, have_l0 = false, have_l1 = false;
+	struct leia_scam_user_calib u;
+	memset(&u, 0, sizeof(u));
+	if (!jeat(c, '}')) {
+		do {
+			char key[32];
+			if (!jstring(c, key, sizeof(key)) || !jeat(c, ':')) {
+				return false;
+			}
+			bool ok = true;
+			if (strcmp(key, "schema") == 0) {
+				double v = 0.0;
+				ok = jnumber(c, &v);
+				schema = (v == floor(v) && fabs(v) < 1e6) ? (int)v : -1;
+			} else if (strcmp(key, "pair") == 0) {
+				ok = parse_pair(c, &u);
+			} else if (strcmp(key, "factory") == 0) {
+				if (jpeek(c, 'n')) {
+					ok = jliteral(c, "null");
+				} else {
+					ok = parse_factory(c, &u);
+				}
+			} else if (strcmp(key, "imageSize") == 0) {
+				if (!jeat(c, '{')) {
+					return false;
+				}
+				double w = 0.0, h = 0.0;
+				if (!jeat(c, '}')) {
+					do {
+						char k2[16];
+						if (!jstring(c, k2, sizeof(k2)) || !jeat(c, ':')) {
+							return false;
+						}
+						if (strcmp(k2, "width") == 0) {
+							ok = jnumber(c, &w);
+						} else if (strcmp(k2, "height") == 0) {
+							ok = jnumber(c, &h);
+						} else {
+							ok = jskip(c, 4);
+						}
+						if (!ok) {
+							return false;
+						}
+					} while (jeat(c, ','));
+					if (!jeat(c, '}')) {
+						return false;
+					}
+				}
+				have_size = w >= 1.0 && h >= 1.0 && w <= 65535.0 && h <= 65535.0;
+				s->width = (int32_t)w;
+				s->height = (int32_t)h;
+			} else if (strcmp(key, "lens0") == 0 || strcmp(key, "lens1") == 0) {
+				const int i = key[4] - '0';
+				ok = parse_served_lens(c, &s->lens[i].fx, &s->lens[i].fy, &s->lens[i].cx, &s->lens[i].cy,
+				                       s->lens[i].dist, &bad);
+				if (i == 0) {
+					have_l0 = ok;
+				} else {
+					have_l1 = ok;
+				}
+			} else if (strcmp(key, "R_1_from_0") == 0) {
+				ok = parse_mat3(c, s->R);
+				have_R = ok;
+			} else if (strcmp(key, "T_mm_1_from_0") == 0) {
+				ok = parse_vec3(c, s->T_mm);
+				have_T = ok;
+			} else if (strcmp(key, "timestamp") == 0 && jpeek(c, '"')) {
+				ok = jstring(c, s->timestamp, sizeof(s->timestamp));
+			} else {
+				ok = jskip(c, 3);
+			}
+			if (!ok) {
+				return false;
+			}
+		} while (jeat(c, ','));
+		if (!jeat(c, '}')) {
+			return false;
+		}
+	}
+	snprintf(s->logical_id, sizeof(s->logical_id), "%.15s", u.logical_id);
+	snprintf(s->lens_ids[0], sizeof(s->lens_ids[0]), "%.15s", u.lens_ids[0]);
+	snprintf(s->lens_ids[1], sizeof(s->lens_ids[1]), "%.15s", u.lens_ids[1]);
+	snprintf(s->block_sha256, sizeof(s->block_sha256), "%.64s", u.block_sha256);
+	*keep = schema == 1 && !bad && have_size && have_R && have_T && have_l0 && have_l1 && s->logical_id[0] != '\0';
+	return true;
+}
+
+bool
+leia_scam_served_parse_config(const char *json,
+                              size_t len,
+                              struct leia_scam_served_stereo *out,
+                              size_t cap,
+                              size_t *out_count)
+{
+	*out_count = 0;
+	if (json == NULL) {
+		return false;
+	}
+	struct jcur c = {json, json + len};
+	if (!jeat(&c, '{')) {
+		return false;
+	}
+	if (jeat(&c, '}')) {
+		return true;
+	}
+	do {
+		char key[32];
+		if (!jstring(&c, key, sizeof(key)) || !jeat(&c, ':')) {
+			return false;
+		}
+		if (strcmp(key, "stereoCalibrations") != 0) {
+			if (!jskip(&c, 1)) {
+				return false;
+			}
+			continue;
+		}
+		if (jpeek(&c, 'n')) {
+			if (!jliteral(&c, "null")) {
+				return false;
+			}
+			continue;
+		}
+		if (!jeat(&c, '[')) {
+			return false;
+		}
+		if (jeat(&c, ']')) {
+			continue;
+		}
+		do {
+			struct leia_scam_served_stereo s;
+			bool keep = false;
+			if (!parse_served_entry(&c, &s, &keep)) {
+				return false;
+			}
+			if (keep && *out_count < cap && out != NULL) {
+				out[(*out_count)++] = s;
+			}
+		} while (jeat(&c, ','));
+		if (!jeat(&c, ']')) {
+			return false;
+		}
+	} while (jeat(&c, ','));
+	return jeat(&c, '}');
+}
+
+const struct leia_scam_served_stereo *
+leia_scam_served_find(const struct leia_scam_served_stereo *all, size_t n, const char *logical_id)
+{
+	// The last entry of an id wins (CNSDK applies the same rule).
+	for (size_t i = n; i > 0; i--) {
+		if (logical_id != NULL && strcmp(all[i - 1].logical_id, logical_id) == 0) {
+			return &all[i - 1];
+		}
+	}
+	return NULL;
+}

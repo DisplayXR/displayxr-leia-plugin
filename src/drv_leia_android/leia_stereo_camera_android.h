@@ -55,6 +55,16 @@ leia_stereo_camera_android_get_calibration(struct xrt_plugin_instance *inst,
                                            uint32_t index,
                                            struct xrt_plugin_stereo_camera_calibration *out);
 
+/*!
+ * The calibration generation of pair @p index (runtime
+ * XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION): moves whenever the
+ * calibration get_calibration returns changed (source or numbers): a served
+ * display-config record read after the first listing, a calibration app's
+ * Save / Repair. Lock-free.
+ */
+uint32_t
+leia_stereo_camera_android_get_calibration_generation(struct xrt_plugin_instance *inst, uint32_t index);
+
 xrt_result_t
 leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
                                 uint32_t index,

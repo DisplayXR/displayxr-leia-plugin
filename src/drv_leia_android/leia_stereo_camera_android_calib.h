@@ -275,8 +275,10 @@ leia_scam_pick_calib_reference(const struct leia_scam_factory_calib *f,
 /*!
  * Re-express the block's intrinsics, given at @p ref_w x @p ref_h, at the
  * active array: the inverse of the HAL's array -> stream step (largest centred
- * region of the stream's aspect, scaled). A no-op when the reference is the
- * array. R, T and distortion are unchanged.
+ * region of the stream's aspect, scaled). A reference of the array's aspect
+ * (within 1 %, e.g. 3264x2448 on a 3280x2464 array) is the whole array scaled
+ * per axis: x by the width ratio, y by the height ratio, pixel-centre aware. A
+ * no-op when the reference is the array. R, T and distortion are unchanged.
  */
 void
 leia_scam_factory_to_array(const struct leia_scam_factory_calib *f,

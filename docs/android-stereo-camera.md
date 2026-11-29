@@ -97,10 +97,21 @@ won and why each higher one was skipped, and again whenever it changes):
 1. **The served display config record**: the `stereoCalibrations` entry of
    the pair in the display config the display-config service
    (`com.leialoft.display.config`, `/sdcard/displayConfig.json`) serves,
-   as CNSDK (>= 0.10.91) parses it (`leia_device_config_get_stereo_calibration`,
-   looked up at run time; the struct is mirrored with CNSDK's layout
-   asserts). The first CNSDK core of the process snapshots it when it reads
-   its device config (`CNSDK display config stereoCalibrations: ...` WARN).
+   read by the plug-in itself, the way the CNSDK core reads it: bind the
+   service's `ConfigServiceReadWrite` (action `android.os.IConfigReadWriteInterface`)
+   and call `readDisplayConfig`, bounded (1.5 s before the first listing,
+   `display config read from the display-config service (...)` WARN), then
+   parse the section with CNSDK's `leia_stereo_calibration` contract
+   (`leia_scam_served_parse_config`, host-tested). The binding needs a
+   `ServiceConnection`, so the .so carries a small dex
+   (`src/drv_leia_android/java/.../DisplayConfigBridge.java`, built by javac +
+   d8 from the Android SDK at build time, loaded with `InMemoryDexClassLoader`);
+   a build without an SDK has no bridge and says so in that WARN. When the
+   service cannot be read, the snapshot the first CNSDK core of the process
+   took when it read its device config is used instead (CNSDK >= 0.10.91,
+   `leia_device_config_get_stereo_calibration` looked up at run time; the
+   struct is mirrored with CNSDK's layout asserts; `CNSDK display config
+   stereoCalibrations: ...` WARN).
 2. **The calibration app's provider** (`content://com.leiainc.calibrationapp.stereo/pairs/<logical id>`,
    column `json`, schema 1, keyed to the block's SHA-256) or its cached
    copy: R only, as before. Only a fallback now: the OEM's auto-launch policy
@@ -148,14 +159,29 @@ whose eye order contradicts the HAL's lens poses is refused (never silently
 mirrored); one whose R is more than 5° from the block's is refused; without a
 factory block a mirror record still calibrates a side-by-side pair.
 
-**When a new calibration is seen.** CNSDK reads the device config once, at
-core init. A calibration saved later is seen after the next start of the
-process that hosts the plug-in (the runtime service). Until the first core of
-the process has read its config, the pair uses the provider / factory and
-re-checks on every enumerate. The runtime keeps a camera's first calibration
-until it re-reads it, so a record that appears after the camera was first
-described reaches clients after the next camera open or service restart.
-`debug.dxr.leia.scam_served_calib=0` ignores the served record.
+**When a new calibration is seen.** The pair's calibration is picked before
+it is first listed, with the display config read from the service (a read
+that times out lists it with what else applies, and the source line says
+why: `served display config record skipped (the display-config service could
+not be read (no connection within 1500 ms) and no CNSDK core ...)`). The
+display config is read again **on every camera open** (off the camera's
+thread), and the choice is re-made on every enumerate. Whenever the source
+that wins or the numbers the pair publishes change, the pair's **calibration
+generation** moves (`calibration generation N -> N+1 (...)` WARN). The runtime
+(`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`, displayxr-runtime
+#2803) polls it every 250 ms while the camera streams, re-reads the
+calibration, rebuilds its rectifier and moves the frames'
+`calibrationGeneration`, which is what a client (DisplayXR Camera) watches. A
+runtime without the slot keeps the calibration it read at the first listing
+until the service restarts. `debug.dxr.leia.scam_served_calib=0` ignores the
+served record.
+
+**Factory block reference size.** A block expressed at an output of the
+active array's own aspect (within 1 %; the tablet's 3264x2448 block on its
+3280x2464 array) is the whole array scaled, so it is brought to the array per
+axis: x by the width ratio, y by the height ratio, pixel-centre aware
+(`c' = (c + ½)·s − ½`). A reference of another aspect is a centred crop of
+the array and keeps the crop rule.
 
 The rear pair has no entry today: it stays on the factory block, and the log
 says so (`served display config record skipped (the served display config has
