@@ -66,6 +66,7 @@
 #include "leia_stereo_camera_android_user_calib.h"
 #include "leia_display_config_android.h"
 #include "leia_tracking_feed_stats.h"
+#include "leia_track_stamp_policy.h"
 #include "leia_cnsdk.h"
 
 #include <camera/NdkCameraCaptureSession.h>
@@ -2790,7 +2791,10 @@ struct xrt_plugin_stereo_camera
 	 * results are usually later than kTrackLagEstimateNs (trk_estimate, decided
 	 * from the measured lag, never silently), or one misses the bound, the
 	 * frame goes in at once with image stamp - the last known (image -
-	 * physical) offset of this session instead.
+	 * physical) offset of this session instead. That estimate is used only
+	 * while the offset has been STABLE (trk_drift, leia_track_stamp_policy.h):
+	 * while it moved by more than 0.5 ms within the last second, or is not
+	 * yet proven stable, the feeder waits for the result itself, same bound.
 	 */
 	bool trk_stamp_phys{true};
 	int64_t trk_wait_ns{0};       //!< the bound of the hold
@@ -2831,6 +2835,11 @@ struct xrt_plugin_stereo_camera
 	uint32_t trk_sess_dropped{0}; //!< frames dropped for want of any stamp, this session
 	//! Frames of the 10 s window by how they were stamped (trk_mu).
 	uint32_t trk_n_exact{0}, trk_n_held{0}, trk_n_est{0}, trk_n_timeout{0}, trk_n_image{0};
+	//! The same window by path (leia_tsp_path), and the waits made only because the offset was not stable.
+	uint32_t trk_n_path[LEIA_TSP_PATH_COUNT]{};
+	uint32_t trk_n_drift_wait{0};
+	//! The offsets of the newest results, for "has it been stable" (trk_mu; CLOCK_MONOTONIC).
+	leia_tsp_drift trk_drift{};
 	/*
 	 * The front pair's capture rate (pick_front_fps): 60 where the HAL lists
 	 * the capture at 60 fps, else 30. At 60 the sensors run their binned mode
@@ -3115,8 +3124,9 @@ track_result_lag(xrt_plugin_stereo_camera *c, int64_t img_ts, int64_t result_arr
 				SCAM_LOG_W("leia stereo camera (android): tracking stamp: lens %s capture results come %.2f/%.2f/%.2f "
 				           "ms (min/med/max of 30) after their image: %s",
 				           c->trk_lens, (double)lo / 1e6, (double)med / 1e6, (double)hi / 1e6,
-				           now ? "too late to wait for (over 3 ms): a frame without its result goes in at once, "
-				                 "stamped image stamp - the last known (image - physical) offset"
+				           now ? "too late to wait for (over 3 ms): while the (image - physical) offset is stable a "
+				                 "frame without its result goes in at once, stamped image stamp - the last known "
+				                 "offset; while it moves the frame still waits"
 				               : "the feeder holds each frame for its result again");
 			}
 		}
@@ -3660,20 +3670,31 @@ lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still)
  *
  * The result is looked up by the image stamp. Not here yet: the frame is held
  * for it until @p arrived_boot + trk_wait_ns, unless results have proved too
- * late to wait for (trk_estimate) and an offset is known. Then, and after a
- * hold that ran out: image stamp - the session's last (image - physical)
- * offset, remembered in trk_est so the recorder's X row of the frame carries
- * the same stamp. A HAL without per-lens stamps: the image stamp. 0 = drop the
- * frame (the first frames of a session, before any result).
+ * late to wait for (trk_estimate), an offset is known AND it has been stable
+ * over the last second (leia_tsp_should_wait): an offset that is moving makes
+ * the estimate wrong by as much as it moved, so the frame waits for its
+ * result all the same. Not waited for, and after a hold that ran out: image
+ * stamp - the session's last (image - physical) offset, remembered in trk_est
+ * so the recorder's X row of the frame carries the same stamp. A HAL without
+ * per-lens stamps: the image stamp. 0 = drop the frame (the first frames of a
+ * session, before any result). @p out_path: how this frame got its stamp.
  */
 int64_t
-resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived_boot)
+resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived_boot, leia_tsp_path *out_path)
 {
+	*out_path = LEIA_TSP_PATH_IMAGE;
 	if (!c->trk_stamp_phys) {
 		return ts_img;
 	}
 	int64_t stamp = 0, held = 0;
 	bool timeout = false, estimated = false, no_result = false;
+	bool waited = false, for_drift = false, have_off = false;
+	leia_tsp_offset_state off_state = LEIA_TSP_OFFSET_UNPROVEN;
+	{
+		// Before res_mu: the two are never held together.
+		std::lock_guard<std::mutex> lk(c->trk_mu);
+		off_state = leia_tsp_state(&c->trk_drift, clock_ns(CLOCK_MONOTONIC), nullptr);
+	}
 #ifdef LEIA_SCAM_V8
 	{
 		const bool right = strcmp(c->trk_lens, c->left_id) != 0;
@@ -3686,9 +3707,13 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 		};
 		std::unique_lock<std::mutex> lk(c->res_mu);
 		int64_t p = phys_of(find_stream_result_locked(c, ts_img));
-		if (p == 0 && !(c->trk_estimate.load() && c->trk_off_have.load())) {
+		// A bound fixed by debug.dxr.leia.scam_track_stamp_wait_ms is taken as
+		// given: only the automatic "results are late, estimate" is overridden.
+		if (p == 0 && leia_tsp_should_wait(c->trk_estimate.load(), c->trk_off_have.load(),
+		                                   c->trk_wait_auto ? off_state : LEIA_TSP_OFFSET_STABLE, &for_drift)) {
 			const int64_t t0 = clock_ns(CLOCK_BOOTTIME);
 			const int64_t left = arrived_boot + c->trk_wait_ns - t0;
+			waited = true;
 			if (left > 0) {
 				c->res_cv.wait_for(lk, std::chrono::nanoseconds(left), [&] {
 					p = phys_of(find_stream_result_locked(c, ts_img));
@@ -3699,9 +3724,10 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 			timeout = p == 0;
 		}
 		no_result = p == 0;
+		have_off = c->trk_off_have.load();
 		if (p > 0) {
 			stamp = p;
-		} else if (c->trk_off_have.load()) {
+		} else if (have_off) {
 			stamp = ts_img - c->trk_off_ns.load();
 			estimated = true;
 			auto &e = c->trk_est[c->trk_est_next];
@@ -3719,6 +3745,10 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 		c->trk_n_held++;
 	}
 	c->trk_n_timeout += timeout ? 1 : 0;
+	c->trk_n_drift_wait += waited && for_drift ? 1 : 0;
+	const bool dropped = stamp == 0 && no_result && c->trk_sess_dropped < 60;
+	*out_path = leia_tsp_path_of(stamp != 0 && !estimated, waited, for_drift, have_off, dropped);
+	c->trk_n_path[*out_path]++;
 	if (stamp == 0) {
 		// Neither its result nor an offset. At the start of a session (the
 		// results are a few frames behind) the frame is dropped: nothing may
@@ -3887,7 +3917,8 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 		if (have) {
 			// The frame's own stamp first (it may be held for its capture result):
 			// the hold is the camera's latency, not the engine's call.
-			const int64_t stamp = resolve_track_stamp(c, ts, arrived);
+			leia_tsp_path path = LEIA_TSP_PATH_IMAGE;
+			const int64_t stamp = resolve_track_stamp(c, ts, arrived, &path);
 			const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
 			const int64_t b0 = clock_ns(CLOCK_BOOTTIME);
 			const int64_t fed_stamp = stamp != 0 ? feed_tracker(c, local.data(), ts, stamp) : 0;
@@ -3902,7 +3933,7 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 				}
 				if (c->rec != nullptr) {
 					leia_scam_rec_frame(c->rec, local.data(), fed_stamp, arrived, arrived);
-					leia_scam_rec_engine(c->rec, fed_stamp, b0, b0 + (t1 - t0));
+					leia_scam_rec_engine(c->rec, fed_stamp, b0, b0 + (t1 - t0), (int32_t)path);
 				}
 			}
 			{
@@ -3952,7 +3983,10 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			// When the fed frame is, against its sensor stamp, and what stamp the
 			// tracker got for it (stamp_for_tracker).
 			std::string arrive, feed, done, lag, hold, off, step;
-			uint32_t n_exact, n_held, n_est, n_timeout, n_image;
+			uint32_t n_exact, n_held, n_est, n_timeout, n_image, n_drift_wait;
+			uint32_t n_path[LEIA_TSP_PATH_COUNT];
+			leia_tsp_offset_state off_state;
+			int64_t off_spread = 0;
 			{
 				std::lock_guard<std::mutex> lk(c->trk_mu);
 				arrive = skew_str(c->lat_trk_arrive);
@@ -3967,7 +4001,14 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 				n_est = c->trk_n_est;
 				n_timeout = c->trk_n_timeout;
 				n_image = c->trk_n_image;
+				n_drift_wait = c->trk_n_drift_wait;
 				c->trk_n_exact = c->trk_n_held = c->trk_n_est = c->trk_n_timeout = c->trk_n_image = 0;
+				c->trk_n_drift_wait = 0;
+				for (int i = 0; i < LEIA_TSP_PATH_COUNT; i++) {
+					n_path[i] = c->trk_n_path[i];
+					c->trk_n_path[i] = 0;
+				}
+				off_state = leia_tsp_state(&c->trk_drift, clock_ns(CLOCK_MONOTONIC), &off_spread);
 				leia_scam_skew_reset(&c->lat_trk_arrive);
 				leia_scam_skew_reset(&c->lat_trk_feed);
 				leia_scam_skew_reset(&c->lat_trk_done);
@@ -3998,9 +4039,21 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			           c->sess_fps, c->trk_stamp_phys ? "PHYSICAL" : "IMAGE", lag.c_str(), hold.c_str(),
 			           (double)c->trk_wait_ns / 1e6,
 			           !c->trk_wait_auto          ? "debug.dxr.leia.scam_track_stamp_wait_ms"
-			           : c->trk_estimate.load()  ? "not waiting: results over 3 ms late, estimating"
+			           : c->trk_estimate.load()  ? "results over 3 ms late: estimating while the offset is stable"
 			                                     : "waiting",
 			           n_exact, n_held, n_est, n_image, n_timeout, off.c_str(), step.c_str());
+			// One count per frame: which path gave it its stamp.
+			SCAM_LOG_W("leia stereo camera (android): tracking stamp paths (10 s): physical %u, held %u, estimated %u, "
+			           "waited-because-drifting %u, wait-ran-out %u, image %u, dropped %u; %u wait(s) were made only "
+			           "because the offset was not stable; the offset over the last second: %s (spread %.3f ms, moving = "
+			           "over 0.5 ms)",
+			           n_path[LEIA_TSP_PATH_PHYSICAL], n_path[LEIA_TSP_PATH_HELD], n_path[LEIA_TSP_PATH_ESTIMATED],
+			           n_path[LEIA_TSP_PATH_WAITED_DRIFT], n_path[LEIA_TSP_PATH_TIMEOUT], n_path[LEIA_TSP_PATH_IMAGE],
+			           n_path[LEIA_TSP_PATH_DROPPED], n_drift_wait,
+			           off_state == LEIA_TSP_OFFSET_STABLE   ? "STABLE"
+			           : off_state == LEIA_TSP_OFFSET_MOVING ? "MOVING"
+			                                                 : "not proven stable",
+			           (double)off_spread / 1e6);
 		}
 	}
 }
@@ -4201,6 +4254,7 @@ track_offset(xrt_plugin_stereo_camera *c, int64_t ts, int64_t pts)
 		const int64_t off = ts - pts;
 		c->trk_off_ns.store(off);
 		c->trk_off_have.store(true);
+		leia_tsp_push(&c->trk_drift, clock_ns(CLOCK_MONOTONIC), off);
 		leia_scam_skew_push(&c->trk_off, off);
 		if (!c->trk_sess_logged) {
 			leia_scam_skew_push(&c->trk_off_sess, off);
@@ -4238,7 +4292,8 @@ track_offset(xrt_plugin_stereo_camera *c, int64_t ts, int64_t pts)
 			           c->sess_fps, c->trk_lens, track_stamp_source_str(c), (double)med / 1e6, (double)lo / 1e6,
 			           (double)hi / 1e6, c->trk_sess_results, c->trk_sess_nostamp, lag.c_str(),
 			           !c->trk_stamp_phys          ? "no frame is held"
-			           : c->trk_estimate.load()   ? "frames are NOT held: stamp = image stamp - the last known offset"
+			           : c->trk_estimate.load()   ? "frames are held only while the offset moves: else stamp = image stamp - "
+			                                        "the last known offset"
 			                                      : "a frame is held for its result");
 		} else {
 			SCAM_LOG_W("leia stereo camera (android): TRACKING STAMP this session (%d fps, lens %s): the HAL gave no "
@@ -4264,6 +4319,7 @@ track_stamp_session_reset(xrt_plugin_stereo_camera *c)
 	for (auto &e : c->trk_imgs) {
 		e.ts = 0;
 	}
+	leia_tsp_reset(&c->trk_drift);
 	leia_scam_skew_reset(&c->trk_lag);
 	leia_scam_skew_reset(&c->trk_lag_dec);
 	leia_scam_skew_reset(&c->trk_off);

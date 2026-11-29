@@ -170,6 +170,9 @@ header_rows_locked(leia_scam_rec *r, const leia_scam_rec_info *i)
 	row_locked(r, "H,cam.stamp,%s,every stamp column of F A E X and the .img records; X frame_number = image stamp - "
 	              "physical stamp in ns",
 	           i->stamp_physical ? "physical" : "image");
+	row_locked(r, "H,cam.stamp_path,E row last column: 0 physical (result there) | 1 held for the result | 2 estimated "
+	              "(image stamp - last offset; results late; offset stable) | 3 waited because the offset was moving | "
+	              "4 a wait ran out (estimated) | 5 image stamp");
 	row_locked(r, "H,cam.timestamp_source,%d", i->timestamp_source);
 	if (i->manual_exposure_ns > 0) {
 		row_locked(r, "H,cam.manual_exposure,exposure_ns=%lld,iso=%d,request_ok=%d,awb_daylight=%d",
@@ -359,16 +362,21 @@ leia_scam_rec_frame(struct leia_scam_rec *r,
 }
 
 extern "C" void
-leia_scam_rec_engine(struct leia_scam_rec *r, int64_t sensor_ns, int64_t enter_boot_ns, int64_t done_boot_ns)
+leia_scam_rec_engine(struct leia_scam_rec *r,
+                     int64_t sensor_ns,
+                     int64_t enter_boot_ns,
+                     int64_t done_boot_ns,
+                     int32_t stamp_path)
 {
 	if (r == nullptr) {
 		return;
 	}
 	std::lock_guard<std::mutex> lk(r->mu);
 	// status 0 = processed; what the engine found is in CNSDK's own trace of this process.
-	row_locked(r, "E,%llu,%.6f,%.6f,%.6f,%.6f,%.6f,0,-1,-1,0,-1", (unsigned long long)r->seq_e++, (double)sensor_ns * 1e-9,
-	           (double)enter_boot_ns * 1e-9, (double)enter_boot_ns * 1e-9, (double)done_boot_ns * 1e-9,
-	           (double)done_boot_ns * 1e-9);
+	// One column after CNSDK's own: how the frame got its stamp (H,cam.stamp_path).
+	row_locked(r, "E,%llu,%.6f,%.6f,%.6f,%.6f,%.6f,0,-1,-1,0,-1,%d", (unsigned long long)r->seq_e++,
+	           (double)sensor_ns * 1e-9, (double)enter_boot_ns * 1e-9, (double)enter_boot_ns * 1e-9,
+	           (double)done_boot_ns * 1e-9, (double)done_boot_ns * 1e-9, stamp_path);
 }
 
 extern "C" void

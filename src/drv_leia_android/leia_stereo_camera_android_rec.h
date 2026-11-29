@@ -13,7 +13,9 @@
  *
  *   <take>.cam.csv      rows F (frame arrival), A (thumbnail offered),
  *                       E (the feed call: enter / done) and X (the tracking
- *                       lens's capture result), all on ONE stamp per frame, the
+ *                       lens's capture result; the E row ends with one more
+ *                       column, how the frame got its stamp, H,cam.stamp_path),
+ *                       all on ONE stamp per frame, the
  *                       one it was fed with (H,cam.stamp says which: the
  *                       lens's physical capture-result stamp, or the image's),
  *                       plus the H rows the analysis
@@ -85,9 +87,14 @@ leia_scam_rec_frame(struct leia_scam_rec *r,
                     int64_t arrival_boot_ns,
                     int64_t acquired_boot_ns);
 
-//! The feed call of that frame: E row.
+//! The feed call of that frame: E row. @p stamp_path (enum leia_tsp_path, leia_track_stamp_policy.h) goes in
+//! one column after the columns CNSDK's recorder writes, so a reader by column index is not disturbed.
 void
-leia_scam_rec_engine(struct leia_scam_rec *r, int64_t sensor_ns, int64_t enter_boot_ns, int64_t done_boot_ns);
+leia_scam_rec_engine(struct leia_scam_rec *r,
+                     int64_t sensor_ns,
+                     int64_t enter_boot_ns,
+                     int64_t done_boot_ns,
+                     int32_t stamp_path);
 
 //! The tracking lens's capture result: X row. A value the HAL did not report is -1.
 //! @p sensor_ns is the stamp the frame was fed with (the F / A / E rows and the .img record of

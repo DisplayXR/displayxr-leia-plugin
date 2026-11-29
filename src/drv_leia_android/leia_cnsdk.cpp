@@ -172,6 +172,12 @@ typedef void (*leia_shared_camera_sink_on_image_timed)(struct leia_shared_camera
                                                        struct leia_timestamp,
                                                        struct leia_capture_timing const *);
 #define leia_shared_camera_sink_on_image_timed_VERSION (1)
+// Version 1's layout on arm64, as agreed: the library reads struct_size bytes of exactly this.
+static_assert(sizeof(leia_capture_timing) == 32, "leia_capture_timing: version 1 is 32 bytes");
+static_assert(offsetof(leia_capture_timing, struct_size) == 0 && offsetof(leia_capture_timing, exposure_ns) == 8 &&
+                  offsetof(leia_capture_timing, rolling_shutter_skew_ns) == 16 &&
+                  offsetof(leia_capture_timing, timestamp_at) == 24 && offsetof(leia_capture_timing, readout) == 28,
+              "leia_capture_timing: version 1 field offsets");
 #endif
 
 // Hardware-bring-up debug logging. Gated by XRT_DEBUG_ANDROID_VERBOSE

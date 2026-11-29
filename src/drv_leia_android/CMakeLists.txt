@@ -116,6 +116,10 @@ set(DRV_LEIA_ANDROID_SOURCES
     # host-tested (tests/test_tracking_feed_stats.c, Linux CI).
     leia_tracking_feed_stats.c
     leia_tracking_feed_stats.h
+    # Wait-or-estimate policy of the fed frame's stamp. Pure C, host-tested
+    # (tests/test_track_stamp_policy.c, Linux CI).
+    leia_track_stamp_policy.c
+    leia_track_stamp_policy.h
     # Recorder of the fed tracking frames, in CNSDK's camera-trace formats (the
     # mirror latency rig's input for a take whose camera is the front pair).
     leia_stereo_camera_android_rec.cpp
