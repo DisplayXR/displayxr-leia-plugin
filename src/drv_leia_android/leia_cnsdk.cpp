@@ -149,6 +149,31 @@ static const uint64_t kDropVerboseRuns = 32;
 #include <vector>
 
 
+/*
+ * leia_shared_camera_sink_on_image_timed (experimental API, version 1): a fed
+ * camera frame WITH its capture timing, so the predictor times the sample from
+ * the frame's own exposure and rolling-shutter skew instead of its fallback
+ * constants. Agreed with CNSDK and declared here until a released header
+ * carries it: it is resolved BY NAME at run time (leia_get_experimental_api),
+ * like leia_interlacer_set_predicted_scanout_ns, and a library without it
+ * yields nullptr.
+ */
+#ifndef leia_shared_camera_sink_on_image_timed_VERSION
+typedef struct leia_capture_timing
+{
+	uint32_t struct_size;
+	int64_t exposure_ns;             //!< <= 0 = not reported
+	int64_t rolling_shutter_skew_ns; //!< first row to last row of THIS image; <= 0 = not reported
+	int32_t timestamp_at;            //!< 0 unknown, 1 exposure start of the first row, 2 readout start of the first row
+	int32_t readout;                 //!< 0 unknown (use the config), 1 rows top->bottom, 2 bottom->top, 3 cols left->right, 4 right->left
+} leia_capture_timing;
+typedef void (*leia_shared_camera_sink_on_image_timed)(struct leia_shared_camera_sink *,
+                                                       struct leia_image_desc const *,
+                                                       struct leia_timestamp,
+                                                       struct leia_capture_timing const *);
+#define leia_shared_camera_sink_on_image_timed_VERSION (1)
+#endif
+
 // Hardware-bring-up debug logging. Gated by XRT_DEBUG_ANDROID_VERBOSE
 // which is passed via cppFlags from the Android Debug build variant
 // (src/xrt/targets/openxr_android/build.gradle::debug). Compiles to
@@ -359,6 +384,10 @@ struct leia_cnsdk
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 	leia_interlacer_set_predicted_scanout_ns fn_set_predicted_scanout{nullptr};
 #endif
+	// A fed frame with its capture timing (leia_cnsdk_ext_tracking_feed_timed).
+	// nullptr on a CNSDK without the call: the frame goes in with its
+	// timestamp only (leia_shared_camera_sink_on_image).
+	leia_shared_camera_sink_on_image_timed fn_sink_on_image_timed{nullptr};
 	leia_core_get_non_predicted_eyes fn_nonpred_eyes{nullptr};
 	// #1394: the per-frame weave outcome. nullptr on a core older than
 	// LeiaInc/CNSDK#734 — we then never report a drop, which is today's
@@ -1695,6 +1724,10 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 	cnsdk->fn_set_predicted_scanout = fn_scanout;
 #endif
+	cnsdk->fn_sink_on_image_timed = LEIA_GET_EXPERIMENTAL_API(lib, leia_shared_camera_sink_on_image_timed);
+	U_LOG_W("HW_EYES: experimental API — shared_camera_sink_on_image_timed=%s (capture timing of fed tracking "
+	        "frames)",
+	        cnsdk->fn_sink_on_image_timed != nullptr ? "OK" : "MISSING");
 	cnsdk->fn_nonpred_eyes = fn_nonpred_eyes;
 	cnsdk->fn_get_last_weave_result = fn_weave_result;
 	cnsdk->fn_set_overlay_2d = fn_overlay_2d;
@@ -2536,6 +2569,33 @@ ext_intrinsics_for_core(struct leia_cnsdk *c,
 extern "C" void
 leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, int64_t ts_boottime_ns)
 {
+	leia_cnsdk_ext_tracking_feed_timed(y, width, height, ts_boottime_ns, nullptr);
+}
+
+extern "C" bool
+leia_cnsdk_ext_tracking_timed_available(void)
+{
+	std::lock_guard<std::mutex> lk(g_ext_mu);
+	bool any = false;
+	for (struct leia_cnsdk *c : g_ext_cores) {
+		std::lock_guard<std::mutex> lk2(c->ext_mu);
+		if (c->ext_in_app && c->ext_sink != nullptr) {
+			if (c->fn_sink_on_image_timed == nullptr) {
+				return false;
+			}
+			any = true;
+		}
+	}
+	return any;
+}
+
+extern "C" void
+leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
+                                   int32_t width,
+                                   int32_t height,
+                                   int64_t ts_boottime_ns,
+                                   const struct leia_cnsdk_ext_capture_timing *timing)
+{
 	if (y == nullptr || width <= 0 || height <= 0) {
 		return;
 	}
@@ -2546,6 +2606,7 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 		struct leia_shared_camera_sink *sink;
 		bool push_intr;
 		struct leia_camera_intrinsics ci;
+		leia_shared_camera_sink_on_image_timed on_image_timed;
 	};
 	std::vector<fed> sinks;
 	struct leia_cnsdk_ext_intrinsics intr;
@@ -2560,7 +2621,8 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 				// them while active, so a single early push can be lost.
 				struct leia_camera_intrinsics ci = {};
 				const bool cfg = ext_intrinsics_for_core(c, intr, width, height, &ci);
-				sinks.push_back({c->ext_sink, (cfg || intr.valid) && (c->ext_frames++ % 60u) == 0, ci});
+				sinks.push_back({c->ext_sink, (cfg || intr.valid) && (c->ext_frames++ % 60u) == 0, ci,
+				                 c->fn_sink_on_image_timed});
 			}
 		}
 	}
@@ -2576,7 +2638,19 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 			if (f.push_intr) {
 				leia_shared_camera_sink_on_intrinsics_change(f.sink, &f.ci);
 			}
-			leia_shared_camera_sink_on_image(f.sink, &d, ts);
+			if (timing != nullptr && f.on_image_timed != nullptr) {
+				// The stamp as the HAL gives it (start of exposure of the first
+				// row); the readout direction is left to the device config.
+				struct leia_capture_timing ct = {};
+				ct.struct_size = (uint32_t)sizeof(ct);
+				ct.exposure_ns = timing->exposure_ns;
+				ct.rolling_shutter_skew_ns = timing->rolling_shutter_skew_ns;
+				ct.timestamp_at = 1;
+				ct.readout = 0;
+				f.on_image_timed(f.sink, &d, ts, &ct);
+			} else {
+				leia_shared_camera_sink_on_image(f.sink, &d, ts);
+			}
 		}
 		leia_shared_camera_sink_release(f.sink);
 	}

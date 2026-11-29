@@ -538,6 +538,41 @@ void
 leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, int64_t ts_boottime_ns);
 
 /*!
+ * The capture timing of one fed frame, for the cores whose CNSDK has the timed
+ * sink call (leia_shared_camera_sink_on_image_timed, an experimental API
+ * resolved by name).
+ */
+struct leia_cnsdk_ext_capture_timing
+{
+	//! SENSOR_EXPOSURE_TIME of this frame; <= 0 = not reported.
+	int64_t exposure_ns;
+	//! SENSOR_ROLLING_SHUTTER_SKEW scaled to the rows of the fed image (first
+	//! row to last row); <= 0 = not reported.
+	int64_t rolling_shutter_skew_ns;
+};
+
+/*!
+ * True when every core that is fed in-app can take a frame WITH its capture
+ * timing (and there is at least one). False = @ref
+ * leia_cnsdk_ext_tracking_feed_timed hands the frame over with its timestamp
+ * only, as @ref leia_cnsdk_ext_tracking_feed does.
+ */
+bool
+leia_cnsdk_ext_tracking_timed_available(void);
+
+/*!
+ * As @ref leia_cnsdk_ext_tracking_feed, with the frame's capture timing
+ * (@p timing may be NULL). @p ts_boottime_ns is then the stamp exactly as the
+ * HAL gave it (start of exposure of the first row).
+ */
+void
+leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
+                                   int32_t width,
+                                   int32_t height,
+                                   int64_t ts_boottime_ns,
+                                   const struct leia_cnsdk_ext_capture_timing *timing);
+
+/*!
  * Replace the intrinsics of the fed frames (the fed lens changed while tracking
  * is in-app). Every in-app core gets them with its next frame.
  */
