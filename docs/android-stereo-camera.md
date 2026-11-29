@@ -777,6 +777,10 @@ On either, the source:
 | `debug.dxr.leia.scam_phase_restart=session\|device` | restart level (default device on the rear pair, session on the front) |
 | `debug.dxr.leia.scam_phase_repair=0` | no nearest-frame re-pairing |
 | `debug.dxr.leia.scam_phase_restart_rear=0` / `_front=1` | restarts on the rear (default on) / front (default off) pair |
+| `debug.dxr.leia.scam_front_fps=auto\|30\|60\|<n>` | the front pair's capture rate. `auto` (default) = 60 when both lenses list the capture size at 60 fps in the HAL's custom high-frame-rate table (the tablet: 1280x960 and 1280x720), else 30. At 60 the sensors run their binned mode: a frame reaches the plug-in ~40 ms after its stamp instead of 90-130 ms, exposure is at most 16.4 ms and the readout 7.8 ms (33.1 ms / 31.2 ms at 30), and the fed tracker gets 60 samples a second. A session that fails or is lost right after opening at the fast rate reopens at 30 |
+| `debug.dxr.leia.scam_track_stamp=mid\|raw` | the timestamp handed to the in-app tracker for a fed frame. `mid` (default): the sensor stamp moved to the middle of the exposure and of the readout, less the 8.5 ms the tracker adds by itself to a frame that comes without capture timing (the shared-camera sink carries a timestamp only). `raw`: the sensor stamp (start of exposure) |
+| `debug.dxr.leia.scam_track_assumed_ms=<ms>` | what the tracker is assumed to add by itself (default 8.5015 = its fallback constants 8.33 ms exposure / 2 + 8.673 ms skew / 2) |
+| `debug.dxr.leia.scam_front_exposure_us=<us>`, `debug.dxr.leia.scam_front_iso=<iso>` | measurements only: manual exposure on the front pair's stream (AE off; ISO default 400). The mirror latency rig needs a short fixed exposure (500 us) |
 | `debug.dxr.leia.scam_pair_tol_ms=<ms>` | pairing tolerance between the two lenses' image stamps (default 8; always capped at 0.3 frame period) |
 | `debug.dxr.leia.scam_still_quality=<50..100>` | v8: JPEG quality of the still (default 95) |
 | `debug.dxr.leia.scam_hal_af=1` | v8: use the HAL's AF (continuous, tap-to-focus) instead of AF off + one distance |

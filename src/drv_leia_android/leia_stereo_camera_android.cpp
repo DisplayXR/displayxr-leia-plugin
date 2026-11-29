@@ -143,6 +143,20 @@ constexpr int64_t kPairToleranceNs = 1 * kNsPerMs;
 //! debug.dxr.leia.scam_pair_tol_ms overrides it.
 constexpr int64_t kPairTolDefaultNs = 8 * kNsPerMs;
 constexpr uint32_t kTrackW = 640, kTrackH = 480;    //!< the in-app detector accepts only this
+/*!
+ * What CNSDK's predictor adds to the stamp of a fed frame by itself. The
+ * shared-camera sink carries a timestamp and nothing else, so the predictor
+ * times such a frame with its fallback constants (device traces of the fed
+ * path: H,predictor.camera_timing source=3, fallback=constants): 8.33 ms
+ * exposure and 8.673 ms rolling-shutter skew, i.e. stamp + exposure / 2 +
+ * skew / 2 = stamp + 8.50 ms at the image centre. The stereo stream's lens
+ * runs auto-exposure up to a frame period in its own sensor mode (measured on
+ * the tablet: 33.1 ms / 31.2 ms skew at 30 fps, 8.3 .. 16.4 ms / 7.8 ms at
+ * 60 fps), so its real sample time differs from that by -4 .. +24 ms with the
+ * light and the rate (stamp_for_tracker).
+ * debug.dxr.leia.scam_track_assumed_ms overrides it.
+ */
+constexpr int64_t kTrackAssumedOffsetNs = 8501500;
 constexpr int kEyeMaxImages = 4;
 //! Readers of a large capture (kStreamMaxDefault raised by the knob): kPendingPerEye + 1.
 constexpr int kEyeMaxImagesLarge = 3;
@@ -2725,6 +2739,39 @@ struct xrt_plugin_stereo_camera
 	std::atomic<bool> trk_quit{false};
 	std::atomic<uint64_t> trk_in{0}, trk_fed{0};
 	std::atomic<int64_t> trk_busy_ns{0};
+	/*
+	 * Timing of the fed tracking frame (tracking_feeder's 10 s report). The
+	 * stamp is the image's sensor timestamp (BOOTTIME, start of exposure).
+	 * Under trk_mu: the frame's arrival in the reader callback, the start and
+	 * the end of the feed call, each as time after the stamp.
+	 */
+	leia_scam_skew_window lat_trk_arrive{}, lat_trk_feed{}, lat_trk_done{};
+	//! The tracking lens's newest capture result (HAL thread writes): exposure
+	//! time and rolling-shutter skew of its sensor mode; 0 = not reported yet.
+	std::atomic<int64_t> trk_exposure_ns{0}, trk_rs_skew_ns{0};
+	//! How the fed stamp is made (stamp_for_tracker): true = moved to the middle
+	//! of the exposure and of the readout; false = the raw sensor stamp.
+	bool trk_stamp_mid{true};
+	//! What the tracker itself adds to a stamp that comes without capture
+	//! timing (kTrackAssumedOffsetNs; debug.dxr.leia.scam_track_assumed_ms).
+	int64_t trk_assumed_ns{0};
+	std::atomic<int64_t> trk_shift_ns{0}; //!< the shift last applied (report)
+	/*
+	 * The front pair's capture rate (pick_front_fps): 60 where the HAL lists
+	 * the capture at 60 fps, else 30. At 60 the sensors run their binned mode
+	 * (8.3 ms exposure at most, 7.8 ms readout on the tablet, against 33 ms /
+	 * 31 ms in the full-array 30 fps mode), a frame reaches us ~40 ms after
+	 * its stamp instead of 90-130 ms, and the tracker gets twice the samples.
+	 * A session that fails at the fast rate falls back to 30 for this open.
+	 */
+	int front_fps{30};
+	bool front_fps_failed{false};
+	/*
+	 * Latency of the stream (report_pairing's 10 s line), as time after the
+	 * pair's sensor stamp. Under pair_mu: each lens's image arrival, the pair
+	 * published (packed), the pack's own cost, the pair handed to the runtime.
+	 */
+	leia_scam_skew_window lat_arrive[2]{}, lat_publish{}, lat_pack{}, lat_handoff{};
 
 	// Watchdog / lifecycle.
 	std::atomic<bool> closing{false};
@@ -2922,6 +2969,7 @@ push_tracking(xrt_plugin_stereo_camera *c, const uint8_t *y, int32_t stride, int
 		}
 		c->trk_ts_boot = ts_boot;
 		c->trk_have = true; // latest wins: an unconsumed older frame is overwritten
+		leia_scam_skew_push(&c->lat_trk_arrive, clock_ns(CLOCK_BOOTTIME) - ts_boot);
 	}
 	c->trk_in++;
 	c->trk_cv.notify_one();
@@ -3016,8 +3064,14 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		memset(b.data.data() + (size_t)2 * c->w * c->h, 128, need - (size_t)2 * c->w * c->h);
 	}
 	leia_scam_eye_geom g{c->cap_w, c->cap_h, c->crop_w, c->crop_h, c->rot};
+	const int64_t pack_t0 = clock_ns(CLOCK_BOOTTIME);
 	pack_eye_geom(vl, b.data.data(), g, c->w, c->h, 0);
 	pack_eye_geom(vr, b.data.data(), g, c->w, c->h, c->w);
+	{
+		const int64_t pack_t1 = clock_ns(CLOCK_BOOTTIME);
+		leia_scam_skew_push(&c->lat_pack, pack_t1 - pack_t0);
+		leia_scam_skew_push(&c->lat_publish, pack_t1 - ts_boot);
+	}
 	b.seq = ++c->seq;
 	const int64_t off = boot_minus_mono_ns();
 	b.time_mono_ns = ts_boot - off;
@@ -3085,6 +3139,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		}
 		int64_t ts = 0;
 		AImage_getTimestamp(img, &ts);
+		const int64_t arrived_boot = clock_ns(CLOCK_BOOTTIME);
 		// The tracking frame comes from EVERY main-lens image, before and
 		// independent of pairing: CNSDK resets its predictor on a >70 ms gap,
 		// so one lost pair must never become a lost tracking frame. Only this
@@ -3110,6 +3165,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		}
 		auto &mine = c->pend[eye];
 		auto &other = c->pend[1 - eye];
+		leia_scam_skew_push(&c->lat_arrive[eye], arrived_boot - ts);
 		// The frame period from this lens's own consecutive stamps, so the
 		// tolerance can never span two frames (leia_scam_pair_tolerance_ns).
 		if (c->last_img_ts[eye] != 0 && ts > c->last_img_ts[eye] && ts - c->last_img_ts[eye] < 200 * kNsPerMs) {
@@ -3191,6 +3247,42 @@ on_eye_r(void *ctx, AImageReader *r)
  * open, and again from the feeder once a core knows its tracking camera when
  * open had to guess (tracking_feeder). Returns true when the choice changed.
  */
+/*!
+ * The rate the front pair is asked for. 60 when BOTH lenses list the pair's
+ * capture size at 60 fps in the HAL's custom high-frame-rate table
+ * (org.quic.camera2.customhfrfps.info.CustomHFRFpsTable: w, h, fps, batch per
+ * entry; the tablet lists 1280x960 and 1280x720 at 60), else 30: the standard
+ * AE_AVAILABLE_TARGET_FPS_RANGES stop at 30 on that HAL although the session
+ * runs at 60 (measured: 58-60 pairs/s, the binned sensor mode).
+ * debug.dxr.leia.scam_front_fps=30|60|N overrides it ("auto" = this rule).
+ */
+int
+pick_front_fps(const pair_desc &d)
+{
+	const std::string want = prop_str("debug.dxr.leia.scam_front_fps", "auto");
+	const int forced = atoi(want.c_str());
+	if (forced >= 10 && forced <= 120) {
+		SCAM_LOG_W("leia stereo camera (android): front pair rate %d fps (forced by debug.dxr.leia.scam_front_fps)",
+		           forced);
+		return forced;
+	}
+	bool both = true;
+	for (const char *id : {d.main_id, d.sub_id}) {
+		std::vector<int32_t> tbl;
+		bool listed = false;
+		if (read_vendor_i32(id, "org.quic.camera2.customhfrfps.info.CustomHFRFpsTable", tbl)) {
+			for (size_t i = 0; i + 3 < tbl.size(); i += 4) {
+				listed = listed || ((uint32_t)tbl[i] == d.cap_w && (uint32_t)tbl[i + 1] == d.cap_h && tbl[i + 2] == 60);
+			}
+		}
+		both = both && listed;
+	}
+	SCAM_LOG_W("leia stereo camera (android): front pair rate %d fps (%ux%u per lens %s at 60 fps by both lenses' "
+	           "HAL tables)",
+	           both ? 60 : 30, d.cap_w, d.cap_h, both ? "is listed" : "is not listed");
+	return both ? 60 : 30;
+}
+
 bool
 pick_tracking_lens(xrt_plugin_stereo_camera *c)
 {
@@ -3258,7 +3350,7 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 			nm = leia_scam_parse_sensor_modes(tbl.data(), tbl.size(), modes, 8);
 		}
 		double r = leia_scam_track_fov_ratio(c->desc.array_w, c->desc.array_h, modes, nm, c->desc.cap_w, c->desc.cap_h,
-		                                     30, kTrackW, kTrackH, trk_fps);
+		                                     (uint32_t)c->front_fps, kTrackW, kTrackH, trk_fps);
 		const char *src = "sensor-mode table";
 		if (r > 0.0 && c->desc.cap_w * 3 > c->desc.cap_h * 4) {
 			r *= (double)c->desc.cap_h * 4.0 / (3.0 * (double)c->desc.cap_w); // our 4:3 cut of a wider capture
@@ -3276,8 +3368,8 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 		ei.fov_ratio = r;
 		snprintf(ei.lens, sizeof(ei.lens), "%s", c->trk_lens);
 		SCAM_LOG_W("leia stereo camera (android): tracking frame field = %.4f x the tracker's own %ux%u@%u "
-		           "capture (%s; %zu sensor mode(s); our %ux%u@30 cut to 640x480); block-derived fx %.1f",
-		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, tl.fx);
+		           "capture (%s; %zu sensor mode(s); our %ux%u@%d cut to 640x480); block-derived fx %.1f",
+		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, c->front_fps, tl.fx);
 	}
 	c->trk_intr = ei; // handed over by start_locked, around the actual open
 	c->trk_lens_guessed = forced.empty() && !have_cfg;
@@ -3321,6 +3413,43 @@ dump_tracking_frame(xrt_plugin_stereo_camera *c, const std::string &path, const 
  * /sdcard/Android/data/<pkg>/files) and the next fed frame is written beside it
  * as dxr_track_frame.pgm.
  */
+std::string
+skew_str(const leia_scam_skew_window &w);
+
+/*!
+ * The timestamp handed to the tracker for a frame whose sensor stamp is
+ * @p ts_boot (start of exposure, BOOTTIME).
+ *
+ * CNSDK's predictor wants the time the eyes were actually sampled: stamp +
+ * exposure / 2 + rolling-shutter skew x (eye row / rows). Its own camera hands
+ * it the capture result for that; the shared-camera sink has no such field, so
+ * for a fed frame it falls back to constants that amount to stamp + 8.5 ms
+ * (kTrackAssumedOffsetNs). The stereo stream's lens runs
+ * auto-exposure up to a whole frame period and its own sensor mode, so the
+ * real offset is larger and changes with the light; the difference would go
+ * straight into the prediction as a timing error. The stamp is therefore moved
+ * by (exposure / 2 + skew / 2) - the assumed offset, so that what the predictor
+ * computes is the middle of this frame's exposure at the image centre. The
+ * eye's own row is not known here; the predictor's row term (its assumed skew
+ * x (row / rows - 1/2)) stays, with the service camera's skew.
+ *
+ * Bounded to [-10, +60] ms; nothing reported yet = the raw stamp.
+ * debug.dxr.leia.scam_track_stamp=raw turns it off.
+ */
+int64_t
+stamp_for_tracker(xrt_plugin_stereo_camera *c, int64_t ts_boot)
+{
+	const int64_t e = c->trk_exposure_ns.load(std::memory_order_relaxed);
+	const int64_t k = c->trk_rs_skew_ns.load(std::memory_order_relaxed);
+	int64_t shift = 0;
+	if (c->trk_stamp_mid && e > 0) {
+		shift = e / 2 + (k > 0 ? k / 2 : 0) - c->trk_assumed_ns;
+		shift = std::max<int64_t>(-10 * kNsPerMs, std::min<int64_t>(60 * kNsPerMs, shift));
+	}
+	c->trk_shift_ns.store(shift, std::memory_order_relaxed);
+	return ts_boot + shift;
+}
+
 void
 tracking_feeder(xrt_plugin_stereo_camera *c)
 {
@@ -3358,8 +3487,14 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 		}
 		if (have) {
 			const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
-			leia_cnsdk_ext_tracking_feed(local.data(), (int32_t)kTrackW, (int32_t)kTrackH, ts);
+			const int64_t b0 = clock_ns(CLOCK_BOOTTIME);
+			leia_cnsdk_ext_tracking_feed(local.data(), (int32_t)kTrackW, (int32_t)kTrackH, stamp_for_tracker(c, ts));
 			const int64_t t1 = clock_ns(CLOCK_MONOTONIC);
+			{
+				std::lock_guard<std::mutex> lk(c->trk_mu);
+				leia_scam_skew_push(&c->lat_trk_feed, b0 - ts);
+				leia_scam_skew_push(&c->lat_trk_done, b0 + (t1 - t0) - ts);
+			}
 			leia_tfs_on_feed(&stats, t0, t1);
 			c->trk_busy_ns += t1 - t0;
 			c->trk_fed++;
@@ -3399,6 +3534,29 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			           "faces %.1f/s of %.1f polls/s, lens %s",
 			           r.captured_per_s, r.fed_per_s, r.avg_call_ms, r.max_call_ms, r.max_gap_ms,
 			           (unsigned long long)r.stalls, r.faces_per_s, r.polls_per_s, c->trk_lens);
+			// When the fed frame is, against its sensor stamp, and what stamp the
+			// tracker got for it (stamp_for_tracker).
+			std::string arrive, feed, done;
+			{
+				std::lock_guard<std::mutex> lk(c->trk_mu);
+				arrive = skew_str(c->lat_trk_arrive);
+				feed = skew_str(c->lat_trk_feed);
+				done = skew_str(c->lat_trk_done);
+				leia_scam_skew_reset(&c->lat_trk_arrive);
+				leia_scam_skew_reset(&c->lat_trk_feed);
+				leia_scam_skew_reset(&c->lat_trk_done);
+			}
+			SCAM_LOG_W("leia stereo camera (android): tracking timing (10 s), after the sensor stamp (BOOTTIME, start "
+			           "of exposure), min/med/max: frame arrives %s, feed starts %s, feed returns %s; lens %s exposure "
+			           "%.2f ms, rolling-shutter skew %.2f ms; stamp handed to the tracker = sensor stamp %+.2f ms (%s)",
+			           arrive.c_str(), feed.c_str(), done.c_str(), c->trk_lens,
+			           (double)c->trk_exposure_ns.load() / 1e6, (double)c->trk_rs_skew_ns.load() / 1e6,
+			           (double)c->trk_shift_ns.load() / 1e6,
+			           !c->trk_stamp_mid
+			               ? "raw: debug.dxr.leia.scam_track_stamp=raw"
+			               : c->trk_exposure_ns.load() > 0
+			                     ? "middle of the exposure and of the readout, less what the tracker adds itself"
+			                     : "raw: no capture result for the lens yet");
 		}
 	}
 }
@@ -3560,6 +3718,18 @@ capture_completed(xrt_plugin_stereo_camera *c,
 		int64_t pts = 0;
 		read_hal_result(phys[i], is_left ? &rec.left : &rec.right, &pts);
 		(is_left ? rec.have_left : rec.have_right) = true;
+		if (!from_still && c->track && strcmp(ids[i], c->trk_lens) == 0) {
+			// The tracking lens's exposure and readout time (stamp_for_tracker).
+			const leia_scam_hal_result &hr = is_left ? rec.left : rec.right;
+			if (hr.have_exposure && hr.exposure_ns > 0) {
+				c->trk_exposure_ns.store(hr.exposure_ns, std::memory_order_relaxed);
+			}
+			ACameraMetadata_const_entry e{};
+			if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW, &e) == ACAMERA_OK &&
+			    e.count > 0 && e.data.i64[0] > 0) {
+				c->trk_rs_skew_ns.store(e.data.i64[0], std::memory_order_relaxed);
+			}
+		}
 		if (ts == 0) {
 			ts = pts;
 		}
@@ -4151,7 +4321,32 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 		}
 	}
 	if (ok) {
-		const int32_t fps[2] = {30, 30};
+		int32_t fps[2] = {30, 30};
+		if (c->desc.front) {
+			// The front pair's rate (pick_front_fps), and for measurements a
+			// manual exposure (the mirror latency rig needs a short, fixed one):
+			//  debug.dxr.leia.scam_front_exposure_us=U  manual exposure (AE off), with
+			//  debug.dxr.leia.scam_front_iso=I          its sensitivity (default 400)
+			if (!c->front_fps_failed) {
+				fps[0] = fps[1] = c->front_fps;
+			}
+			const int exp_us = atoi(prop_str("debug.dxr.leia.scam_front_exposure_us", "0").c_str());
+			const int iso = atoi(prop_str("debug.dxr.leia.scam_front_iso", "400").c_str());
+			if (exp_us > 0) {
+				const uint8_t ae_off = ACAMERA_CONTROL_AE_MODE_OFF;
+				const int64_t exp_ns = (int64_t)exp_us * 1000;
+				const int64_t dur_ns = 1000000000LL / fps[1];
+				const int32_t sens = iso > 0 ? iso : 400;
+				ACaptureRequest_setEntry_u8(c->req, ACAMERA_CONTROL_AE_MODE, 1, &ae_off);
+				ACaptureRequest_setEntry_i64(c->req, ACAMERA_SENSOR_EXPOSURE_TIME, 1, &exp_ns);
+				ACaptureRequest_setEntry_i64(c->req, ACAMERA_SENSOR_FRAME_DURATION, 1, &dur_ns);
+				ACaptureRequest_setEntry_i32(c->req, ACAMERA_SENSOR_SENSITIVITY, 1, &sens);
+			}
+			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s (debug.dxr.leia.scam_front_fps), "
+			           "exposure %s",
+			           fps[1], c->front_fps_failed ? " (the faster rate failed on this open)" : "",
+			           exp_us > 0 ? "MANUAL (debug.dxr.leia.scam_front_exposure_us / _iso)" : "auto");
+		}
 		ACaptureRequest_setEntry_i32(c->req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
 		if (c->still_req != nullptr) {
 			// The still request runs inside the stream: same rate, upright-agnostic
@@ -4192,6 +4387,12 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 		}
 	}
 	free_session_objs(old); // the device already closed the old session when the new one was created
+	if (!ok && c->desc.front && c->front_fps > 30 && !c->front_fps_failed) {
+		c->front_fps_failed = true;
+		SCAM_LOG_W("leia stereo camera (android): the front pair's session did not start at %d fps: the next "
+		           "attempt of this open asks for 30",
+		           c->front_fps);
+	}
 	if (!ok) {
 		session_objs mine = take_session_locked(c);
 		if (mine.session != nullptr) {
@@ -4413,6 +4614,18 @@ report_pairing(xrt_plugin_stereo_camera *c)
 	int64_t tol, period;
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
+		// Where the stream's latency goes, as time after the pair's sensor stamp
+		// (start of exposure): the HAL's delivery of each lens, then ours.
+		SCAM_LOG_W("leia stereo camera (android): stream latency (10 s), after the sensor stamp, min/med/max: "
+		           "left image arrives %s, right image arrives %s, pair packed %s (pack cost %s), handed to the "
+		           "runtime %s",
+		           skew_str(c->lat_arrive[0]).c_str(), skew_str(c->lat_arrive[1]).c_str(),
+		           skew_str(c->lat_publish).c_str(), skew_str(c->lat_pack).c_str(), skew_str(c->lat_handoff).c_str());
+		leia_scam_skew_reset(&c->lat_arrive[0]);
+		leia_scam_skew_reset(&c->lat_arrive[1]);
+		leia_scam_skew_reset(&c->lat_publish);
+		leia_scam_skew_reset(&c->lat_pack);
+		leia_scam_skew_reset(&c->lat_handoff);
 		img = skew_str(c->img_dt);
 		rej = c->rejected;
 		un_l = c->unpaired[0];
@@ -4822,7 +5035,17 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 		// this). Reopening into it again only crashes the HAL again, and every
 		// crash also drops the tracking camera.
 		const bool early = c->opened_ns != 0 && (last == 0 || now - c->opened_ns < kEarlyFailNs);
-		c->early_fails = early ? c->early_fails + 1 : 0;
+		if (early && c->desc.front && c->front_fps > 30 && !c->front_fps_failed) {
+			// The first early loss at the fast rate is charged to the rate, not to
+			// the device: the reopen asks for 30 and counts from zero.
+			c->front_fps_failed = true;
+			c->early_fails = 0;
+			SCAM_LOG_W("leia stereo camera (android): front pair lost right after opening at %d fps: reopening "
+			           "at 30",
+			           c->front_fps);
+		} else {
+			c->early_fails = early ? c->early_fails + 1 : 0;
+		}
 		std::lock_guard<std::mutex> lk(c->cam_mu);
 		teardown_locked(c);
 		handover_locked(c, false);
@@ -5183,7 +5406,14 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		const double v = t.empty() ? -1.0 : atof(t.c_str());
 		c->pair_tol_cfg_ns = v > 0.0 && v < 100.0 ? (int64_t)(v * 1e6) : kPairTolDefaultNs;
 	}
+	c->front_fps = c->desc.front ? pick_front_fps(c->desc) : 30;
 	c->track = c->desc.front && prop_bool("debug.dxr.leia.scam_track", true);
+	c->trk_stamp_mid = prop_str("debug.dxr.leia.scam_track_stamp", "mid") != "raw";
+	{
+		const std::string a = prop_str("debug.dxr.leia.scam_track_assumed_ms", "");
+		const double v = a.empty() ? -1.0 : atof(a.c_str());
+		c->trk_assumed_ns = v >= 0.0 && v < 50.0 ? (int64_t)(v * 1e6) : kTrackAssumedOffsetNs;
+	}
 
 	if (c->track) {
 		// The intrinsics of the lens fed to this process's cores once tracking is
@@ -5234,6 +5464,7 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 				c->held = c->ready;
 				c->ready = -1;
 				const sbs_buf &b = c->bufs[c->held];
+				leia_scam_skew_push(&c->lat_handoff, clock_ns(CLOCK_MONOTONIC) - b.time_mono_ns);
 				memset(out, 0, sizeof(*out));
 				out->sequence = b.seq;
 				out->time_ns = b.time_mono_ns;
