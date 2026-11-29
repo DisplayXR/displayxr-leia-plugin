@@ -5182,7 +5182,9 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	auto why = xrt_plugin_stereo_camera::fps_why::NONE;
 	camera_status_t why_st = ACAMERA_OK;
 	c->sess_images.store(0);
-	track_stamp_session_reset(c);
+#ifdef LEIA_SCAM_V8
+	track_stamp_session_reset(c); // capture results (and so the physical stamp) exist only with the v8 slots
+#endif
 	if (ok) {
 		c->ses_cb = {c, ses_noop, ses_noop, ses_noop};
 		const camera_status_t st = ACameraDevice_createCaptureSessionWithSessionParameters(
