@@ -194,6 +194,29 @@ main(void)
 	leia_scam_lens_for_stream(&f.main, 3264, 2448, 480, 480, &t);
 	NEAR(t.cx, (1624.2 - 1632.0) * (480.0 / 2448.0) + 240.0, 1e-9);
 
+	// Tablet: a block expressed at 3264x2448 on a 3280x2464 active array is the
+	// whole array scaled, each axis by its own ratio (pixel-centre aware), not a
+	// width-scaled centred crop.
+	{
+		struct leia_scam_factory_calib a;
+		leia_scam_factory_to_array(&f, 3264, 2448, 3280, 2464, &a);
+		const double sx = 3280.0 / 3264.0, sy = 2464.0 / 2448.0;
+		NEAR(a.main.fx, f.main.fx * sx, 1e-9);
+		NEAR(a.main.fy, f.main.fy * sy, 1e-9);
+		NEAR(a.main.cx, (f.main.cx + 0.5) * sx - 0.5, 1e-9);
+		NEAR(a.main.cy, (f.main.cy + 0.5) * sy - 0.5, 1e-9);
+		NEAR(a.sub.fy, f.sub.fy * sy, 1e-9);
+		NEAR(a.sub.cy, (f.sub.cy + 0.5) * sy - 0.5, 1e-9);
+		// The image centre maps to the image centre on both axes.
+		struct leia_scam_factory_calib c = f;
+		c.main.cx = 3264.0 / 2.0 - 0.5;
+		c.main.cy = 2448.0 / 2.0 - 0.5;
+		leia_scam_factory_to_array(&c, 3264, 2448, 3280, 2464, &a);
+		NEAR(a.main.cx, 3280.0 / 2.0 - 0.5, 1e-9);
+		NEAR(a.main.cy, 2464.0 / 2.0 - 0.5, 1e-9);
+		CHECK(a.main.d[0] == f.main.d[0] && a.T[0] == f.T[0]);
+	}
+
 	// Phone-class: a vertical pair whose block is expressed at the largest 4:3
 	// output (4192x3144), not at the 4576x3168 array.
 	{

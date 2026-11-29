@@ -243,6 +243,26 @@ leia_scam_served_to_factory(const struct leia_scam_served_stereo *s,
                             struct leia_scam_factory_calib *out,
                             double *out_delta_deg);
 
+/*!
+ * The "stereoCalibrations" entries of a whole display config @p json, as the
+ * display-config service serves it (readDisplayConfig; CNSDK's
+ * leia_stereo_calibration contract, deviceConfig.h): up to @p cap usable
+ * entries into @p out (schema 1, imageSize, both lenses with fx fy cx cy and at
+ * most 8 distortion terms, R_1_from_0, T_mm_1_from_0, a logical id), in file
+ * order; unusable entries are dropped. Returns false when the JSON does not
+ * parse (nothing in @p out is meaningful then). No section = true, 0 entries.
+ */
+bool
+leia_scam_served_parse_config(const char *json,
+                              size_t len,
+                              struct leia_scam_served_stereo *out,
+                              size_t cap,
+                              size_t *out_count);
+
+//! The entry of @p logical_id in @p all (the LAST one of that id, as CNSDK), or NULL.
+const struct leia_scam_served_stereo *
+leia_scam_served_find(const struct leia_scam_served_stereo *all, size_t n, const char *logical_id);
+
 //! SHA-256 of @p len bytes.
 void
 leia_scam_sha256(const uint8_t *data, size_t len, uint8_t out[32]);

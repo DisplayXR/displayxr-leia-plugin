@@ -124,10 +124,83 @@ spirv_shaders(
 )
 list(APPEND DRV_LEIA_ANDROID_SOURCES ${LEIA_ANDROID_SHADER_HEADERS})
 
+# --- Display-config bridge (stereo camera calibration) ---------------------
+#
+# The stereo camera reads the display config's "stereoCalibrations" from the
+# display-config service itself (bind + readDisplayConfig, as the CNSDK core
+# does) and watches the calibration app's DISPLAY_CONFIG_CHANGED broadcast.
+# Both need a little Java (a ServiceConnection, a BroadcastReceiver): it is
+# compiled here (javac + d8 from an Android SDK) into a dex the .so carries
+# and loads with InMemoryDexClassLoader. Without the tools the plug-in builds
+# without the bridge and logs why at run time (it then only sees the record
+# through a CNSDK core of its process). DXR_LEIA_DCFG_BRIDGE=OFF forces that.
+option(DXR_LEIA_DCFG_BRIDGE "Build the display-config bridge dex (needs javac + an Android SDK)" ON)
+set(_dcfg_ok FALSE)
+if(DXR_LEIA_DCFG_BRIDGE)
+    find_package(Java COMPONENTS Development QUIET)
+    set(_sdk_cands "$ENV{ANDROID_SDK_ROOT}" "$ENV{ANDROID_HOME}")
+    if(DEFINED ANDROID_NDK)
+        get_filename_component(_ndk_parent "${ANDROID_NDK}/../.." ABSOLUTE)
+        list(APPEND _sdk_cands "${_ndk_parent}")
+    endif()
+    set(_android_jar "")
+    set(_d8 "")
+    foreach(_sdk IN LISTS _sdk_cands)
+        if(_sdk STREQUAL "" OR NOT IS_DIRECTORY "${_sdk}/platforms" OR NOT IS_DIRECTORY "${_sdk}/build-tools")
+            continue()
+        endif()
+        file(GLOB _jars "${_sdk}/platforms/android-*/android.jar")
+        file(GLOB _d8s "${_sdk}/build-tools/*/d8")
+        if(_jars AND _d8s)
+            list(SORT _jars COMPARE NATURAL ORDER DESCENDING)
+            list(SORT _d8s COMPARE NATURAL ORDER DESCENDING)
+            list(GET _jars 0 _android_jar)
+            list(GET _d8s 0 _d8)
+            break()
+        endif()
+    endforeach()
+    if(Java_JAVAC_EXECUTABLE AND _android_jar AND _d8)
+        set(_dcfg_ok TRUE)
+    else()
+        message(WARNING "drv_leia_android: no javac / Android SDK (android.jar + d8) found "
+                        "(javac='${Java_JAVAC_EXECUTABLE}', android.jar='${_android_jar}', d8='${_d8}'): "
+                        "building WITHOUT the display-config bridge. Set ANDROID_SDK_ROOT to an SDK with "
+                        "platforms/ and build-tools/.")
+    endif()
+endif()
+if(_dcfg_ok)
+    set(_dcfg_java "${CMAKE_CURRENT_SOURCE_DIR}/java/com/leia/displayxr/scam/DisplayConfigBridge.java")
+    set(_dcfg_dir "${CMAKE_CURRENT_BINARY_DIR}/dcfg_bridge")
+    set(_dcfg_c "${_dcfg_dir}/leia_dcfg_dex.c")
+    add_custom_command(
+        OUTPUT "${_dcfg_c}"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${_dcfg_dir}/classes" "${_dcfg_dir}/dex"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_dcfg_dir}/classes" "${_dcfg_dir}/dex"
+        COMMAND "${Java_JAVAC_EXECUTABLE}" -source 1.8 -target 1.8 -Xlint:-options
+                -bootclasspath "${_android_jar}" -d "${_dcfg_dir}/classes" "${_dcfg_java}"
+        COMMAND ${CMAKE_COMMAND} "-DCLASSES=${_dcfg_dir}/classes" "-DD8=${_d8}" "-DJAR=${_android_jar}"
+                "-DOUTDIR=${_dcfg_dir}/dex" -P "${CMAKE_CURRENT_SOURCE_DIR}/run_d8.cmake"
+        COMMAND ${CMAKE_COMMAND} "-DIN=${_dcfg_dir}/dex/classes.dex" "-DOUT=${_dcfg_c}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_dex.cmake"
+        DEPENDS "${_dcfg_java}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_dex.cmake"
+                "${CMAKE_CURRENT_SOURCE_DIR}/run_d8.cmake"
+        COMMENT "Building the display-config bridge dex"
+        VERBATIM)
+    list(APPEND DRV_LEIA_ANDROID_SOURCES "${_dcfg_c}")
+    message(STATUS "drv_leia_android: display-config bridge ON (d8 ${_d8}, ${_android_jar})")
+endif()
+list(APPEND DRV_LEIA_ANDROID_SOURCES
+    leia_display_config_android.cpp
+    leia_display_config_android.h
+)
+
 add_library(dxrp050_leia_cnsdk SHARED ${DRV_LEIA_ANDROID_SOURCES})
 
 # Build identity for the iface's .version (#47).
 target_compile_definitions(dxrp050_leia_cnsdk PRIVATE DXR_PLUGIN_GIT_DESC="${DXR_PLUGIN_GIT_DESC}")
+if(_dcfg_ok)
+    target_compile_definitions(dxrp050_leia_cnsdk PRIVATE DXR_LEIA_HAVE_DCFG_DEX=1)
+endif()
 
 target_include_directories(dxrp050_leia_cnsdk PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}

@@ -580,10 +580,20 @@ leia_scam_factory_to_array(const struct leia_scam_factory_calib *f,
 		return;
 	}
 	const double aw = (double)array_w, ah = (double)array_h, w = (double)ref_w, h = (double)ref_h;
+	// A reference of the array's own aspect (within 1 %: 3264x2448 against a
+	// 3280x2464 array) is a scaled readout of the WHOLE array, not a centred
+	// crop of it: each axis has its own ratio, pixel-centre aware.
+	const bool same_aspect = fabs(w * ah - h * aw) <= 0.01 * h * aw;
 	struct leia_scam_lens *ls[2] = {&out->main, &out->sub};
 	for (int i = 0; i < 2; i++) {
 		struct leia_scam_lens *l = ls[i];
-		if (w * ah >= h * aw) {
+		if (same_aspect) {
+			const double sx = aw / w, sy = ah / h;
+			l->fx *= sx;
+			l->fy *= sy;
+			l->cx = (l->cx + 0.5) * sx - 0.5;
+			l->cy = (l->cy + 0.5) * sy - 0.5;
+		} else if (w * ah >= h * aw) {
 			// The reference is at least as wide: it was scaled from the full width.
 			const double s = w / aw;
 			l->fx /= s;

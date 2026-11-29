@@ -413,6 +413,14 @@ static struct xrt_plugin_iface g_leia_android_iface = {
     .stereo_camera_release_frame = leia_stereo_camera_android_release_frame,
     .stereo_camera_close = leia_stereo_camera_android_close,
 #endif
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION
+    /*
+     * A calibration that changes after the pair was listed (the served
+     * display-config record read late, a calibration app's Save / Repair):
+     * the runtime polls this and re-reads stereo_camera_get_calibration.
+     */
+    .stereo_camera_get_calibration_generation = leia_stereo_camera_android_get_calibration_generation,
+#endif
 };
 
 

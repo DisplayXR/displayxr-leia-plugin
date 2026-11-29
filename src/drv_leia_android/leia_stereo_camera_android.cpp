@@ -54,6 +54,7 @@
 
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_user_calib.h"
+#include "leia_display_config_android.h"
 #include "leia_tracking_feed_stats.h"
 #include "leia_cnsdk.h"
 
@@ -72,12 +73,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <dlfcn.h>
+
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -793,6 +798,10 @@ struct pair_desc
 	bool factory_explicit{false};
 	//! Why the factory block is absent (for the source log line).
 	std::string block_why;
+	//! The calibration generation (stereo_camera_get_calibration_generation):
+	//! moves whenever the published calibration's source or numbers change.
+	uint32_t calib_gen{0};
+	uint64_t calib_fp{0}; //!< fingerprint of what calib_gen describes (0 = none yet)
 };
 
 std::mutex g_mu;
@@ -802,6 +811,30 @@ ACameraManager *g_mgr = nullptr;
 int64_t g_user_calib_read_ns = 0; //!< CLOCK_MONOTONIC of the last user-calibration read
 constexpr int64_t kUserCalibRereadNs = 1000 * kNsPerMs;
 constexpr int64_t kUserCalibUnreachableRetryNs = 30000 * kNsPerMs;
+
+/*
+ * The display config read directly from the display-config service
+ * (leia_display_config_android.h), not through a CNSDK core: before the pairs
+ * are first listed (bounded, kDcfgFirstReadMs), then again on every camera
+ * open, on g_dcfg_worker. A record that changes moves the pair's calibration
+ * generation, which the runtime polls.
+ */
+constexpr int64_t kDcfgFirstReadMs = 1500;
+constexpr int64_t kDcfgReadMs = 2000;
+enum dcfg_state
+{
+	DCFG_UNKNOWN, //!< never read
+	DCFG_OK,      //!< g_dcfg_served is the service's current section
+	DCFG_FAILED,  //!< the last read failed: g_dcfg_why
+};
+std::mutex g_dcfg_mu; //!< guards the g_dcfg_* state below (never held across a read)
+int g_dcfg_state = DCFG_UNKNOWN;
+std::vector<leia_scam_served_stereo> g_dcfg_served;
+std::string g_dcfg_why;
+std::string g_dcfg_logged; //!< the outcome last logged (one WARN per change)
+//! Published per listed index for the runtime's lock-free generation poll.
+constexpr size_t kMaxPairs = 4;
+std::atomic<uint32_t> g_calib_gen_pub[kMaxPairs];
 
 leia_scam_factory_calib
 oriented_factory(const pair_desc &p);
@@ -838,13 +871,37 @@ apply_served_locked(pair_desc &p, std::string &why, std::string &state)
 	}
 	leia_scam_served_stereo srv;
 	memset(&srv, 0, sizeof(srv));
-	const int r = leia_cnsdk_find_stereo_calibration(p.logical_id, &srv);
+	// The display-config service, read directly, first; the snapshot a CNSDK
+	// core of this process took is the fallback (a read that failed).
+	int r = LEIA_CNSDK_SERVED_UNKNOWN;
+	const char *via = "read from the display-config service";
+	std::string direct_why;
+	{
+		std::lock_guard<std::mutex> lk(g_dcfg_mu);
+		if (g_dcfg_state == DCFG_OK) {
+			const leia_scam_served_stereo *f =
+			    leia_scam_served_find(g_dcfg_served.data(), g_dcfg_served.size(), p.logical_id);
+			if (f != nullptr) {
+				srv = *f;
+			}
+			r = f != nullptr ? LEIA_CNSDK_SERVED_FOUND : LEIA_CNSDK_SERVED_NONE;
+		} else {
+			direct_why = g_dcfg_state == DCFG_UNKNOWN ? std::string("not read yet") : g_dcfg_why;
+		}
+	}
 	if (r == LEIA_CNSDK_SERVED_UNKNOWN) {
-		why = "no CNSDK core of this process has read its display config yet (checked again on enumerate)";
+		via = "via a CNSDK core's snapshot";
+		r = leia_cnsdk_find_stereo_calibration(p.logical_id, &srv);
+	}
+	if (r == LEIA_CNSDK_SERVED_UNKNOWN) {
+		why = "the display-config service could not be read (" + direct_why +
+		      ") and no CNSDK core of this process has read its display config yet (both checked again on "
+		      "enumerate, open and a display-config change)";
 		return false;
 	}
 	if (r == LEIA_CNSDK_SERVED_UNSUPPORTED) {
-		why = "the CNSDK on the device predates 0.10.91 (no stereoCalibrations accessor)";
+		why = "the display-config service could not be read (" + direct_why +
+		      ") and the CNSDK on the device predates 0.10.91 (no stereoCalibrations accessor)";
 		return false;
 	}
 	if (r == LEIA_CNSDK_SERVED_NONE) {
@@ -878,9 +935,9 @@ apply_served_locked(pair_desc &p, std::string &why, std::string &state)
 		p.factory_explicit = true;
 		snprintf(buf, sizeof(buf),
 		         "source=served display config record (mirror: full lens model at %dx%d, lensIds [%s, %s], saved "
-		         "%s, R %.3f deg from the factory R)",
+		         "%s, R %.3f deg from the factory R, %s)",
 		         srv.width, srv.height, srv.lens_ids[0], srv.lens_ids[1], srv.timestamp[0] ? srv.timestamp : "?",
-		         delta);
+		         delta, via);
 		state = buf;
 		return true;
 	}
@@ -888,8 +945,8 @@ apply_served_locked(pair_desc &p, std::string &why, std::string &state)
 		memcpy(p.factory.R, conv.R, sizeof(p.factory.R));
 		snprintf(buf, sizeof(buf),
 		         "source=served display config record (user: R only on this factory block, saved %s, R %.3f deg "
-		         "from the factory R)",
-		         srv.timestamp[0] ? srv.timestamp : "?", delta);
+		         "from the factory R, %s)",
+		         srv.timestamp[0] ? srv.timestamp : "?", delta, via);
 		state = buf;
 		return true;
 	}
@@ -909,7 +966,7 @@ apply_served_locked(pair_desc &p, std::string &why, std::string &state)
  *  3. the factory block.
  */
 void
-apply_user_calib_locked(pair_desc &p)
+apply_user_calib_inner_locked(pair_desc &p)
 {
 	const leia_scam_factory_calib prev = p.factory;
 	p.factory_explicit = false;
@@ -1053,6 +1110,143 @@ apply_user_calib_locked(pair_desc &p)
 		p.user_calib_state = state;
 		SCAM_LOG_W("leia stereo camera (android): %s pair (logical %s) calibration %s%s", p.front ? "front" : "rear",
 		           p.logical_id, state.c_str(), age.c_str());
+	}
+}
+
+//! FNV-1a over @p n bytes, continuing @p h.
+uint64_t
+fnv(uint64_t h, const void *data, size_t n)
+{
+	const uint8_t *b = (const uint8_t *)data;
+	for (size_t i = 0; i < n; i++) {
+		h ^= b[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+/*!
+ * What a client of @p p's calibration sees: the source that won (the
+ * "source=..." token of the state line) and, when calibrated, the published
+ * numbers. Never 0.
+ */
+uint64_t
+calib_fingerprint(const pair_desc &p)
+{
+	uint64_t h = 1469598103934665603ull;
+	const std::string &st = p.user_calib_state;
+	const size_t at = st.find("source=");
+	if (at != std::string::npos) {
+		const size_t end = st.find_first_of(" ;,(", at);
+		const std::string tag = st.substr(at, end == std::string::npos ? std::string::npos : end - at);
+		h = fnv(h, tag.data(), tag.size());
+	}
+	const uint8_t cal = p.calibrated ? 1 : 0;
+	h = fnv(h, &cal, 1);
+	if (p.calibrated) {
+		const leia_scam_stream_calib &c = p.stream;
+		h = fnv(h, &c.width, sizeof(c.width));
+		h = fnv(h, &c.height, sizeof(c.height));
+		h = fnv(h, c.k, sizeof(c.k));
+		h = fnv(h, c.d, sizeof(c.d));
+		h = fnv(h, c.R_rl, sizeof(c.R_rl));
+		h = fnv(h, c.T_rl_mm, sizeof(c.T_rl_mm));
+		const uint8_t ls = c.left_is_sub ? 1 : 0;
+		h = fnv(h, &ls, 1);
+	}
+	return h != 0 ? h : 1;
+}
+
+//! Publish every listed pair's generation for the runtime's lock-free poll.
+void
+publish_calib_gens_locked()
+{
+	for (size_t i = 0; i < g_pairs.size() && i < kMaxPairs; i++) {
+		g_calib_gen_pub[i].store(g_pairs[i].calib_gen, std::memory_order_release);
+	}
+}
+
+/*!
+ * Pick the calibration of @p p (apply_user_calib_inner_locked) and move its
+ * calibration generation when the source that won or the published numbers
+ * changed: the runtime then re-reads stereo_camera_get_calibration, rebuilds
+ * its rectifier and moves the frames' calibrationGeneration. The first pick
+ * (before the pair is ever listed) only records the fingerprint.
+ */
+void
+apply_user_calib_locked(pair_desc &p)
+{
+	apply_user_calib_inner_locked(p);
+	const uint64_t fp = calib_fingerprint(p);
+	if (p.calib_fp != 0 && fp != p.calib_fp) {
+		p.calib_gen++;
+		const leia_scam_stream_calib &c = p.stream;
+		const double b = sqrt(c.T_rl_mm[0] * c.T_rl_mm[0] + c.T_rl_mm[1] * c.T_rl_mm[1] +
+		                      c.T_rl_mm[2] * c.T_rl_mm[2]);
+		SCAM_LOG_W("leia stereo camera (android): %s pair (logical %s): calibration generation %u -> %u "
+		           "(%s; T (%.3f, %.3f, %.3f) mm, baseline %.3f mm, left fx %.2f px at %ux%u); the runtime "
+		           "re-reads it",
+		           p.front ? "front" : "rear", p.logical_id, p.calib_gen - 1, p.calib_gen,
+		           p.calibrated ? "calibrated" : "raw only", p.calibrated ? c.T_rl_mm[0] : 0.0,
+		           p.calibrated ? c.T_rl_mm[1] : 0.0, p.calibrated ? c.T_rl_mm[2] : 0.0, p.calibrated ? b : 0.0,
+		           p.calibrated ? c.k[0][0] : 0.0, c.width, c.height);
+	}
+	p.calib_fp = fp;
+	if (!g_pairs.empty() && &p >= &g_pairs.front() && &p <= &g_pairs.back()) {
+		const size_t i = (size_t)(&p - &g_pairs.front());
+		if (i < kMaxPairs) {
+			g_calib_gen_pub[i].store(p.calib_gen, std::memory_order_release);
+		}
+	}
+}
+
+/*!
+ * Read the display config from the display-config service (bounded by
+ * @p timeout_ms, no lock held) and keep its stereoCalibrations section.
+ * One WARN whenever the outcome changes. @p reason names the trigger.
+ */
+void
+dcfg_refresh(int64_t timeout_ms, const char *reason)
+{
+	const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
+	std::string json, why;
+	const bool read = leia_dcfg_read(timeout_ms, json, why);
+	const double ms = (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6;
+	std::vector<leia_scam_served_stereo> all(16);
+	size_t n = 0;
+	const bool parsed = read && leia_scam_served_parse_config(json.data(), json.size(), all.data(), all.size(), &n);
+	all.resize(n);
+	std::string outcome;
+	if (!read) {
+		outcome = "not read: " + why;
+	} else if (!parsed) {
+		outcome = "read, but the config does not parse (" + std::to_string(json.size()) + " bytes)";
+	} else if (all.empty()) {
+		outcome = "stereoCalibrations: none";
+	} else {
+		outcome = "stereoCalibrations:";
+		for (const leia_scam_served_stereo &e : all) {
+			outcome += std::string(" logical ") + e.logical_id + (e.block_sha256[0] != '\0' ? " (user" : " (mirror") +
+			           ", saved " + (e.timestamp[0] != '\0' ? e.timestamp : "?") + ")";
+		}
+	}
+	std::lock_guard<std::mutex> lk(g_dcfg_mu);
+	if (parsed) {
+		g_dcfg_state = DCFG_OK;
+		g_dcfg_served = all;
+		g_dcfg_why.clear();
+	} else {
+		// A failed read keeps a good earlier answer: the service did not say it changed.
+		if (g_dcfg_state != DCFG_OK) {
+			g_dcfg_state = DCFG_FAILED;
+		}
+		g_dcfg_why = read ? "the served config does not parse" : why;
+	}
+	if (outcome != g_dcfg_logged) {
+		g_dcfg_logged = outcome;
+		SCAM_LOG_W("leia stereo camera (android): display config read from the display-config service (%s, "
+		           "%.0f ms, bound %lld ms): %s",
+		           reason, ms, (long long)timeout_ms, outcome.c_str());
 	}
 }
 
@@ -1492,6 +1686,7 @@ retry_pending_locked()
 	}
 	SCAM_LOG_W("leia stereo camera (android): factory block retry finished: %s; listing the cameras now",
 	           v.c_str());
+	publish_calib_gens_locked();
 }
 
 void
@@ -1555,6 +1750,7 @@ scan_locked()
 	if (g_pairs.empty()) {
 		SCAM_LOG_W("leia stereo camera (android): no logical stereo pair found");
 	}
+	publish_calib_gens_locked();
 	g_user_calib_read_ns = clock_ns(CLOCK_MONOTONIC);
 }
 
@@ -1574,6 +1770,86 @@ refresh_user_calib_locked()
 	for (pair_desc &p : g_pairs) {
 		apply_user_calib_locked(p);
 	}
+	publish_calib_gens_locked();
+}
+
+/*
+ * The direct display-config read's triggers: the first listing (synchronous,
+ * bounded), then a worker that re-reads on every camera open and re-applies
+ * the pairs' calibration, which moves a pair's generation only when what it
+ * publishes changed.
+ */
+std::mutex g_dcfg_init_mu;
+bool g_dcfg_first_done = false;
+std::mutex g_dcfg_req_mu;
+std::condition_variable g_dcfg_req_cv;
+bool g_dcfg_req = false;
+std::string g_dcfg_req_reason;
+
+void
+dcfg_request(const std::string &reason)
+{
+	std::lock_guard<std::mutex> lk(g_dcfg_req_mu);
+	g_dcfg_req_reason = g_dcfg_req ? g_dcfg_req_reason + " + " + reason : reason;
+	g_dcfg_req = true;
+	g_dcfg_req_cv.notify_one();
+}
+
+void
+dcfg_worker()
+{
+	for (;;) {
+		std::string reason;
+		{
+			std::unique_lock<std::mutex> lk(g_dcfg_req_mu);
+			g_dcfg_req_cv.wait(lk, [] { return g_dcfg_req; });
+			reason = g_dcfg_req_reason;
+			g_dcfg_req = false;
+		}
+		dcfg_refresh(kDcfgReadMs, reason.c_str());
+		std::lock_guard<std::mutex> lk(g_mu);
+		if (!g_scanned || any_pending_locked()) {
+			continue; // the first listing applies it
+		}
+		for (pair_desc &p : g_pairs) {
+			apply_user_calib_locked(p);
+		}
+		publish_calib_gens_locked();
+	}
+}
+
+/*!
+ * Before the pairs are first listed: read the display config from the
+ * display-config service, bounded by kDcfgFirstReadMs (a timeout lists them
+ * with what else applies and the source line says why), and start the
+ * re-read worker. Retried on the next call while the host's JavaVM /
+ * Context is not published yet (the pairs are not listed before that either,
+ * #505). No lock held.
+ */
+void
+dcfg_first()
+{
+	std::lock_guard<std::mutex> lk(g_dcfg_init_mu);
+	if (g_dcfg_first_done) {
+		return;
+	}
+	if (!prop_bool("debug.dxr.leia.scam_served_calib", true)) {
+		g_dcfg_first_done = true;
+		return;
+	}
+	void *vm = nullptr, *ctx = nullptr;
+	if (!leia_cnsdk_get_jni(&vm, &ctx) || vm == nullptr || ctx == nullptr) {
+		return;
+	}
+	g_dcfg_first_done = true;
+	dcfg_refresh(kDcfgFirstReadMs, "before the first listing");
+	// The worker lives as long as the process: keep this .so mapped even if
+	// the runtime ever unloads it.
+	Dl_info info;
+	if (dladdr((void *)&dcfg_worker, &info) != 0 && info.dli_fname != nullptr) {
+		dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+	}
+	std::thread(dcfg_worker).detach();
 }
 
 //! Which lens is the SBS left eye.
@@ -2574,6 +2850,7 @@ leia_stereo_camera_android_enumerate(struct xrt_plugin_instance *inst,
                                      struct xrt_plugin_stereo_camera_info *out)
 {
 	(void)inst;
+	dcfg_first(); // fix: the served record is known before the pairs are first listed
 	std::lock_guard<std::mutex> lk(g_mu);
 	scan_locked();
 	refresh_user_calib_locked();
@@ -2632,6 +2909,7 @@ leia_stereo_camera_android_get_calibration(struct xrt_plugin_instance *inst,
                                            struct xrt_plugin_stereo_camera_calibration *out)
 {
 	(void)inst;
+	dcfg_first();
 	std::lock_guard<std::mutex> lk(g_mu);
 	scan_locked();
 	if (out == nullptr || index >= g_pairs.size() || any_pending_locked() || !g_pairs[index].calibrated) {
@@ -2675,6 +2953,15 @@ leia_stereo_camera_android_get_calibration(struct xrt_plugin_instance *inst,
 	return XRT_SUCCESS;
 }
 
+extern "C" uint32_t
+leia_stereo_camera_android_get_calibration_generation(struct xrt_plugin_instance *inst, uint32_t index)
+{
+	(void)inst;
+	// Lock-free on purpose: the runtime polls it from the camera thread while a
+	// display-config read may hold the plug-in's locks.
+	return index < kMaxPairs ? g_calib_gen_pub[index].load(std::memory_order_acquire) : 0u;
+}
+
 extern "C" xrt_result_t
 leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
                                 uint32_t index,
@@ -2684,6 +2971,7 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 	if (out_cam == nullptr) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
+	dcfg_first();
 	auto *c = new xrt_plugin_stereo_camera();
 	{
 		std::lock_guard<std::mutex> lk(g_mu);
@@ -2694,6 +2982,10 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		}
 		c->desc = g_pairs[index];
 	}
+	// Re-read the display config on every open, off this thread (a calibration
+	// saved while the camera was closed); a changed record moves the pair's
+	// calibration generation, which the runtime polls.
+	dcfg_request("camera open");
 	c->lsub = left_is_sub(c->desc);
 	c->w = c->desc.eye_w;
 	c->h = c->desc.eye_h;

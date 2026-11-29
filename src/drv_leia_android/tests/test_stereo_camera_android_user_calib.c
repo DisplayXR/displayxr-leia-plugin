@@ -438,10 +438,105 @@ test_served(void)
 	CHECK(strcmp(leia_scam_served_verdict_str(LEIA_SCAM_SERVED_FULL), "?") != 0);
 }
 
+
+/*
+ * The whole served display config as readDisplayConfig returns it: other
+ * sections around stereoCalibrations, an older entry of the same pair (the
+ * last one wins), and entries CNSDK would not serve.
+ */
+static const char *kServedConfig =
+    "{\"basePanel\":{\"x\":[1,2,{\"y\":[[3]]}]},\"cameras\":[{\"id\":\"0\",\"fx\":345.5,"
+    "\"calibResolution\":[640,480]}],\"correctionMaps\":null,\n"
+    "\"stereoCalibrations\":[\n"
+    " {\"schema\":1,\"pair\":{\"logicalCameraId\":\"5\",\"lensIds\":[\"1\",\"3\"],\"facing\":\"front\"},"
+    "\"factory\":null,\"imageSize\":{\"width\":1280,\"height\":960},"
+    "\"lens0\":{\"fx\":700,\"fy\":700,\"cx\":640,\"cy\":480,\"dist\":[0,0]},"
+    "\"lens1\":{\"fx\":700,\"fy\":700,\"cx\":640,\"cy\":480,\"dist\":[0,0]},"
+    "\"R_1_from_0\":[[1,0,0],[0,1,0],[0,0,1]],\"T_mm_1_from_0\":[-24.7,0,0],\"timestamp\":\"old\"},\n"
+    " {\"schema\":1,\"pair\":{\"logicalCameraId\":\"5\",\"lensIds\":[\"1\",\"3\"],\"facing\":\"front\"},"
+    "\"factory\":null,\"imageSize\":{\"width\":1280,\"height\":960},"
+    "\"lens0\":{\"fx\":693.3099546541497,\"fy\":692.2241582736079,\"cx\":641.2852896328532,"
+    "\"cy\":481.7170643688129,\"dist\":[0.03416474974987201,-0.05696495902361015,0,0,0,0,0,0],"
+    "\"sigma\":{\"fx\":0.6}},"
+    "\"lens1\":{\"fx\":692.9834930279095,\"fy\":692.1524860734401,\"cx\":638.3147356512378,"
+    "\"cy\":479.4969527726019,\"dist\":[0.02981495872017688,-0.05159669312255205,0,0,0,0,0,0]},"
+    "\"R_1_from_0\":[[0.9999969921006638,-0.0011835956661088538,-0.0021482297186240446],"
+    "[0.0011858200711528134,0.9999987618387237,0.0010344814055983885],"
+    "[0.002147002651060855,-0.0010370257079002423,0.9999971574746088]],"
+    "\"T_mm_1_from_0\":[-25.015269088222244,0.013857612014705938,-0.002862206078678098],"
+    "\"method\":\"mirror-fiducials-v1\",\"metrics\":{\"inliers\":0},\"source\":\"mirror\","
+    "\"timestamp\":\"2026-11-20T15:02:11+09:00\",\"sigma_R_deg_T_mm\":[1,2,3,4,5,6]},\n"
+    " {\"schema\":2,\"pair\":{\"logicalCameraId\":\"9\"},\"imageSize\":{\"width\":1,\"height\":1}},\n"
+    " {\"schema\":1,\"pair\":{\"logicalCameraId\":\"7\",\"lensIds\":[\"0\",\"2\"]},"
+    "\"factory\":{\"blockSha256\":\"ABCDEF\",\"firstByte\":1},\"imageSize\":{\"width\":640,\"height\":480},"
+    "\"lens0\":{\"fx\":1,\"fy\":1,\"cx\":1,\"cy\":1,\"dist\":[1,2,3,4,5,6,7,8,9]},"
+    "\"lens1\":{\"fx\":1,\"fy\":1,\"cx\":1,\"cy\":1,\"dist\":[]},"
+    "\"R_1_from_0\":[[1,0,0],[0,1,0],[0,0,1]],\"T_mm_1_from_0\":[-15,0,0]},\n"
+    " {\"schema\":1,\"pair\":{\"logicalCameraId\":\"8\",\"lensIds\":[\"0\",\"2\"]},"
+    "\"factory\":{\"blockSha256\":\"ABCDEF\",\"firstByte\":1},\"imageSize\":{\"width\":640,\"height\":480},"
+    "\"lens0\":{\"fx\":1,\"fy\":1,\"cx\":1,\"cy\":1},"
+    "\"lens1\":{\"fx\":1,\"fy\":1,\"cx\":1,\"cy\":1,\"dist\":[]},"
+    "\"R_1_from_0\":[[1,0,0],[0,1,0],[0,0,1]],\"T_mm_1_from_0\":[-15,0,0]}\n"
+    "],\"panelTiming\":{\"a\":1}}";
+
+static void
+test_served_parse(void)
+{
+	struct leia_scam_served_stereo all[8];
+	size_t n = 99;
+	CHECK(leia_scam_served_parse_config(kServedConfig, strlen(kServedConfig), all, 8, &n));
+	CHECK(n == 3); // the two "5" entries and "8"; schema 2 and the 9-term dist are dropped
+	const struct leia_scam_served_stereo *s = leia_scam_served_find(all, n, "5");
+	CHECK(s != NULL);
+	if (s != NULL) {
+		const struct leia_scam_served_stereo ref = tablet_served();
+		CHECK(strcmp(s->timestamp, ref.timestamp) == 0); // the LAST entry of the id
+		CHECK(strcmp(s->lens_ids[0], "1") == 0 && strcmp(s->lens_ids[1], "3") == 0);
+		CHECK(s->width == 1280 && s->height == 960);
+		CHECK(s->block_sha256[0] == '\0'); // factory null = a mirror record
+		for (int k = 0; k < 2; k++) {
+			NEAR(s->lens[k].fx, ref.lens[k].fx, 1e-12);
+			NEAR(s->lens[k].fy, ref.lens[k].fy, 1e-12);
+			NEAR(s->lens[k].cx, ref.lens[k].cx, 1e-12);
+			NEAR(s->lens[k].cy, ref.lens[k].cy, 1e-12);
+			for (int j = 0; j < 8; j++) {
+				NEAR(s->lens[k].dist[j], ref.lens[k].dist[j], 1e-15);
+			}
+		}
+		for (int i = 0; i < 9; i++) {
+			NEAR(s->R[i / 3][i % 3], ref.R[i / 3][i % 3], 1e-15);
+		}
+		for (int i = 0; i < 3; i++) {
+			NEAR(s->T_mm[i], ref.T_mm[i], 1e-15);
+		}
+		// Through the same conversion as a CNSDK-served record: the expected baseline.
+		struct leia_scam_factory_calib f;
+		CHECK(leia_scam_served_to_factory(s, "1", "3", 3264, 2448, NULL, NULL, &f, NULL) == LEIA_SCAM_SERVED_FULL);
+		NEAR(leia_scam_factory_baseline_mm(&f), 25.015, 1e-3);
+	}
+	const struct leia_scam_served_stereo *u = leia_scam_served_find(all, n, "8");
+	CHECK(u != NULL && strcmp(u->block_sha256, "abcdef") == 0); // lowercased
+	CHECK(leia_scam_served_find(all, n, "7") == NULL);
+	CHECK(leia_scam_served_find(all, n, "9") == NULL);
+	CHECK(leia_scam_served_find(all, n, "2") == NULL);
+
+	// Capacity: the first entries only.
+	CHECK(leia_scam_served_parse_config(kServedConfig, strlen(kServedConfig), all, 1, &n) && n == 1);
+	// No section, an empty / null one.
+	CHECK(leia_scam_served_parse_config("{\"cameras\":[]}", 14, all, 8, &n) && n == 0);
+	CHECK(leia_scam_served_parse_config("{\"stereoCalibrations\":[]}", 25, all, 8, &n) && n == 0);
+	CHECK(leia_scam_served_parse_config("{\"stereoCalibrations\":null}", 27, all, 8, &n) && n == 0);
+	// Broken JSON.
+	CHECK(!leia_scam_served_parse_config("{\"stereoCalibrations\":[{\"schema\":1", 34, all, 8, &n));
+	CHECK(!leia_scam_served_parse_config("not json", 8, all, 8, &n));
+	CHECK(!leia_scam_served_parse_config(kServedConfig, strlen(kServedConfig) - 1, all, 8, &n));
+}
+
 int
 main(void)
 {
 	test_served();
+	test_served_parse();
 	test_sha256();
 	test_parse();
 	test_check();
