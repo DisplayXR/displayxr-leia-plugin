@@ -2764,10 +2764,24 @@ struct xrt_plugin_stereo_camera
 	 * (8.3 ms exposure at most, 7.8 ms readout on the tablet, against 33 ms /
 	 * 31 ms in the full-array 30 fps mode), a frame reaches us ~40 ms after
 	 * its stamp instead of 90-130 ms, and the tracker gets twice the samples.
-	 * A session that fails at the fast rate falls back to 30 for this open.
+	 *
+	 * The rate falls back to 30 only on evidence against the rate itself
+	 * (front_fps_why): the camera rejecting the session configuration or the
+	 * repeating request at that rate, or a session that started and delivered
+	 * no image. Those hold for this open of the stream. A device ERROR before
+	 * the first image is weaker evidence (a HAL that aborts on the mode looks
+	 * like it, and so does a camera service restart): it buys ONE session at
+	 * 30, and the next device open asks for the fast rate again. A refused
+	 * open ("disabled by policy"), a DISCONNECTED device (an eviction) and any
+	 * loss after images flowed say nothing about the rate and never change it.
 	 */
 	int front_fps{30};
-	bool front_fps_failed{false};
+	enum class fps_why { NONE, SESSION_REJECTED, REPEAT_REJECTED, NO_FRAMES, ERROR_BEFORE_FRAMES };
+	fps_why front_fps_why{fps_why::NONE};
+	bool front_fps_once_used{false}; //!< a session ran on the one-shot ERROR_BEFORE_FRAMES fallback
+	int sess_fps{30};                //!< the rate the running session asked for
+	std::atomic<uint64_t> sess_images{0}; //!< lens images received since the session was built
+	std::atomic<bool> device_disconnected{false}; //!< onDisconnected (eviction, policy), not an error
 	//! The tracking lens's last reported SCALER_CROP_REGION (HAL thread; logged on change).
 	int32_t trk_crop[4]{-2, -2, -2, -2};
 	/*
@@ -3144,6 +3158,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		int64_t ts = 0;
 		AImage_getTimestamp(img, &ts);
 		const int64_t arrived_boot = clock_ns(CLOCK_BOOTTIME);
+		c->sess_images.fetch_add(1, std::memory_order_relaxed);
 		// The tracking frame comes from EVERY main-lens image, before and
 		// independent of pairing: CNSDK resets its predictor on a >70 ms gap,
 		// so one lost pair must never become a lost tracking frame. Only this
@@ -3639,10 +3654,24 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 	}
 }
 
+const char *
+fps_why_str(xrt_plugin_stereo_camera::fps_why w)
+{
+	using W = xrt_plugin_stereo_camera::fps_why;
+	switch (w) {
+	case W::SESSION_REJECTED: return "the camera rejected the session configuration at the fast rate";
+	case W::REPEAT_REJECTED: return "the camera rejected the repeating request at the fast rate";
+	case W::NO_FRAMES: return "a session at the fast rate delivered no image";
+	case W::ERROR_BEFORE_FRAMES: return "device error before the first image at the fast rate; one session only";
+	default: return "none";
+	}
+}
+
 void
 dev_disconnected(void *ctx, ACameraDevice *)
 {
 	auto *c = (xrt_plugin_stereo_camera *)ctx;
+	c->device_disconnected = true;
 	c->device_failed = true;
 	SCAM_LOG_W("leia stereo camera (android): camera %s DISCONNECTED", c->desc.logical_id);
 	c->cv.notify_all();
@@ -3837,7 +3866,7 @@ capture_completed(xrt_plugin_stereo_camera *c,
 				               : crop[2] < 0 ? "not reported" : "A CROP: the tracker's intrinsics assume the whole array",
 				           (double)frame_ns / 1e6, (double)hr.exposure_ns / 1e6,
 				           (double)c->trk_rs_skew_ns.load() / 1e6, pixel_mode, c->sess_cap_w, c->sess_cap_h,
-				           c->front_fps_failed ? 30 : c->front_fps);
+				           c->sess_fps);
 			}
 		}
 		if (ts == 0) {
@@ -4437,8 +4466,11 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 			// manual exposure (the mirror latency rig needs a short, fixed one):
 			//  debug.dxr.leia.scam_front_exposure_us=U  manual exposure (AE off), with
 			//  debug.dxr.leia.scam_front_iso=I          its sensitivity (default 400)
-			if (!c->front_fps_failed) {
+			const bool fallback = c->front_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
+			if (!fallback) {
 				fps[0] = fps[1] = c->front_fps;
+			} else if (c->front_fps_why == xrt_plugin_stereo_camera::fps_why::ERROR_BEFORE_FRAMES) {
+				c->front_fps_once_used = true;
 			}
 			const int exp_us = atoi(prop_str("debug.dxr.leia.scam_front_exposure_us", "0").c_str());
 			const int iso = atoi(prop_str("debug.dxr.leia.scam_front_iso", "400").c_str());
@@ -4452,11 +4484,13 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 				ACaptureRequest_setEntry_i64(c->req, ACAMERA_SENSOR_FRAME_DURATION, 1, &dur_ns);
 				ACaptureRequest_setEntry_i32(c->req, ACAMERA_SENSOR_SENSITIVITY, 1, &sens);
 			}
-			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s (debug.dxr.leia.scam_front_fps), "
+			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s%s%s (debug.dxr.leia.scam_front_fps), "
 			           "exposure %s",
-			           fps[1], c->front_fps_failed ? " (the faster rate failed on this open)" : "",
+			           fps[1], fallback ? " instead of the faster rate (reason: " : "",
+			           fallback ? fps_why_str(c->front_fps_why) : "", fallback ? ")" : "",
 			           exp_us > 0 ? "MANUAL (debug.dxr.leia.scam_front_exposure_us / _iso)" : "auto");
 		}
+		c->sess_fps = fps[1];
 		ACaptureRequest_setEntry_i32(c->req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
 		if (c->still_req != nullptr) {
 			// The still request runs inside the stream: same rate, upright-agnostic
@@ -4478,11 +4512,24 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	}
 	swap_readers_locked(c, ok ? nl : nullptr, ok ? nr : nullptr, ok ? njl : nullptr, ok ? njr : nullptr,
 	                    ok ? cap_w : 0, ok ? cap_h : 0);
+	// What a failure from here on says about the fast rate: only the camera
+	// refusing the configuration or the request itself. A device that is being
+	// taken away (DISCONNECTED: an eviction, a policy change) fails the same
+	// calls and says nothing about the rate.
+	auto rate_evidence = [c](camera_status_t st) {
+		return st != ACAMERA_ERROR_CAMERA_DISCONNECTED && st != ACAMERA_ERROR_CAMERA_DISABLED &&
+		       st != ACAMERA_ERROR_SESSION_CLOSED && !c->device_disconnected.load();
+	};
+	auto why = xrt_plugin_stereo_camera::fps_why::NONE;
+	camera_status_t why_st = ACAMERA_OK;
+	c->sess_images.store(0);
 	if (ok) {
 		c->ses_cb = {c, ses_noop, ses_noop, ses_noop};
 		const camera_status_t st = ACameraDevice_createCaptureSessionWithSessionParameters(
 		    c->dev, c->outputs, c->req, &c->ses_cb, &c->session);
 		if (st != ACAMERA_OK || c->session == nullptr) {
+			why = xrt_plugin_stereo_camera::fps_why::SESSION_REJECTED;
+			why_st = st;
 			SCAM_LOG_W("leia stereo camera (android): createCaptureSession (%ux%u YUV per lens%s) failed (%d)",
 			           cap_w, cap_h, sm != nullptr ? " + JPEG still output" : "", (int)st);
 			c->session = nullptr;
@@ -4493,15 +4540,25 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 		const camera_status_t st = repeat_locked(c, trigger);
 		if (st != ACAMERA_OK) {
 			SCAM_LOG_W("leia stereo camera (android): setRepeatingRequest failed (%d)", (int)st);
+			why = xrt_plugin_stereo_camera::fps_why::REPEAT_REJECTED;
+			why_st = st;
 			ok = false;
 		}
 	}
 	free_session_objs(old); // the device already closed the old session when the new one was created
-	if (!ok && c->desc.front && c->front_fps > 30 && !c->front_fps_failed) {
-		c->front_fps_failed = true;
-		SCAM_LOG_W("leia stereo camera (android): the front pair's session did not start at %d fps: the next "
-		           "attempt of this open asks for 30",
-		           c->front_fps);
+	if (!ok && c->desc.front && c->sess_fps > 30 && why != xrt_plugin_stereo_camera::fps_why::NONE) {
+		if (rate_evidence(why_st)) {
+			c->front_fps_why = why;
+			SCAM_LOG_W("leia stereo camera (android): front pair falls back to 30 fps for this open: %s (%d fps, "
+			           "status %d)",
+			           fps_why_str(why), c->sess_fps, (int)why_st);
+		} else {
+			SCAM_LOG_W("leia stereo camera (android): the front pair's session did not start at %d fps (status %d, "
+			           "device %s): the device was taken away, which says nothing about the rate; the next "
+			           "attempt asks for %d fps again",
+			           c->sess_fps, (int)why_st, c->device_disconnected.load() ? "DISCONNECTED" : "lost",
+			           c->sess_fps);
+		}
 	}
 	if (!ok) {
 		session_objs mine = take_session_locked(c);
@@ -4578,7 +4635,17 @@ start_locked(xrt_plugin_stereo_camera *c)
 {
 	teardown_locked(c);
 	c->device_failed = false;
+	c->device_disconnected = false;
 	c->device_error = 0;
+	if (c->front_fps_why == xrt_plugin_stereo_camera::fps_why::ERROR_BEFORE_FRAMES && c->front_fps_once_used) {
+		// The one session at 30 that an unexplained early device error bought
+		// is over: that was not evidence against the rate, so ask for it again.
+		c->front_fps_why = xrt_plugin_stereo_camera::fps_why::NONE;
+		c->front_fps_once_used = false;
+		SCAM_LOG_W("leia stereo camera (android): front pair: this open asks for %d fps again (the last session ran "
+		           "at 30 after a device error before the first image, which is not evidence against the rate)",
+		           c->front_fps);
+	}
 	const char *left = c->lsub ? c->desc.sub_id : c->desc.main_id;
 	const char *right = c->lsub ? c->desc.main_id : c->desc.sub_id;
 	c->open_attempts++;
@@ -5145,16 +5212,42 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 		// this). Reopening into it again only crashes the HAL again, and every
 		// crash also drops the tracking camera.
 		const bool early = c->opened_ns != 0 && (last == 0 || now - c->opened_ns < kEarlyFailNs);
-		if (early && c->desc.front && c->front_fps > 30 && !c->front_fps_failed) {
-			// The first early loss at the fast rate is charged to the rate, not to
-			// the device: the reopen asks for 30 and counts from zero.
-			c->front_fps_failed = true;
+		// Is this loss evidence against the fast rate (front_fps_why)? Only a
+		// session that ran at it and delivered no image at all: stalled with
+		// the device still there (the rate's fault as far as anyone can tell),
+		// or a device ERROR before the first image (one session at 30, then
+		// the fast rate again). A DISCONNECTED device was taken away (the
+		// tracking service or another client evicted the pair, or the policy
+		// changed), and a loss after images flowed happened to a rate that
+		// worked: neither changes the rate.
+		const bool at_fast = c->desc.front && c->sess_fps > 30 && c->session != nullptr &&
+		                     c->front_fps_why == xrt_plugin_stereo_camera::fps_why::NONE;
+		const bool no_images = c->sess_images.load() == 0;
+		const bool disconnected = c->device_disconnected.load();
+		if (at_fast && no_images && stalled) {
+			c->front_fps_why = xrt_plugin_stereo_camera::fps_why::NO_FRAMES;
+			c->early_fails = 0; // charged to the rate, not to the device
+		} else if (at_fast && no_images && !disconnected && c->device_error.load() != 0) {
+			c->front_fps_why = xrt_plugin_stereo_camera::fps_why::ERROR_BEFORE_FRAMES;
+			c->front_fps_once_used = false;
 			c->early_fails = 0;
-			SCAM_LOG_W("leia stereo camera (android): front pair lost right after opening at %d fps: reopening "
-			           "at 30",
-			           c->front_fps);
 		} else {
 			c->early_fails = early ? c->early_fails + 1 : 0;
+		}
+		if (c->desc.front && c->sess_fps > 30 && c->session != nullptr) {
+			if (c->front_fps_why != xrt_plugin_stereo_camera::fps_why::NONE) {
+				SCAM_LOG_W("leia stereo camera (android): front pair falls back to 30 fps%s: %s (%d fps, device "
+				           "error %d)",
+				           c->front_fps_why == xrt_plugin_stereo_camera::fps_why::NO_FRAMES ? " for this open" : "",
+				           fps_why_str(c->front_fps_why), c->sess_fps, c->device_error.load());
+			} else {
+				SCAM_LOG_W("leia stereo camera (android): front pair lost at %d fps (%s, device error %d, %llu "
+				           "image(s) this session, %lld ms after the open): not evidence against the rate, the "
+				           "reopen asks for %d fps again",
+				           c->sess_fps, disconnected ? "DISCONNECTED: evicted or disabled by policy" : stalled ? "stalled" : "device error",
+				           c->device_error.load(), (unsigned long long)c->sess_images.load(),
+				           (long long)((now - c->opened_ns) / kNsPerMs), c->front_fps);
+			}
 		}
 		std::lock_guard<std::mutex> lk(c->cam_mu);
 		teardown_locked(c);
