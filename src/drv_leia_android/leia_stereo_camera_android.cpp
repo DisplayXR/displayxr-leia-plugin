@@ -93,6 +93,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <new>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -2413,6 +2415,88 @@ log_calibration_in_use(const pair_desc &p, bool lsub)
 
 } // namespace
 
+/*!
+ * The still's large buffers (the two JPEGs, the RGBA scratch, the NV12 pair):
+ * bytes that are never initialised or destroyed one by one. A
+ * std::vector<uint8_t> value-initialises on resize and destroys element by
+ * element on clear, and in a Debug plug-in (-O0) that is a call per byte. On
+ * the tablet (4096x3072 per eye) sizing the NV12 pair took 517 ms, each eye's
+ * RGBA scratch 470-560 ms to size and 315-350 ms to free (inside the "decode"
+ * time and the join), and freeing the pair at release_still 300 ms: about
+ * 1.4 s of a 2.3 s still. new[] / delete[] of uint8_t do none of that in any
+ * build type (a still now takes ~0.45 s, of which ~0.32 s is the HAL's JPEGs).
+ */
+class scam_bytes
+{
+public:
+	uint8_t *
+	data() noexcept
+	{
+		return p_.get();
+	}
+	const uint8_t *
+	data() const noexcept
+	{
+		return p_.get();
+	}
+	size_t
+	size() const noexcept
+	{
+		return n_;
+	}
+	bool
+	empty() const noexcept
+	{
+		return n_ == 0;
+	}
+	//! Exactly @p n bytes, contents unspecified (kept when the size does not change). False: no memory (now empty).
+	bool
+	resize_uninit(size_t n)
+	{
+		if (n == n_) {
+			return true;
+		}
+		reset();
+		if (n == 0) {
+			return true;
+		}
+		p_.reset(new (std::nothrow) uint8_t[n]);
+		if (!p_) {
+			return false;
+		}
+		n_ = n;
+		return true;
+	}
+	//! A copy of @p n bytes at @p src. False: no memory (now empty).
+	bool
+	assign(const uint8_t *src, size_t n)
+	{
+		if (!resize_uninit(n)) {
+			return false;
+		}
+		if (n != 0) {
+			memcpy(p_.get(), src, n);
+		}
+		return true;
+	}
+	void
+	reset() noexcept
+	{
+		p_.reset();
+		n_ = 0;
+	}
+	void
+	swap(scam_bytes &o) noexcept
+	{
+		p_.swap(o.p_);
+		std::swap(n_, o.n_);
+	}
+
+private:
+	std::unique_ptr<uint8_t[]> p_;
+	size_t n_{0};
+};
+
 /*
  *
  * Open camera.
@@ -2544,9 +2628,9 @@ struct xrt_plugin_stereo_camera
 	std::thread still_thread;
 	std::condition_variable still_cv;
 	leia_scam_eye_geom still_geom{};
-	std::vector<uint8_t> jpeg[2]; //!< the still's JPEG per eye (WAIT_JPEG -> CAPTURED)
+	scam_bytes jpeg[2]; //!< the still's JPEG per eye (WAIT_JPEG -> CAPTURED)
 	int64_t jpeg_ts[2]{};
-	std::vector<uint8_t> still_buf;
+	scam_bytes still_buf;
 	uint32_t still_w{0}, still_h{0}; //!< per eye
 	int64_t still_ts_boot{0};
 	int64_t still_eye_mono[2]{};
@@ -2870,7 +2954,10 @@ grab_still_locked(xrt_plugin_stereo_camera *c, const yuv_view &vl, const yuv_vie
 	leia_scam_eye_size(&c->still_geom, &ew, &eh);
 	const size_t need = (size_t)2 * ew * eh * 3 / 2;
 	if (c->still_buf.size() != need) {
-		c->still_buf.assign(need, 128);
+		if (!c->still_buf.resize_uninit(need)) {
+			return; // no memory: the worker times out (FAILED)
+		}
+		memset(c->still_buf.data(), 128, need);
 	}
 	pack_eye_geom(vl, c->still_buf.data(), c->still_geom, ew, eh, 0);
 	pack_eye_geom(vr, c->still_buf.data(), c->still_geom, ew, eh, ew);
@@ -3775,9 +3862,10 @@ on_jpeg(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 			std::lock_guard<std::mutex> lk(c->pair_mu);
 			if (ok && !c->closing.load() && reader == (eye == 0 ? c->rd_jl : c->rd_jr) &&
 			    c->still == still_state::WAIT_JPEG && c->jpeg[eye].empty()) {
-				c->jpeg[eye].assign(data, data + len);
+				// No memory: it stays empty, and the worker times out (FAILED).
+				c->jpeg[eye].assign(data, (size_t)len);
 				c->jpeg_ts[eye] = ts;
-				if (!c->jpeg[1 - eye].empty()) {
+				if (!c->jpeg[eye].empty() && !c->jpeg[1 - eye].empty()) {
 					c->still = still_state::CAPTURED;
 					c->still_cv.notify_all();
 				}
@@ -4478,7 +4566,7 @@ jpeg_decoder()
  * False (with @p why) on any failure.
  */
 bool
-jpeg_eye_to_nv12(const std::vector<uint8_t> &jpeg,
+jpeg_eye_to_nv12(const scam_bytes &jpeg,
                  uint32_t cap_w,
                  uint32_t cap_h,
                  uint32_t ew,
@@ -4501,7 +4589,7 @@ jpeg_eye_to_nv12(const std::vector<uint8_t> &jpeg,
 		why = "AImageDecoder_createFromBuffer failed";
 		return false;
 	}
-	std::vector<uint8_t> rgba;
+	scam_bytes rgba;
 	bool ok = false;
 	do {
 		if (api.set_format(d, ANDROID_BITMAP_FORMAT_RGBA_8888) != ANDROID_IMAGE_DECODER_SUCCESS) {
@@ -4517,7 +4605,10 @@ jpeg_eye_to_nv12(const std::vector<uint8_t> &jpeg,
 			break;
 		}
 		const size_t stride = api.stride(d);
-		rgba.resize(stride * (size_t)h);
+		if (!rgba.resize_uninit(stride * (size_t)h)) {
+			why = "no memory for the RGBA scratch";
+			break;
+		}
 		if (api.decode(d, rgba.data(), stride, rgba.size()) != ANDROID_IMAGE_DECODER_SUCCESS) {
 			why = "AImageDecoder_decodeImage failed";
 			break;
@@ -4558,8 +4649,8 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
 		c->still_geom = m.geom;
-		c->jpeg[0].clear();
-		c->jpeg[1].clear();
+		c->jpeg[0].reset();
+		c->jpeg[1].reset();
 		c->still = jpeg ? still_state::WAIT_JPEG : still_state::GRAB;
 		c->still_lossy = jpeg;
 	}
@@ -4595,7 +4686,7 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 		t_pair = clock_ns(CLOCK_MONOTONIC);
 	}
 	if (why.empty() && jpeg) {
-		std::vector<uint8_t> jl, jr;
+		scam_bytes jl, jr;
 		int64_t tl = 0, tr = 0;
 		{
 			std::lock_guard<std::mutex> lk(c->pair_mu);
@@ -4611,34 +4702,39 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 		uint32_t ew, eh;
 		leia_scam_eye_size(&m.geom, &ew, &eh);
 		// still_buf is the worker's alone in CAPTURED (nothing packs into it).
-		c->still_buf.resize((size_t)2 * ew * eh * 3 / 2); // every byte is written below
+		const bool have_buf = c->still_buf.resize_uninit((size_t)2 * ew * eh * 3 / 2); // every byte is written below
 		// Both eyes at once: each has its own decoder and RGBA scratch, and they
 		// write disjoint columns of still_buf.
 		std::string why_r;
 		bool ok_r = false;
 		uint8_t *buf = c->still_buf.data();
-		const uint32_t cw = m.geom.cap_w, chh = m.geom.cap_h;
-		auto do_right = [&] { ok_r = jpeg_eye_to_nv12(jr, cw, chh, ew, eh, buf, ew, why_r, &dec_ms[1], &cvt_ms[1]); };
-		std::thread right;
-		try {
-			right = std::thread(do_right);
-		} catch (...) {
-			// No thread (resources): the right eye after the left, as before.
-		}
-		const bool ok_l = jpeg_eye_to_nv12(jl, cw, chh, ew, eh, buf, 0, why, &dec_ms[0], &cvt_ms[0]);
-		if (right.joinable()) {
-			right.join();
+		if (!have_buf) {
+			why = "no memory for the still";
 		} else {
-			do_right();
+			const uint32_t cw = m.geom.cap_w, chh = m.geom.cap_h;
+			auto do_right = [&] {
+				ok_r = jpeg_eye_to_nv12(jr, cw, chh, ew, eh, buf, ew, why_r, &dec_ms[1], &cvt_ms[1]);
+			};
+			std::thread right;
+			try {
+				right = std::thread(do_right);
+			} catch (...) {
+				// No thread (resources): the right eye after the left, as before.
+			}
+			const bool ok_l = jpeg_eye_to_nv12(jl, cw, chh, ew, eh, buf, 0, why, &dec_ms[0], &cvt_ms[0]);
+			if (right.joinable()) {
+				right.join();
+			} else {
+				do_right();
+			}
+			if (ok_l && !ok_r) {
+				why = "right eye: " + why_r;
+			} else if (!ok_l) {
+				why = "left eye: " + why;
+			}
 		}
-		if (ok_l && !ok_r) {
-			why = "right eye: " + why_r;
-		} else if (!ok_l) {
-			why = "left eye: " + why;
-		}
-		if (!ok_l || !ok_r) {
-			c->still_buf.clear();
-			c->still_buf.shrink_to_fit();
+		if (!why.empty()) {
+			c->still_buf.reset();
 		} else {
 			const int64_t off = boot_minus_mono_ns();
 			c->still_w = ew;
@@ -5600,8 +5696,7 @@ leia_stereo_camera_android_release_still(struct xrt_plugin_stereo_camera *c)
 	}
 	if (drop && c->still_buf.size() > ((size_t)8 << 20)) {
 		// A full-resolution pair is ~38 MB: give it back between stills.
-		c->still_buf.clear();
-		c->still_buf.shrink_to_fit();
+		c->still_buf.reset();
 	}
 	if (drop && c->still_thread.joinable()) {
 		c->still_thread.join();
