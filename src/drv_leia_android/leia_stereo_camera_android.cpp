@@ -1243,7 +1243,10 @@ dcfg_refresh(int64_t timeout_ms, const char *reason)
 		}
 		g_dcfg_why = read ? "the served config does not parse" : why;
 	}
-	if (outcome != g_dcfg_logged) {
+	// A read the calibration app asked for (DISPLAY_CONFIG_CHANGED) always logs: it is a
+	// one-off event, and a silent re-read cannot be told from one that never ran.
+	const bool asked = reason != nullptr && std::strncmp(reason, "DISPLAY_CONFIG_CHANGED", 22) == 0;
+	if (outcome != g_dcfg_logged || asked) {
 		g_dcfg_logged = outcome;
 		SCAM_LOG_W("leia stereo camera (android): display config read from the display-config service (%s, "
 		           "%.0f ms, bound %lld ms): %s",
@@ -1824,10 +1827,18 @@ dcfg_worker()
 		if (!g_scanned || any_pending_locked()) {
 			continue; // the first listing applies it
 		}
+		size_t moved = 0;
 		for (pair_desc &p : g_pairs) {
+			const uint32_t before = p.calib_gen;
 			apply_user_calib_locked(p);
+			moved += p.calib_gen != before ? 1 : 0;
 		}
 		publish_calib_gens_locked();
+		if (moved == 0) {
+			SCAM_LOG_W("leia stereo camera (android): display config re-read (%s): calibration of every pair "
+			           "unchanged; generations stay",
+			           reason.c_str());
+		}
 	}
 }
 
