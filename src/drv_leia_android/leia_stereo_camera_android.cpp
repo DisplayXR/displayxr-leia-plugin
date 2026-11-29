@@ -2373,7 +2373,8 @@ left_is_sub(const pair_desc &p)
 
 /*!
  * One WARN per open with the calibration in use, for checking against the
- * served record: its source ("rotation source=..."), the lens ids in the
+ * served record: the source reported to the runtime (FACTORY / MEASURED /
+ * UNKNOWN), the selection's own source ("rotation source=..."), the lens ids in the
  * factory block's order (lens0 = main, lens1 = sub), R and T (x_lens1 =
  * R x_lens0 + T, T in mm, after any pose-based convention swap), the
  * baseline, the size the intrinsics are stated at, the published eye size,
@@ -2389,10 +2390,10 @@ log_calibration_in_use(const pair_desc &p, bool lsub)
 		}
 	}
 	if (!p.calibrated) {
-		SCAM_LOG_W("leia stereo camera (android): %s pair calibration at open: rotation source=%s; lensIds [%s, %s] "
-		           "(lens0 = camera %s, lens1 = camera %s); RAW only, no R / T in use",
-		           p.front ? "front" : "rear", src.empty() ? "none" : src.c_str(), p.main_id, p.sub_id, p.main_id,
-		           p.sub_id);
+		SCAM_LOG_W("leia stereo camera (android): %s pair calibration at open: reported source %s; rotation "
+		           "source=%s; lensIds [%s, %s] (lens0 = camera %s, lens1 = camera %s); RAW only, no R / T in use",
+		           p.front ? "front" : "rear", calib_source_name(p.calib_source), src.empty() ? "none" : src.c_str(),
+		           p.main_id, p.sub_id, p.main_id, p.sub_id);
 		return;
 	}
 	const leia_scam_factory_calib f = oriented_factory(p);
@@ -2402,12 +2403,13 @@ log_calibration_in_use(const pair_desc &p, bool lsub)
 	leia_scam_stream_calib at{};
 	leia_scam_stream_calib_from_factory(&f, p.array_w, p.array_h, rw, rh, rw, rh, 0, &at);
 	const double *k0 = at.k[at.left_is_sub ? 1 : 0], *k1 = at.k[at.left_is_sub ? 0 : 1];
-	SCAM_LOG_W("leia stereo camera (android): %s pair calibration at open: rotation source=%s; lensIds [%s, %s] "
-	           "(lens0 = camera %s, lens1 = camera %s); R_1_from_0 [[%.6f, %.6f, %.6f], [%.6f, %.6f, %.6f], [%.6f, "
+	SCAM_LOG_W("leia stereo camera (android): %s pair calibration at open: reported source %s; rotation source=%s; "
+	           "lensIds [%s, %s] (lens0 = camera %s, lens1 = camera %s); R_1_from_0 [[%.6f, %.6f, %.6f], [%.6f, %.6f, %.6f], [%.6f, "
 	           "%.6f, %.6f]]; T_mm_1_from_0 [%.3f, %.3f, %.3f]; baseline %.3f mm; intrinsics at %ux%u (%s): lens0 "
 	           "fx %.2f fy %.2f cx %.2f cy %.2f, lens1 fx %.2f fy %.2f cx %.2f cy %.2f; published %ux%u per eye; "
 	           "SBS left = camera %s",
-	           p.front ? "front" : "rear", src.c_str(), p.main_id, p.sub_id, p.main_id, p.sub_id, f.R[0][0], f.R[0][1],
+	           p.front ? "front" : "rear", calib_source_name(p.calib_source), src.c_str(), p.main_id, p.sub_id,
+	           p.main_id, p.sub_id, f.R[0][0], f.R[0][1],
 	           f.R[0][2], f.R[1][0], f.R[1][1], f.R[1][2], f.R[2][0], f.R[2][1], f.R[2][2], f.T[0], f.T[1], f.T[2],
 	           leia_scam_factory_baseline_mm(&f), rw, rh, p.calib_ref_what, k0[0], k0[1], k0[2], k0[3], k1[0], k1[1],
 	           k1[2], k1[3], p.eye_w, p.eye_h, lsub ? p.sub_id : p.main_id);
