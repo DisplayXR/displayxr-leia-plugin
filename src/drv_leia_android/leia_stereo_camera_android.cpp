@@ -802,7 +802,25 @@ struct pair_desc
 	//! moves whenever the published calibration's source or numbers change.
 	uint32_t calib_gen{0};
 	uint64_t calib_fp{0}; //!< fingerprint of what calib_gen describes (0 = none yet)
+	//! Where the published calibration comes from (calib_source_t, = the runtime's
+	//! xrt_plugin_stereo_camera_calibration_source): set with user_calib_state.
+	uint32_t calib_source{0};
 };
+
+//! The values of xrt_plugin_stereo_camera_calibration_source (runtime XR_DXR_stereo_camera v8),
+//! kept here so the selection compiles against runtime headers that predate the field.
+enum calib_source_t : uint32_t
+{
+	CALIB_SOURCE_UNKNOWN = 0,  //!< uncalibrated / raw only
+	CALIB_SOURCE_FACTORY = 1,  //!< the factory EEPROM block
+	CALIB_SOURCE_MEASURED = 2, //!< a served display-config record, or the calibration app's record
+};
+
+const char *
+calib_source_name(uint32_t s)
+{
+	return s == CALIB_SOURCE_FACTORY ? "FACTORY" : s == CALIB_SOURCE_MEASURED ? "MEASURED" : "UNKNOWN";
+}
 
 std::mutex g_mu;
 bool g_scanned = false;
@@ -979,6 +997,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 		const leia_scam_factory_calib of = oriented_factory(p);
 		p.calibrated = leia_scam_stream_calib_from_factory(&of, p.array_w, p.array_h, p.cap_w, p.cap_h, p.crop_w,
 		                                                   p.crop_h, p.rot, &p.stream);
+		p.calib_source = p.calibrated ? CALIB_SOURCE_MEASURED : CALIB_SOURCE_UNKNOWN;
 		const std::string state = served_state + "; calibration app provider and factory block skipped (the served "
 		                                         "record wins)";
 		if (state != p.user_calib_state) {
@@ -993,6 +1012,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 		if (p.calibrated) {
 			p.calibrated = false;
 		}
+		p.calib_source = CALIB_SOURCE_UNKNOWN;
 		const std::string state = "source=none (raw only, ideal parallel pair downstream): served display config "
 		                          "record skipped (" +
 		                          served_why +
@@ -1018,6 +1038,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 	std::string state;
 	std::string age;
 	char buf[400];
+	uint32_t source = CALIB_SOURCE_FACTORY;
 	if (disabled) {
 		state = "source=factory (user calibration disabled by debug.dxr.leia.scam_user_calib=0)";
 	} else {
@@ -1069,6 +1090,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 		const char *method = c.rec.method[0] != '\0' ? c.rec.method : "?";
 		switch (c.source) {
 		case LEIA_SCAM_USER_CALIB_SRC_PROVIDER:
+			source = CALIB_SOURCE_MEASURED;
 			memcpy(p.factory.R, c.rec.R, sizeof(p.factory.R));
 			snprintf(buf, sizeof(buf),
 			         "source=user-calibration (saved %s, method %s, R differs from the factory R by %.3f deg)", ts,
@@ -1076,6 +1098,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 			state = buf;
 			break;
 		case LEIA_SCAM_USER_CALIB_SRC_CACHE: {
+			source = CALIB_SOURCE_MEASURED;
 			memcpy(p.factory.R, c.rec.R, sizeof(p.factory.R));
 			snprintf(buf, sizeof(buf),
 			         "source=user-calibration, cached copy (saved %s, method %s, R differs from the factory R by "
@@ -1106,6 +1129,7 @@ apply_user_calib_inner_locked(pair_desc &p)
 	const leia_scam_factory_calib p_oriented_tmp = oriented_factory(p);
 	p.calibrated = leia_scam_stream_calib_from_factory(&p_oriented_tmp, p.array_w, p.array_h, p.cap_w, p.cap_h, p.crop_w,
 	                                                   p.crop_h, p.rot, &p.stream);
+	p.calib_source = p.calibrated ? source : CALIB_SOURCE_UNKNOWN;
 	state = "rotation " + state + "; served display config record skipped (" + served_why + ")";
 	if (state != p.user_calib_state) {
 		p.user_calib_state = state;
@@ -1144,6 +1168,9 @@ calib_fingerprint(const pair_desc &p)
 	}
 	const uint8_t cal = p.calibrated ? 1 : 0;
 	h = fnv(h, &cal, 1);
+	// The source token above already separates served / user-calibration / factory / none;
+	// the reported source is hashed too, so a change of it always moves the generation.
+	h = fnv(h, &p.calib_source, sizeof(p.calib_source));
 	if (p.calibrated) {
 		const leia_scam_stream_calib &c = p.stream;
 		h = fnv(h, &c.width, sizeof(c.width));
@@ -1185,10 +1212,10 @@ apply_user_calib_locked(pair_desc &p)
 		const double b = sqrt(c.T_rl_mm[0] * c.T_rl_mm[0] + c.T_rl_mm[1] * c.T_rl_mm[1] +
 		                      c.T_rl_mm[2] * c.T_rl_mm[2]);
 		SCAM_LOG_W("leia stereo camera (android): %s pair (logical %s): calibration generation %u -> %u "
-		           "(%s; T (%.3f, %.3f, %.3f) mm, baseline %.3f mm, left fx %.2f px at %ux%u); the runtime "
-		           "re-reads it",
+		           "(%s, source %s; T (%.3f, %.3f, %.3f) mm, baseline %.3f mm, left fx %.2f px at %ux%u); the "
+		           "runtime re-reads it",
 		           p.front ? "front" : "rear", p.logical_id, p.calib_gen - 1, p.calib_gen,
-		           p.calibrated ? "calibrated" : "raw only", p.calibrated ? c.T_rl_mm[0] : 0.0,
+		           p.calibrated ? "calibrated" : "raw only", calib_source_name(p.calib_source), p.calibrated ? c.T_rl_mm[0] : 0.0,
 		           p.calibrated ? c.T_rl_mm[1] : 0.0, p.calibrated ? c.T_rl_mm[2] : 0.0, p.calibrated ? b : 0.0,
 		           p.calibrated ? c.k[0][0] : 0.0, c.width, c.height);
 	}
@@ -2981,6 +3008,10 @@ leia_stereo_camera_android_get_calibration(struct xrt_plugin_instance *inst,
 		}
 		c.translation_right_from_left_mm[i] = s.T_rl_mm[i];
 	}
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE
+	// FACTORY = the EEPROM block, MEASURED = a served record / the calibration app's record.
+	c.source = p.calib_source;
+#endif
 	memcpy(out, &c, std::min<size_t>(sz, sizeof(c)));
 	out->struct_size = sz;
 	return XRT_SUCCESS;
