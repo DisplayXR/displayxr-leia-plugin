@@ -234,6 +234,10 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_tracking_feed_stats
 
+      - name: Unit test — Android fed tracking frame, wait for its capture result or estimate
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ./build/src/drv_leia_linux/test_track_stamp_policy
+
       - name: Unit test — EDID panel list + per-monitor claims (multi-screen M0)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_display_claims_linux

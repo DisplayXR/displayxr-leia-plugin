@@ -427,6 +427,15 @@ add_executable(test_tracking_feed_stats
 target_include_directories(test_tracking_feed_stats PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_tracking_feed_stats COMMAND test_tracking_feed_stats)
 
+# --- Host unit test: Android fed tracking frame, wait for its capture result or estimate ---
+# The estimate (image stamp - last offset) is used only while the offset has
+# been stable over the last second; while it moves the feeder waits.
+add_executable(test_track_stamp_policy
+    ../drv_leia_android/tests/test_track_stamp_policy.c
+    ../drv_leia_android/leia_track_stamp_policy.c)
+target_include_directories(test_track_stamp_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_track_stamp_policy COMMAND test_track_stamp_policy)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness

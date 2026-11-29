@@ -149,6 +149,37 @@ static const uint64_t kDropVerboseRuns = 32;
 #include <vector>
 
 
+/*
+ * leia_shared_camera_sink_on_image_timed (experimental API, version 1): a fed
+ * camera frame WITH its capture timing, so the predictor times the sample from
+ * the frame's own exposure and rolling-shutter skew instead of its fallback
+ * constants. Agreed with CNSDK and declared here until a released header
+ * carries it: it is resolved BY NAME at run time (leia_get_experimental_api),
+ * like leia_interlacer_set_predicted_scanout_ns, and a library without it
+ * yields nullptr.
+ */
+#ifndef leia_shared_camera_sink_on_image_timed_VERSION
+typedef struct leia_capture_timing
+{
+	uint32_t struct_size;
+	int64_t exposure_ns;             //!< <= 0 = not reported
+	int64_t rolling_shutter_skew_ns; //!< first row to last row of THIS image; <= 0 = not reported
+	int32_t timestamp_at;            //!< 0 unknown, 1 exposure start of the first row, 2 readout start of the first row
+	int32_t readout;                 //!< 0 unknown (use the config), 1 rows top->bottom, 2 bottom->top, 3 cols left->right, 4 right->left
+} leia_capture_timing;
+typedef void (*leia_shared_camera_sink_on_image_timed)(struct leia_shared_camera_sink *,
+                                                       struct leia_image_desc const *,
+                                                       struct leia_timestamp,
+                                                       struct leia_capture_timing const *);
+#define leia_shared_camera_sink_on_image_timed_VERSION (1)
+// Version 1's layout on arm64, as agreed: the library reads struct_size bytes of exactly this.
+static_assert(sizeof(leia_capture_timing) == 32, "leia_capture_timing: version 1 is 32 bytes");
+static_assert(offsetof(leia_capture_timing, struct_size) == 0 && offsetof(leia_capture_timing, exposure_ns) == 8 &&
+                  offsetof(leia_capture_timing, rolling_shutter_skew_ns) == 16 &&
+                  offsetof(leia_capture_timing, timestamp_at) == 24 && offsetof(leia_capture_timing, readout) == 28,
+              "leia_capture_timing: version 1 field offsets");
+#endif
+
 // Hardware-bring-up debug logging. Gated by XRT_DEBUG_ANDROID_VERBOSE
 // which is passed via cppFlags from the Android Debug build variant
 // (src/xrt/targets/openxr_android/build.gradle::debug). Compiles to
@@ -359,6 +390,10 @@ struct leia_cnsdk
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 	leia_interlacer_set_predicted_scanout_ns fn_set_predicted_scanout{nullptr};
 #endif
+	// A fed frame with its capture timing (leia_cnsdk_ext_tracking_feed_timed).
+	// nullptr on a CNSDK without the call: the frame goes in with its
+	// timestamp only (leia_shared_camera_sink_on_image).
+	leia_shared_camera_sink_on_image_timed fn_sink_on_image_timed{nullptr};
 	leia_core_get_non_predicted_eyes fn_nonpred_eyes{nullptr};
 	// #1394: the per-frame weave outcome. nullptr on a core older than
 	// LeiaInc/CNSDK#734 — we then never report a drop, which is today's
@@ -456,6 +491,8 @@ struct leia_cnsdk
 	std::atomic<uint32_t> panel_now_h{0};
 	// #206: measured weave->scanout residual in ns (0 = unknown/untrusted).
 	std::atomic<uint64_t> weave_to_scanout_ns{0};
+	//! When that horizon was handed over (os_monotonic): what it counts from.
+	std::atomic<int64_t> weave_to_scanout_at_ns{0};
 	std::atomic<int32_t> window_display_id{-1};
 };
 
@@ -1695,6 +1732,10 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 	cnsdk->fn_set_predicted_scanout = fn_scanout;
 #endif
+	cnsdk->fn_sink_on_image_timed = LEIA_GET_EXPERIMENTAL_API(lib, leia_shared_camera_sink_on_image_timed);
+	U_LOG_W("HW_EYES: experimental API — shared_camera_sink_on_image_timed=%s (capture timing of fed tracking "
+	        "frames)",
+	        cnsdk->fn_sink_on_image_timed != nullptr ? "OK" : "MISSING");
 	cnsdk->fn_nonpred_eyes = fn_nonpred_eyes;
 	cnsdk->fn_get_last_weave_result = fn_weave_result;
 	cnsdk->fn_set_overlay_2d = fn_overlay_2d;
@@ -2536,6 +2577,33 @@ ext_intrinsics_for_core(struct leia_cnsdk *c,
 extern "C" void
 leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, int64_t ts_boottime_ns)
 {
+	leia_cnsdk_ext_tracking_feed_timed(y, width, height, ts_boottime_ns, nullptr);
+}
+
+extern "C" bool
+leia_cnsdk_ext_tracking_timed_available(void)
+{
+	std::lock_guard<std::mutex> lk(g_ext_mu);
+	bool any = false;
+	for (struct leia_cnsdk *c : g_ext_cores) {
+		std::lock_guard<std::mutex> lk2(c->ext_mu);
+		if (c->ext_in_app && c->ext_sink != nullptr) {
+			if (c->fn_sink_on_image_timed == nullptr) {
+				return false;
+			}
+			any = true;
+		}
+	}
+	return any;
+}
+
+extern "C" void
+leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
+                                   int32_t width,
+                                   int32_t height,
+                                   int64_t ts_boottime_ns,
+                                   const struct leia_cnsdk_ext_capture_timing *timing)
+{
 	if (y == nullptr || width <= 0 || height <= 0) {
 		return;
 	}
@@ -2546,6 +2614,7 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 		struct leia_shared_camera_sink *sink;
 		bool push_intr;
 		struct leia_camera_intrinsics ci;
+		leia_shared_camera_sink_on_image_timed on_image_timed;
 	};
 	std::vector<fed> sinks;
 	struct leia_cnsdk_ext_intrinsics intr;
@@ -2560,7 +2629,8 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 				// them while active, so a single early push can be lost.
 				struct leia_camera_intrinsics ci = {};
 				const bool cfg = ext_intrinsics_for_core(c, intr, width, height, &ci);
-				sinks.push_back({c->ext_sink, (cfg || intr.valid) && (c->ext_frames++ % 60u) == 0, ci});
+				sinks.push_back({c->ext_sink, (cfg || intr.valid) && (c->ext_frames++ % 60u) == 0, ci,
+				                 c->fn_sink_on_image_timed});
 			}
 		}
 	}
@@ -2576,7 +2646,19 @@ leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, in
 			if (f.push_intr) {
 				leia_shared_camera_sink_on_intrinsics_change(f.sink, &f.ci);
 			}
-			leia_shared_camera_sink_on_image(f.sink, &d, ts);
+			if (timing != nullptr && f.on_image_timed != nullptr) {
+				// The stamp as the HAL gives it (start of exposure of the first
+				// row); the readout direction is left to the device config.
+				struct leia_capture_timing ct = {};
+				ct.struct_size = (uint32_t)sizeof(ct);
+				ct.exposure_ns = timing->exposure_ns;
+				ct.rolling_shutter_skew_ns = timing->rolling_shutter_skew_ns;
+				ct.timestamp_at = 1;
+				ct.readout = 0;
+				f.on_image_timed(f.sink, &d, ts, &ct);
+			} else {
+				leia_shared_camera_sink_on_image(f.sink, &d, ts);
+			}
 		}
 		leia_shared_camera_sink_release(f.sink);
 	}
@@ -3368,8 +3450,11 @@ leia_cnsdk_set_predicted_scanout(struct leia_cnsdk *cnsdk, uint64_t weave_to_sca
 	if (cnsdk == NULL) {
 		return;
 	}
-	// Stored raw. The conversion to CNSDK's absolute monotonic target happens
-	// at the weave (see leia_cnsdk_weave), not here.
+	// Stored raw, with the instant it was given: the horizon counts from the
+	// caller's weave start, which is this call (the runtime makes it right
+	// before the weave). The conversion to CNSDK's absolute monotonic target
+	// happens at the weave (see leia_cnsdk_weave), not here.
+	cnsdk->weave_to_scanout_at_ns.store(os_monotonic_get_ns(), std::memory_order_relaxed);
 	cnsdk->weave_to_scanout_ns.store(weave_to_scanout_ns, std::memory_order_relaxed);
 }
 
@@ -3640,19 +3725,32 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
 		const uint64_t residual_ns =
 		    cnsdk->weave_to_scanout_ns.load(std::memory_order_relaxed);
 		if (residual_ns != 0) {
-			const int64_t target_ns =
-			    (int64_t)os_monotonic_get_ns() + (int64_t)residual_ns;
+			// The horizon counts from the instant the runtime handed it over
+			// (its weave start), not from here: the two are 0.1-1 ms apart and
+			// that gap varies, which showed up as jitter in the spacing of
+			// consecutive targets (CNSDK reads the refresh rate off that
+			// spacing). A hand-over older than 50 ms is not this weave's:
+			// count from now, as before.
+			const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+			const int64_t at_ns = cnsdk->weave_to_scanout_at_ns.load(std::memory_order_relaxed);
+			const int64_t from_ns = at_ns != 0 && now_ns - at_ns >= 0 && now_ns - at_ns < 50000000LL ? at_ns : now_ns;
+			const int64_t target_ns = from_ns + (int64_t)residual_ns;
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
 			if (cnsdk->fn_set_predicted_scanout != nullptr) {
 				cnsdk->fn_set_predicted_scanout(cnsdk->interlacer, target_ns);
 			}
 #endif
-			// One WARN per distinct horizon in ms — lifecycle-rate, never
-			// per frame.
-			static int64_t s_last_ms = INT64_MIN;
+			// One WARN when the horizon has moved 3 ms or more from the last
+			// one logged, and at most one every 5 s: lifecycle-rate, never per
+			// frame (a horizon that sits on a millisecond boundary logged on
+			// most frames; one that alternates 21 / 24 ms with the weave's
+			// start in the period logged 3-8 lines a second).
+			static int64_t s_last_ms = INT64_MIN, s_last_log_ns = 0;
 			const int64_t ms = (int64_t)(residual_ns / 1000000ULL);
-			if (ms != s_last_ms) {
+			if (s_last_ms == INT64_MIN ||
+			    ((ms - s_last_ms >= 3 || s_last_ms - ms >= 3) && now_ns - s_last_log_ns >= 5000000000LL)) {
 				s_last_ms = ms;
+				s_last_log_ns = now_ns;
 				U_LOG_W("#206: weave-time horizon %lld ms (target %lld) -> %s",
 				        (long long)ms, (long long)target_ns,
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
