@@ -165,8 +165,11 @@ header_rows_locked(leia_scam_rec *r, const leia_scam_rec_info *i)
 	row_locked(r, "H,cam.source,stereo camera front pair: lens %s captured at %dx%d, its centre 4:3 cut scaled to %dx%d "
 	              "and fed to the in-app tracker (%s)",
 	           i->lens_id, i->capture_w, i->capture_h, i->width, i->height,
-	           i->timed_sink ? "leia_shared_camera_sink_on_image_timed: raw sensor stamp + capture timing"
+	           i->timed_sink ? "leia_shared_camera_sink_on_image_timed: unshifted sensor stamp + capture timing"
 	                         : "leia_shared_camera_sink_on_image: the stamp columns are the SHIFTED stamp the tracker got");
+	row_locked(r, "H,cam.stamp,%s,every stamp column of F A E X and the .img records; X frame_number = image stamp - "
+	              "physical stamp in ns",
+	           i->stamp_physical ? "physical" : "image");
 	row_locked(r, "H,cam.timestamp_source,%d", i->timestamp_source);
 	if (i->manual_exposure_ns > 0) {
 		row_locked(r, "H,cam.manual_exposure,exposure_ns=%lld,iso=%d,request_ok=%d,awb_daylight=%d",

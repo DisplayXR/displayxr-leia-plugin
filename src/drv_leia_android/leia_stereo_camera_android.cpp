@@ -2549,6 +2549,7 @@ struct hal_rec
 	//! The result of a still request (excluded from the stream's lookups and
 	//! from the per-eye-time and skew statistics).
 	bool from_still{false};
+	int64_t arrive_boot{0}; //!< when the result reached us (BOOTTIME)
 	leia_scam_hal_result logical{}, left{}, right{};
 };
 constexpr size_t kResultRing = 16;
@@ -2773,6 +2774,64 @@ struct xrt_plugin_stereo_camera
 	//! The cores take a fed frame with its capture timing (feed_tracker).
 	std::atomic<bool> trk_timed{false}, trk_timed_logged{false};
 	/*
+	 * Which stamp a fed frame carries (resolve_track_stamp).
+	 *
+	 * The IMAGE stamp of the tracking lens's buffer is the logical camera's
+	 * (the logical result's SENSOR_TIMESTAMP), not that sensor's: on the NP02J
+	 * it sits 0, 1.0, 7.8 or 10.06 ms from the lens's own start of exposure
+	 * depending on the session at 60 fps, and drifts over -18..+5 ms within one
+	 * 30 fps session. The lens's PHYSICAL capture result carries the stamp of
+	 * the sensor that exposed the frame, and that is what the tracker gets
+	 * (trk_stamp_phys; debug.dxr.leia.scam_track_stamp=image|raw = the image's).
+	 *
+	 * The result is paired to the image by the image stamp (= the logical
+	 * result's, the key of res_ring) and can come after the image: the feeder
+	 * holds the frame for it, up to trk_wait_ns after the image arrived. When
+	 * results are usually later than kTrackLagEstimateNs (trk_estimate, decided
+	 * from the measured lag, never silently), or one misses the bound, the
+	 * frame goes in at once with image stamp - the last known (image -
+	 * physical) offset of this session instead.
+	 */
+	bool trk_stamp_phys{true};
+	int64_t trk_wait_ns{0};       //!< the bound of the hold
+	bool trk_wait_auto{true};     //!< false = debug.dxr.leia.scam_track_stamp_wait_ms fixed it
+	std::condition_variable res_cv; //!< with res_mu: a stream result went into res_ring
+	//! Frames stamped by estimate, newest kTrackEstRing (res_mu): image stamp ->
+	//! the stamp fed, so the recorder's X row of that frame joins its F/A rows.
+	struct
+	{
+		int64_t img_ts, fed;
+	} trk_est[8]{};
+	size_t trk_est_next{0};
+	std::atomic<bool> trk_estimate{false}; //!< results come too late to wait for: estimate
+	//! The session's last (image - physical) stamp of the tracking lens.
+	std::atomic<int64_t> trk_off_ns{0};
+	std::atomic<bool> trk_off_have{false};
+	// Under trk_mu. Images of the tracking lens, newest 16: for the lag of
+	// their results. Reset with each session (trk_stamp_session_reset).
+	struct
+	{
+		int64_t ts, arrive;
+		bool counted;
+	} trk_imgs[16]{};
+	size_t trk_img_next{0};
+	leia_scam_skew_window trk_lag{};      //!< result arrival - image arrival (10 s window; < 0 = result first)
+	leia_scam_skew_window trk_lag_dec{};  //!< the same, newest samples, for the wait / estimate decision
+	uint32_t trk_lag_dec_n{0};
+	leia_scam_skew_window trk_hold{};     //!< how long the feeder held a frame for its result
+	leia_scam_skew_window trk_off{};      //!< image - physical stamp per result (10 s window)
+	leia_scam_skew_window trk_off_step{}; //!< its change from one result to the next = the estimator's error
+	leia_scam_skew_window trk_off_sess{}; //!< the session's first results, for its one WARN
+	int64_t trk_off_prev{0}, trk_off_logged{0};
+	bool trk_off_prev_have{false}, trk_off_logged_have{false};
+	int64_t trk_off_log_ns{0};
+	uint32_t trk_off_moves{0};
+	uint32_t trk_sess_results{0}, trk_sess_nostamp{0};
+	bool trk_sess_logged{false};
+	uint32_t trk_sess_dropped{0}; //!< frames dropped for want of any stamp, this session
+	//! Frames of the 10 s window by how they were stamped (trk_mu).
+	uint32_t trk_n_exact{0}, trk_n_held{0}, trk_n_est{0}, trk_n_timeout{0}, trk_n_image{0};
+	/*
 	 * The front pair's capture rate (pick_front_fps): 60 where the HAL lists
 	 * the capture at 60 fps, else 30. At 60 the sensors run their binned mode
 	 * (8.3 ms exposure at most, 7.8 ms readout on the tablet, against 33 ms /
@@ -2993,6 +3052,78 @@ crop_track_from_eye(const yuv_view &v, uint8_t *dst)
 	}
 }
 
+//! Results usually later than this after their image: the feeder stops waiting for them and estimates.
+constexpr int64_t kTrackLagEstimateNs = 3 * kNsPerMs;
+//! ... and waits again once they are back under this.
+constexpr int64_t kTrackLagWaitNs = 2500 * 1000;
+//! The longest a frame is held for its capture result, counted from its arrival.
+constexpr int64_t kTrackWaitDefaultNs = 8 * kNsPerMs;
+//! The offset moved by more than this since the last line about it: say so (at most every 10 s).
+constexpr int64_t kTrackOffMoveNs = 500 * 1000;
+
+//! Under res_mu: the stream result whose logical stamp is the image stamp @p ts.
+const hal_rec *
+find_stream_result_locked(const xrt_plugin_stereo_camera *c, int64_t ts)
+{
+	for (const hal_rec &r : c->res_ring) {
+		if (r.ts != 0 && !r.from_still && std::llabs(r.ts - ts) <= kPairToleranceNs) {
+			return &r;
+		}
+	}
+	return nullptr;
+}
+
+/*!
+ * One sample of "the capture result came this long after its image" for the
+ * tracking lens, whichever of the two came last calls: the image
+ * (@p result_arrive_boot 0: looked up) or the result. Each image is counted
+ * once. Every 30 samples the median decides whether the feeder waits for the
+ * result or estimates the stamp (hysteresis kTrackLagWaitNs..kTrackLagEstimateNs).
+ */
+void
+track_result_lag(xrt_plugin_stereo_camera *c, int64_t img_ts, int64_t result_arrive_boot)
+{
+	if (!c->track) {
+		return;
+	}
+	if (result_arrive_boot == 0) {
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		const hal_rec *r = find_stream_result_locked(c, img_ts);
+		if (r == nullptr || r->arrive_boot == 0) {
+			return;
+		}
+		result_arrive_boot = r->arrive_boot;
+	}
+	std::lock_guard<std::mutex> lk(c->trk_mu);
+	for (auto &e : c->trk_imgs) {
+		if (e.ts == 0 || e.counted || std::llabs(e.ts - img_ts) > kPairToleranceNs) {
+			continue;
+		}
+		e.counted = true;
+		const int64_t lag = result_arrive_boot - e.arrive;
+		leia_scam_skew_push(&c->trk_lag, lag);
+		leia_scam_skew_push(&c->trk_lag_dec, lag);
+		if (++c->trk_lag_dec_n >= 30) {
+			int64_t lo = 0, med = 0, hi = 0;
+			leia_scam_skew_summary(&c->trk_lag_dec, &lo, &med, &hi);
+			c->trk_lag_dec_n = 0;
+			leia_scam_skew_reset(&c->trk_lag_dec);
+			const bool was = c->trk_estimate.load();
+			const bool now = was ? med > kTrackLagWaitNs : med > kTrackLagEstimateNs;
+			if (c->trk_wait_auto && now != was && c->trk_stamp_phys) {
+				c->trk_estimate.store(now);
+				SCAM_LOG_W("leia stereo camera (android): tracking stamp: lens %s capture results come %.2f/%.2f/%.2f "
+				           "ms (min/med/max of 30) after their image: %s",
+				           c->trk_lens, (double)lo / 1e6, (double)med / 1e6, (double)hi / 1e6,
+				           now ? "too late to wait for (over 3 ms): a frame without its result goes in at once, "
+				                 "stamped image stamp - the last known (image - physical) offset"
+				               : "the feeder holds each frame for its result again");
+			}
+		}
+		return;
+	}
+}
+
 void
 push_tracking(xrt_plugin_stereo_camera *c, const uint8_t *y, int32_t stride, int64_t ts_boot, bool already_tight)
 {
@@ -3010,9 +3141,16 @@ push_tracking(xrt_plugin_stereo_camera *c, const uint8_t *y, int32_t stride, int
 		c->trk_have = true; // latest wins: an unconsumed older frame is overwritten
 		c->trk_arrive_boot = clock_ns(CLOCK_BOOTTIME);
 		leia_scam_skew_push(&c->lat_trk_arrive, c->trk_arrive_boot - ts_boot);
+		auto &e = c->trk_imgs[c->trk_img_next];
+		e.ts = ts_boot;
+		e.arrive = c->trk_arrive_boot;
+		e.counted = false;
+		c->trk_img_next = (c->trk_img_next + 1) % (sizeof(c->trk_imgs) / sizeof(c->trk_imgs[0]));
 	}
 	c->trk_in++;
 	c->trk_cv.notify_one();
+	// Its capture result may already be here: the lag is then negative.
+	track_result_lag(c, ts_boot, 0);
 }
 
 //! One eye of @p g's geometry (crop, then turn) into an SBS NV12 buffer of eye width @p ew at column @p x0.
@@ -3483,7 +3621,7 @@ skew_str(const leia_scam_skew_window &w);
  * (feed_tracker): with leia_shared_camera_sink_on_image_timed the frame
  * carries its exposure and skew and the stamp is never touched. Remove this
  * once every supported CNSDK has the call. debug.dxr.leia.scam_track_stamp=raw
- * turns it off (default mid = on).
+ * turns it off (and feeds the image stamp); every other value leaves it on.
  */
 int64_t
 stamp_for_tracker(xrt_plugin_stereo_camera *c, int64_t ts_boot)
@@ -3504,8 +3642,9 @@ lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still)
 
 /*!
  * One frame to the tracker. With a CNSDK that has the timed sink call
- * (leia_cnsdk_ext_tracking_timed_available) the frame goes in with the stamp
- * exactly as the HAL gave it and its own capture timing: this frame's exposure
+ * (leia_cnsdk_ext_tracking_timed_available) the frame goes in with @p ts_boot
+ * (resolve_track_stamp: the lens's own physical stamp, never shifted) and its
+ * own capture timing, looked up by the image stamp @p ts_img: this frame's exposure
  * time and the rolling-shutter skew of the rows the tracker frame covers, from
  * its capture result when that is already here ("not reported" otherwise: the
  * tracker then keeps the last timing it saw). Without
@@ -3513,15 +3652,99 @@ lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still)
  * stopgap that goes away when the timed call ships.
  * Returns the stamp the tracker got, 0 when the frame was not handed over.
  */
+/*!
+ * The stamp a fed frame carries: the tracking lens's PHYSICAL capture-result
+ * SENSOR_TIMESTAMP of the frame whose image stamp is @p ts_img (see
+ * trk_stamp_phys), or the image stamp itself with
+ * debug.dxr.leia.scam_track_stamp=image|raw.
+ *
+ * The result is looked up by the image stamp. Not here yet: the frame is held
+ * for it until @p arrived_boot + trk_wait_ns, unless results have proved too
+ * late to wait for (trk_estimate) and an offset is known. Then, and after a
+ * hold that ran out: image stamp - the session's last (image - physical)
+ * offset, remembered in trk_est so the recorder's X row of the frame carries
+ * the same stamp. A HAL without per-lens stamps: the image stamp. 0 = drop the
+ * frame (the first frames of a session, before any result).
+ */
 int64_t
-feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_boot)
+resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived_boot)
+{
+	if (!c->trk_stamp_phys) {
+		return ts_img;
+	}
+	int64_t stamp = 0, held = 0;
+	bool timeout = false, estimated = false, no_result = false;
+#ifdef LEIA_SCAM_V8
+	{
+		const bool right = strcmp(c->trk_lens, c->left_id) != 0;
+		auto phys_of = [&](const hal_rec *r) -> int64_t {
+			if (r == nullptr) {
+				return 0;
+			}
+			const leia_scam_hal_result &hr = right ? r->right : r->left;
+			return (right ? r->have_right : r->have_left) && hr.have_timestamp ? hr.timestamp : -1;
+		};
+		std::unique_lock<std::mutex> lk(c->res_mu);
+		int64_t p = phys_of(find_stream_result_locked(c, ts_img));
+		if (p == 0 && !(c->trk_estimate.load() && c->trk_off_have.load())) {
+			const int64_t t0 = clock_ns(CLOCK_BOOTTIME);
+			const int64_t left = arrived_boot + c->trk_wait_ns - t0;
+			if (left > 0) {
+				c->res_cv.wait_for(lk, std::chrono::nanoseconds(left), [&] {
+					p = phys_of(find_stream_result_locked(c, ts_img));
+					return p != 0 || c->trk_quit.load();
+				});
+				held = clock_ns(CLOCK_BOOTTIME) - t0;
+			}
+			timeout = p == 0;
+		}
+		no_result = p == 0;
+		if (p > 0) {
+			stamp = p;
+		} else if (c->trk_off_have.load()) {
+			stamp = ts_img - c->trk_off_ns.load();
+			estimated = true;
+			auto &e = c->trk_est[c->trk_est_next];
+			e.img_ts = ts_img;
+			e.fed = stamp;
+			c->trk_est_next = (c->trk_est_next + 1) % (sizeof(c->trk_est) / sizeof(c->trk_est[0]));
+		}
+	}
+#else
+	(void)arrived_boot;
+#endif
+	std::lock_guard<std::mutex> lk(c->trk_mu);
+	if (held > 0) {
+		leia_scam_skew_push(&c->trk_hold, held);
+		c->trk_n_held++;
+	}
+	c->trk_n_timeout += timeout ? 1 : 0;
+	if (stamp == 0) {
+		// Neither its result nor an offset. At the start of a session (the
+		// results are a few frames behind) the frame is dropped: nothing may
+		// reach the tracker with a stamp that is known to be wrong by a
+		// session-dependent amount. Bounded, so a HAL whose results never come
+		// still tracks, on the image stamp.
+		if (no_result && c->trk_sess_dropped < 60) {
+			c->trk_sess_dropped++;
+			return 0;
+		}
+		c->trk_n_image++;
+		return ts_img;
+	}
+	(estimated ? c->trk_n_est : c->trk_n_exact)++;
+	return stamp;
+}
+
+int64_t
+feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int64_t ts_boot)
 {
 	const bool timed = leia_cnsdk_ext_tracking_timed_available();
 	if (timed != c->trk_timed.load() || !c->trk_timed_logged.exchange(true)) {
 		c->trk_timed.store(timed);
 		SCAM_LOG_W("leia stereo camera (android): fed tracking frames %s",
-		           timed ? "carry their capture timing (leia_shared_camera_sink_on_image_timed): raw sensor stamp, "
-		                   "exposure and rolling-shutter skew per frame"
+		           timed ? "carry their capture timing (leia_shared_camera_sink_on_image_timed): the unshifted "
+		                   "sensor stamp, exposure and rolling-shutter skew per frame"
 		                 : "carry a timestamp only (this CNSDK has no leia_shared_camera_sink_on_image_timed): the "
 		                   "stamp is moved to the middle of the exposure and readout instead (stopgap, "
 		                   "debug.dxr.leia.scam_track_stamp)");
@@ -3546,7 +3769,7 @@ feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_boot)
 	bool have_result = false;
 #ifdef LEIA_SCAM_V8
 	hal_rec rec;
-	if (lookup_result(c, ts_boot, &rec, false)) {
+	if (lookup_result(c, ts_img, &rec, false)) {
 		const leia_scam_hal_result &hr = strcmp(c->trk_lens, c->left_id) == 0 ? rec.left : rec.right;
 		if (hr.have_exposure && hr.exposure_ns > 0) {
 			t.exposure_ns = hr.exposure_ns;
@@ -3617,6 +3840,7 @@ rec_session(xrt_plugin_stereo_camera *c)
 	i.manual_request_ok = c->rec_manual_ok;
 	i.awb_daylight = c->rec_awb_ok;
 	i.timed_sink = leia_cnsdk_ext_tracking_timed_available();
+	i.stamp_physical = c->trk_stamp_phys;
 	if (c->rec == nullptr) {
 		c->rec = leia_scam_rec_open(&i);
 	} else {
@@ -3661,9 +3885,12 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			}
 		}
 		if (have) {
+			// The frame's own stamp first (it may be held for its capture result):
+			// the hold is the camera's latency, not the engine's call.
+			const int64_t stamp = resolve_track_stamp(c, ts, arrived);
 			const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
 			const int64_t b0 = clock_ns(CLOCK_BOOTTIME);
-			const int64_t fed_stamp = feed_tracker(c, local.data(), ts);
+			const int64_t fed_stamp = stamp != 0 ? feed_tracker(c, local.data(), ts, stamp) : 0;
 			const int64_t t1 = clock_ns(CLOCK_MONOTONIC);
 			if (fed_stamp != 0) {
 				// The mirror rig's camera rows and thumbnail of this frame, after
@@ -3680,8 +3907,8 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			}
 			{
 				std::lock_guard<std::mutex> lk(c->trk_mu);
-				leia_scam_skew_push(&c->lat_trk_feed, b0 - ts);
-				leia_scam_skew_push(&c->lat_trk_done, b0 + (t1 - t0) - ts);
+				leia_scam_skew_push(&c->lat_trk_feed, b0 - stamp);
+				leia_scam_skew_push(&c->lat_trk_done, b0 + (t1 - t0) - stamp);
 			}
 			leia_tfs_on_feed(&stats, t0, t1);
 			c->trk_busy_ns += t1 - t0;
@@ -3724,29 +3951,56 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			           (unsigned long long)r.stalls, r.faces_per_s, r.polls_per_s, c->trk_lens);
 			// When the fed frame is, against its sensor stamp, and what stamp the
 			// tracker got for it (stamp_for_tracker).
-			std::string arrive, feed, done;
+			std::string arrive, feed, done, lag, hold, off, step;
+			uint32_t n_exact, n_held, n_est, n_timeout, n_image;
 			{
 				std::lock_guard<std::mutex> lk(c->trk_mu);
 				arrive = skew_str(c->lat_trk_arrive);
 				feed = skew_str(c->lat_trk_feed);
 				done = skew_str(c->lat_trk_done);
+				lag = skew_str(c->trk_lag);
+				hold = skew_str(c->trk_hold);
+				off = skew_str(c->trk_off);
+				step = skew_str(c->trk_off_step);
+				n_exact = c->trk_n_exact;
+				n_held = c->trk_n_held;
+				n_est = c->trk_n_est;
+				n_timeout = c->trk_n_timeout;
+				n_image = c->trk_n_image;
+				c->trk_n_exact = c->trk_n_held = c->trk_n_est = c->trk_n_timeout = c->trk_n_image = 0;
 				leia_scam_skew_reset(&c->lat_trk_arrive);
 				leia_scam_skew_reset(&c->lat_trk_feed);
 				leia_scam_skew_reset(&c->lat_trk_done);
+				leia_scam_skew_reset(&c->trk_lag);
+				leia_scam_skew_reset(&c->trk_hold);
+				leia_scam_skew_reset(&c->trk_off);
+				leia_scam_skew_reset(&c->trk_off_step);
 			}
-			SCAM_LOG_W("leia stereo camera (android): tracking timing (10 s), after the sensor stamp (BOOTTIME, start "
-			           "of exposure), min/med/max: frame arrives %s, feed starts %s, feed returns %s; lens %s exposure "
-			           "%.2f ms, rolling-shutter skew %.2f ms; stamp handed to the tracker = sensor stamp %+.2f ms (%s)",
+			SCAM_LOG_W("leia stereo camera (android): tracking timing (10 s), min/med/max: frame arrives %s after its "
+			           "IMAGE stamp, feed starts %s and returns %s after the stamp it was fed with (BOOTTIME, start of "
+			           "exposure); lens %s exposure %.2f ms, rolling-shutter skew %.2f ms; stamp handed to the tracker = "
+			           "%s %+.2f ms (%s)",
 			           arrive.c_str(), feed.c_str(), done.c_str(), c->trk_lens,
 			           (double)c->trk_exposure_ns.load() / 1e6, (double)c->trk_rs_skew_ns.load() / 1e6,
-			           (double)c->trk_shift_ns.load() / 1e6,
+			           c->trk_stamp_phys ? "physical stamp" : "image stamp", (double)c->trk_shift_ns.load() / 1e6,
 			           c->trk_timed.load()
-			               ? "raw: the frame carries its capture timing"
+			               ? "unshifted: the frame carries its capture timing"
 			           : !c->trk_stamp_mid
-			               ? "raw: debug.dxr.leia.scam_track_stamp=raw"
+			               ? "unshifted: debug.dxr.leia.scam_track_stamp=raw"
 			               : c->trk_exposure_ns.load() > 0
 			                     ? "middle of the exposure and of the readout, less what the tracker adds itself"
-			                     : "raw: no capture result for the lens yet");
+			                     : "unshifted: no capture result for the lens yet");
+			// Where the stamp came from: the wait for the lens's own capture result.
+			SCAM_LOG_W("leia stereo camera (android): tracking stamp (10 s, %d fps), source %s: capture result arrives "
+			           "%s after its image (min/med/max; < 0 = before it); frames held for it %s, bound %.1f ms (%s); "
+			           "of the fed frames %u carry the result's own stamp (%u of them held), %u an estimate, %u the "
+			           "image stamp, %u hold(s) ran out; image - physical stamp %s, its change result to result %s",
+			           c->sess_fps, c->trk_stamp_phys ? "PHYSICAL" : "IMAGE", lag.c_str(), hold.c_str(),
+			           (double)c->trk_wait_ns / 1e6,
+			           !c->trk_wait_auto          ? "debug.dxr.leia.scam_track_stamp_wait_ms"
+			           : c->trk_estimate.load()  ? "not waiting: results over 3 ms late, estimating"
+			                                     : "waiting",
+			           n_exact, n_held, n_est, n_image, n_timeout, off.c_str(), step.c_str());
 		}
 	}
 }
@@ -3919,6 +4173,110 @@ phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 }
 
 void
+store_result_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec);
+
+//! What the fed frames are stamped with, for the log.
+const char *
+track_stamp_source_str(const xrt_plugin_stereo_camera *c)
+{
+	return c->trk_stamp_phys ? "the lens's PHYSICAL capture-result SENSOR_TIMESTAMP"
+	                         : "the IMAGE stamp (debug.dxr.leia.scam_track_stamp)";
+}
+
+/*!
+ * HAL thread, one stream result of the tracking lens: image stamp @p ts (the
+ * logical result's) against the lens's own @p pts (0 = the HAL gave none).
+ * Keeps the session's last offset for the estimate (resolve_track_stamp), its
+ * statistics, the one WARN per session, and a line when the offset has moved
+ * by more than kTrackOffMoveNs (at most every 10 s).
+ */
+void
+track_offset(xrt_plugin_stereo_camera *c, int64_t ts, int64_t pts)
+{
+	std::lock_guard<std::mutex> lk(c->trk_mu);
+	c->trk_sess_results++;
+	if (pts == 0) {
+		c->trk_sess_nostamp++;
+	} else {
+		const int64_t off = ts - pts;
+		c->trk_off_ns.store(off);
+		c->trk_off_have.store(true);
+		leia_scam_skew_push(&c->trk_off, off);
+		if (!c->trk_sess_logged) {
+			leia_scam_skew_push(&c->trk_off_sess, off);
+		}
+		if (c->trk_off_prev_have) {
+			leia_scam_skew_push(&c->trk_off_step, off - c->trk_off_prev);
+		}
+		c->trk_off_prev = off;
+		c->trk_off_prev_have = true;
+		if (!c->trk_off_logged_have) {
+			c->trk_off_logged = off;
+			c->trk_off_logged_have = true;
+		} else if (std::llabs(off - c->trk_off_logged) > kTrackOffMoveNs) {
+			c->trk_off_moves++;
+			const int64_t now = clock_ns(CLOCK_MONOTONIC);
+			if (now - c->trk_off_log_ns >= 10000 * kNsPerMs) {
+				SCAM_LOG_W("leia stereo camera (android): tracking stamp: lens %s image - physical stamp moved %.3f -> "
+				           "%.3f ms (%u move(s) over 0.5 ms since the last such line; %d fps)",
+				           c->trk_lens, (double)c->trk_off_logged / 1e6, (double)off / 1e6, c->trk_off_moves,
+				           c->sess_fps);
+				c->trk_off_log_ns = now;
+				c->trk_off_moves = 0;
+			}
+			c->trk_off_logged = off;
+		}
+	}
+	if (!c->trk_sess_logged && c->trk_sess_results >= 60) {
+		c->trk_sess_logged = true;
+		int64_t lo = 0, med = 0, hi = 0;
+		const std::string lag = skew_str(c->trk_lag);
+		if (leia_scam_skew_summary(&c->trk_off_sess, &lo, &med, &hi)) {
+			SCAM_LOG_W("leia stereo camera (android): TRACKING STAMP this session (%d fps, lens %s): fed frames carry "
+			           "%s; image - physical stamp %.3f ms (min %.3f, max %.3f over the first %u results; %u without a "
+			           "lens stamp); the result comes %s after its image (min/med/max); %s",
+			           c->sess_fps, c->trk_lens, track_stamp_source_str(c), (double)med / 1e6, (double)lo / 1e6,
+			           (double)hi / 1e6, c->trk_sess_results, c->trk_sess_nostamp, lag.c_str(),
+			           !c->trk_stamp_phys          ? "no frame is held"
+			           : c->trk_estimate.load()   ? "frames are NOT held: stamp = image stamp - the last known offset"
+			                                      : "a frame is held for its result");
+		} else {
+			SCAM_LOG_W("leia stereo camera (android): TRACKING STAMP this session (%d fps, lens %s): the HAL gave no "
+			           "physical stamp for the lens in %u results: fed frames carry the IMAGE stamp",
+			           c->sess_fps, c->trk_lens, c->trk_sess_results);
+		}
+	}
+}
+
+//! Camera thread, a session is being built: forget the last session's offset, lag and counters.
+void
+track_stamp_session_reset(xrt_plugin_stereo_camera *c)
+{
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		for (auto &e : c->trk_est) {
+			e.img_ts = e.fed = 0;
+		}
+	}
+	std::lock_guard<std::mutex> lk(c->trk_mu);
+	c->trk_off_have.store(false);
+	c->trk_estimate.store(!c->trk_wait_auto && c->trk_wait_ns <= 0);
+	for (auto &e : c->trk_imgs) {
+		e.ts = 0;
+	}
+	leia_scam_skew_reset(&c->trk_lag);
+	leia_scam_skew_reset(&c->trk_lag_dec);
+	leia_scam_skew_reset(&c->trk_off);
+	leia_scam_skew_reset(&c->trk_off_step);
+	leia_scam_skew_reset(&c->trk_off_sess);
+	c->trk_lag_dec_n = 0;
+	c->trk_off_prev_have = c->trk_off_logged_have = false;
+	c->trk_off_moves = 0;
+	c->trk_sess_results = c->trk_sess_nostamp = c->trk_sess_dropped = 0;
+	c->trk_sess_logged = false;
+}
+
+void
 capture_completed(xrt_plugin_stereo_camera *c,
                   bool from_still,
                   const ACameraMetadata *result,
@@ -3928,11 +4286,22 @@ capture_completed(xrt_plugin_stereo_camera *c,
 {
 	hal_rec rec;
 	rec.from_still = from_still;
+	rec.arrive_boot = clock_ns(CLOCK_BOOTTIME);
 	int64_t ts = 0;
+	// The tracking lens's part of a stream result: its own stamp, and the
+	// recorder's X row, written once the stamp the frame was fed with is known.
+	bool trk_seen = false, x_row = false;
+	int64_t trk_pts = 0;
+	struct
+	{
+		int64_t exposure_ns, frame_ns, skew_ns;
+		int32_t iso, crop[4], ae, flo, fhi;
+	} x = {};
 	if (result != nullptr) {
 		rec.have_logical = true;
 		read_hal_result(result, &rec.logical, &ts);
 	}
+	const bool logical_ts = ts != 0; // else ts falls back to a lens's own stamp below
 	for (size_t i = 0; i < n && ids != nullptr && phys != nullptr; i++) {
 		if (ids[i] == nullptr || phys[i] == nullptr) {
 			continue;
@@ -3956,44 +4325,41 @@ capture_completed(xrt_plugin_stereo_camera *c,
 			    e.count > 0 && e.data.i64[0] > 0) {
 				c->trk_rs_skew_ns.store(e.data.i64[0], std::memory_order_relaxed);
 			}
+			trk_seen = true;
+			trk_pts = pts;
 			{
-				// The mirror rig's X row: this frame's capture result.
-				std::lock_guard<std::mutex> rl(c->rec_mu);
-				if (c->rec != nullptr) {
+				// The mirror rig's X row: this frame's capture result (written below).
+				bool recording;
+				{
+					std::lock_guard<std::mutex> rl(c->rec_mu);
+					recording = c->rec != nullptr;
+				}
+				if (recording) {
 					auto i64 = [&](uint32_t tag) -> int64_t {
-						ACameraMetadata_const_entry x{};
-						return ACameraMetadata_getConstEntry(phys[i], tag, &x) == ACAMERA_OK && x.count > 0
-						           ? x.data.i64[0]
+						ACameraMetadata_const_entry v{};
+						return ACameraMetadata_getConstEntry(phys[i], tag, &v) == ACAMERA_OK && v.count > 0
+						           ? v.data.i64[0]
 						           : -1;
 					};
-					ACameraMetadata_const_entry x{};
-					int32_t rcrop[4] = {-1, -1, -1, -1}, ae = -1, flo = -1, fhi = -1;
-					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SCALER_CROP_REGION, &x) == ACAMERA_OK &&
-					    x.count >= 4) {
-						rcrop[0] = x.data.i32[0];
-						rcrop[1] = x.data.i32[1];
-						rcrop[2] = x.data.i32[2];
-						rcrop[3] = x.data.i32[3];
+					ACameraMetadata_const_entry v{};
+					x_row = true;
+					x.exposure_ns = hr.have_exposure ? hr.exposure_ns : -1;
+					x.frame_ns = i64(ACAMERA_SENSOR_FRAME_DURATION);
+					x.skew_ns = i64(ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW);
+					x.iso = hr.have_iso ? hr.iso : -1;
+					x.crop[0] = x.crop[1] = x.crop[2] = x.crop[3] = x.ae = x.flo = x.fhi = -1;
+					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SCALER_CROP_REGION, &v) == ACAMERA_OK &&
+					    v.count >= 4) {
+						memcpy(x.crop, v.data.i32, sizeof(x.crop));
 					}
-					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_CONTROL_AE_STATE, &x) == ACAMERA_OK && x.count > 0) {
-						ae = x.data.u8[0];
+					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_CONTROL_AE_STATE, &v) == ACAMERA_OK && v.count > 0) {
+						x.ae = v.data.u8[0];
 					}
-					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, &x) == ACAMERA_OK &&
-					    x.count >= 2) {
-						flo = x.data.i32[0];
-						fhi = x.data.i32[1];
+					if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, &v) == ACAMERA_OK &&
+					    v.count >= 2) {
+						x.flo = v.data.i32[0];
+						x.fhi = v.data.i32[1];
 					}
-					// Keyed by the LOGICAL result's stamp, which is the image's
-					// (the rows join on it). The lens's own physical stamp usually
-					// equals it; one session on the NP02J had it 7.805 ms earlier
-					// on 99 % of frames (the two sensors' phase). The row's
-					// frame_number column carries image stamp - physical stamp in
-					// ns, so a take shows which session it was.
-					leia_scam_rec_result(c->rec, ts != 0 ? ts : pts, clock_ns(CLOCK_BOOTTIME),
-					                     ts != 0 && pts != 0 ? ts - pts : -1,
-					                     hr.have_exposure ? hr.exposure_ns : -1, i64(ACAMERA_SENSOR_FRAME_DURATION),
-					                     i64(ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW), hr.have_iso ? hr.iso : -1, rcrop, ae,
-					                     flo, fhi);
 				}
 			}
 			// Once per session, and again when it moves: the field the tracking
@@ -4037,7 +4403,45 @@ capture_completed(xrt_plugin_stereo_camera *c,
 		return;
 	}
 	rec.ts = ts;
-	std::lock_guard<std::mutex> lk(c->res_mu);
+	if (trk_seen && logical_ts) {
+		track_offset(c, ts, trk_pts);
+	}
+	int64_t x_key = c->trk_stamp_phys && trk_pts != 0 ? trk_pts : ts;
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		store_result_locked(c, rec);
+		// A frame that went in before this result carries an estimated stamp:
+		// its X row carries the same one, so the recorder's rows still join.
+		for (const auto &e : c->trk_est) {
+			if (trk_seen && c->trk_stamp_phys && e.fed != 0 && e.img_ts == ts) {
+				x_key = e.fed;
+			}
+		}
+	}
+	if (!from_still) {
+		c->res_cv.notify_all();
+	}
+	if (trk_seen) {
+		track_result_lag(c, ts, rec.arrive_boot);
+	}
+	if (x_row) {
+		// Keyed by the stamp the frame was FED with (the rows join on it): the
+		// lens's own physical stamp, or the image's (= the logical result's)
+		// with debug.dxr.leia.scam_track_stamp=image. The frame_number column
+		// carries image stamp - physical stamp in ns either way.
+		std::lock_guard<std::mutex> rl(c->rec_mu);
+		if (c->rec != nullptr) {
+			leia_scam_rec_result(c->rec, x_key, rec.arrive_boot, logical_ts && trk_pts != 0 ? ts - trk_pts : -1, x.exposure_ns,
+			                     x.frame_ns, x.skew_ns, x.iso, x.crop, x.ae, x.flo, x.fhi);
+		}
+	}
+}
+
+//! Under res_mu: @p rec into the lens-phase lock, the statistics and the ring.
+void
+store_result_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
+{
+	const bool from_still = rec.from_still;
 	if (!from_still) {
 		phase_feed_locked(c, rec);
 	}
@@ -4722,6 +5126,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	auto why = xrt_plugin_stereo_camera::fps_why::NONE;
 	camera_status_t why_st = ACAMERA_OK;
 	c->sess_images.store(0);
+	track_stamp_session_reset(c);
 	if (ok) {
 		c->ses_cb = {c, ses_noop, ses_noop, ses_noop};
 		const camera_status_t st = ACameraDevice_createCaptureSessionWithSessionParameters(
@@ -5807,7 +6212,16 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 	}
 	c->front_fps = c->desc.front ? pick_front_fps(c->desc, &c->front_fps_listed, &c->front_fps_forced) : 30;
 	c->track = c->desc.front && prop_bool("debug.dxr.leia.scam_track", true);
-	c->trk_stamp_mid = prop_str("debug.dxr.leia.scam_track_stamp", "mid") != "raw";
+	{
+		// physical (default) | image | raw (= image, and no stopgap shift) | mid (old name of the default).
+		const std::string st = prop_str("debug.dxr.leia.scam_track_stamp", "physical");
+		c->trk_stamp_mid = st != "raw";
+		c->trk_stamp_phys = st != "raw" && st != "image";
+		const std::string w = prop_str("debug.dxr.leia.scam_track_stamp_wait_ms", "");
+		const double v = w.empty() ? -1.0 : atof(w.c_str());
+		c->trk_wait_auto = !(v >= 0.0 && v <= 50.0);
+		c->trk_wait_ns = c->trk_wait_auto ? kTrackWaitDefaultNs : (int64_t)(v * 1e6);
+	}
 	{
 		const std::string a = prop_str("debug.dxr.leia.scam_track_assumed_ms", "");
 		const double v = a.empty() ? -1.0 : atof(a.c_str());

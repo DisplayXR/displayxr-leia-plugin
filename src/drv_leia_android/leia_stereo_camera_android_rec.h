@@ -13,7 +13,10 @@
  *
  *   <take>.cam.csv      rows F (frame arrival), A (thumbnail offered),
  *                       E (the feed call: enter / done) and X (the tracking
- *                       lens's capture result), plus the H rows the analysis
+ *                       lens's capture result), all on ONE stamp per frame, the
+ *                       one it was fed with (H,cam.stamp says which: the
+ *                       lens's physical capture-result stamp, or the image's),
+ *                       plus the H rows the analysis
  *                       reads (cam.timestamp_source, cam.stream,
  *                       cam.manual_exposure), N (rows / dropped, ~1/s) and
  *                       the Z footer. Columns: leia/sdk/trackingRecorder.hpp.
@@ -54,7 +57,8 @@ struct leia_scam_rec_info
 	int64_t manual_exposure_ns; //!< 0 = auto-exposure
 	int32_t manual_iso;
 	bool manual_request_ok, awb_daylight;
-	bool timed_sink;          //!< the frame goes in with its raw stamp and capture timing
+	bool timed_sink;          //!< the frame goes in with its unshifted stamp and capture timing
+	bool stamp_physical;      //!< the stamp columns are the lens's physical capture-result stamp (else the image's)
 };
 
 //! Is a recording asked for now (debug.cnsdk.record names a file and debug.cnsdk.cam.stats is set)?
@@ -86,8 +90,9 @@ void
 leia_scam_rec_engine(struct leia_scam_rec *r, int64_t sensor_ns, int64_t enter_boot_ns, int64_t done_boot_ns);
 
 //! The tracking lens's capture result: X row. A value the HAL did not report is -1.
-//! @p sensor_ns is the image's stamp (the logical result's); @p frame_number carries
-//! image stamp - the lens's physical result stamp in ns (no frame number is known here).
+//! @p sensor_ns is the stamp the frame was fed with (the F / A / E rows and the .img record of
+//! the frame carry the same one); @p frame_number carries image stamp - the lens's physical
+//! result stamp in ns (no frame number is known here).
 void
 leia_scam_rec_result(struct leia_scam_rec *r,
                      int64_t sensor_ns,
