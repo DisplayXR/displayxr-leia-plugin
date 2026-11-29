@@ -3741,12 +3741,16 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
 			}
 #endif
 			// One WARN when the horizon has moved 3 ms or more from the last
-			// one logged: lifecycle-rate, never per frame (a horizon that sits
-			// on a millisecond boundary logged on most frames).
-			static int64_t s_last_ms = INT64_MIN;
+			// one logged, and at most one every 5 s: lifecycle-rate, never per
+			// frame (a horizon that sits on a millisecond boundary logged on
+			// most frames; one that alternates 21 / 24 ms with the weave's
+			// start in the period logged 3-8 lines a second).
+			static int64_t s_last_ms = INT64_MIN, s_last_log_ns = 0;
 			const int64_t ms = (int64_t)(residual_ns / 1000000ULL);
-			if (s_last_ms == INT64_MIN || ms - s_last_ms >= 3 || s_last_ms - ms >= 3) {
+			if (s_last_ms == INT64_MIN ||
+			    ((ms - s_last_ms >= 3 || s_last_ms - ms >= 3) && now_ns - s_last_log_ns >= 5000000000LL)) {
 				s_last_ms = ms;
+				s_last_log_ns = now_ns;
 				U_LOG_W("#206: weave-time horizon %lld ms (target %lld) -> %s",
 				        (long long)ms, (long long)target_ns,
 #if defined(leia_interlacer_set_predicted_scanout_ns_VERSION)
