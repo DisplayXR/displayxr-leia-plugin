@@ -264,6 +264,14 @@ if command -v python3 >/dev/null 2>&1; then
         { echo "error: 050-leia-sr.json is not valid JSON" >&2; exit 1; }
 fi
 
+# --- Brand icon (hicolor) ----------------------------------------------------
+# The plug-in is not launched from a menu (no .desktop), but package managers
+# and software centres show the hicolor icon for the package.
+for icon in "$ROOT"/packaging/linux/hicolor/*/apps/displayxr-leia-plugin.png; do
+    size="$(basename "$(dirname "$(dirname "$icon")")")"
+    install -D -m 0644 "$icon" "$STAGE/usr/share/icons/hicolor/$size/apps/displayxr-leia-plugin.png"
+done
+
 # --- Depends: ONE .deb for Ubuntu 22.04, 24.04 and 26.04 --------------------
 # The v2.7.0 package installed on 24.04 only, and for TWO independent reasons.
 # Both are checked here rather than trusted to the build host (the runtime made

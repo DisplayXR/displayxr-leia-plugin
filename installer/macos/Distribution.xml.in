@@ -14,6 +14,8 @@
     <organization>com.displayxr</organization>
     <os-version min="@MIN_MACOS@"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+    <background file="background.png" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="background-darkAqua.png" alignment="bottomleft" scaling="none"/>
     <welcome file="welcome.html" mime-type="text/html"/>
     <license file="LICENSE.txt" mime-type="text/plain"/>
     <installation-check script="dxr_runtime_floor_ok()"/>
