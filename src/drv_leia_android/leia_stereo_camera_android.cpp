@@ -4903,6 +4903,21 @@ capture_state_of(xrt_plugin_stereo_camera *c,
 	    rl.left.timestamp != rl.right.timestamp) {
 		indep = true; // a still's own two stamps differ: its eye times are real, report them
 	}
+	if (indep && !still && img_ts != nullptr && img_ts[1] != img_ts[0]) {
+		// A re-paired pair (lens-phase shift): the right eye is of another
+		// request than the left. This HAL stamps both lenses of SOME requests
+		// with one shared time; from such a request the right lens's own time
+		// is not known, and the shared one is a whole frame off for this pair
+		// (it read as a 16.664 ms eye gap on a pair locked to 0.058 ms). Per-eye
+		// times only when both requests stamped their two lenses apart.
+		const auto own = [](bool have, const hal_rec &r) {
+			return have && r.have_left && r.have_right && r.left.have_timestamp && r.right.have_timestamp &&
+			       r.left.timestamp != r.right.timestamp;
+		};
+		if (!own(have_l, rl) || !own(have_r, rr)) {
+			indep = false;
+		}
+	}
 	if (unlocked && have_l && have_r && rl.have_left && rr.have_right && rl.left.have_timestamp &&
 	    rr.right.have_timestamp && rl.left.timestamp != rr.right.timestamp) {
 		// A pair published before the lens-phase lock decided (early preview):
