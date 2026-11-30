@@ -150,6 +150,7 @@ constexpr int64_t kReopenRefusedNs = 250 * kNsPerMs;  //!< retry period while th
 constexpr int64_t kGiveUpNs = 15000 * kNsPerMs;     //!< device gone this long -> ERROR
 constexpr int64_t kEarlyFailNs = 3000 * kNsPerMs;   //!< a loss this soon after open counts as an open failure
 constexpr int kEarlyFailMax = 2;                    //!< consecutive open failures -> ERROR, no more reopens
+constexpr int64_t kOtherPairCloseNs = 1500 * kNsPerMs; //!< how long an open waits for this process's other pair to close
 constexpr int64_t kLensFreeNs = 3000 * kNsPerMs;    //!< how long the tracking service gets to release its lens
 //! While an open is held for camera access (leia_camera_access_gate.h), how long
 //! one ask of the runtime may block; it returns as soon as the answer changes.
@@ -4990,6 +4991,53 @@ swap_readers_locked(xrt_plugin_stereo_camera *c,
 	c->sess_cap_h = cap_h;
 }
 
+/*
+ * The camera devices this process holds open. The camera service allows only
+ * so many at once, and the front and the rear pair do not fit together: when
+ * the app switches from one pair to the other, the new pair's open races the
+ * old pair's close (two camera threads of the runtime) and usually comes
+ * first, by ~150 ms. It is then refused with MAX_CAMERA_IN_USE, and the next
+ * try was the watchdog's, half a second later. start_locked() waits for the
+ * other device's close instead and opens right behind it.
+ */
+std::mutex g_dev_mu;
+std::condition_variable g_dev_cv;
+int g_devs_open = 0;
+
+void
+dev_count(int d)
+{
+	{
+		std::lock_guard<std::mutex> lk(g_dev_mu);
+		g_devs_open += d;
+	}
+	g_dev_cv.notify_all();
+}
+
+/*!
+ * Wait until this process holds no camera device open, at most @p timeout_ns
+ * (or @p abort). True: none is open (an open refused for "too many cameras"
+ * is worth trying again now). False at once when none was open to begin with:
+ * the cameras in use are another process's, and waiting changes nothing.
+ */
+bool
+wait_own_devices_closed(int64_t timeout_ns, const std::atomic<bool> &abort)
+{
+	std::unique_lock<std::mutex> lk(g_dev_mu);
+	if (g_devs_open <= 0) {
+		return false;
+	}
+	const int64_t deadline = clock_ns(CLOCK_MONOTONIC) + timeout_ns;
+	while (g_devs_open > 0 && !abort.load()) {
+		const int64_t now = clock_ns(CLOCK_MONOTONIC);
+		if (now >= deadline) {
+			return false;
+		}
+		g_dev_cv.wait_for(lk, std::chrono::nanoseconds(std::min<int64_t>(deadline - now, 50 * kNsPerMs)));
+	}
+	return g_devs_open <= 0;
+}
+
 //! Under cam_mu. Idempotent.
 void
 teardown_locked(xrt_plugin_stereo_camera *c)
@@ -5003,6 +5051,7 @@ teardown_locked(xrt_plugin_stereo_camera *c)
 	if (c->dev != nullptr) {
 		ACameraDevice_close(c->dev); // waits for in-flight callbacks
 		c->dev = nullptr;
+		dev_count(-1); // a pair waiting for this close opens now (start_locked)
 	}
 	swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0);
 	free_session_objs(o);
@@ -5479,6 +5528,20 @@ start_locked(xrt_plugin_stereo_camera *c)
 	}
 	c->dev_cb = {c, dev_disconnected, dev_error};
 	camera_status_t st = ACameraManager_openCamera(mgr(), c->desc.logical_id, &c->dev_cb, &c->dev);
+	if (st == ACAMERA_ERROR_MAX_CAMERA_IN_USE) {
+		// The other pair of this process is still open: the app switched pairs
+		// and its close is under way on the other camera thread (g_devs_open).
+		// Open right behind that close, not at the watchdog's next try.
+		c->dev = nullptr;
+		const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
+		if (wait_own_devices_closed(kOtherPairCloseNs, c->closing)) {
+			st = ACameraManager_openCamera(mgr(), c->desc.logical_id, &c->dev_cb, &c->dev);
+			SCAM_LOG_W("leia stereo camera (android): openCamera(%s) was refused while the other pair was still "
+			           "open (too many cameras in use); tried again %.1f ms later, behind its close: %s",
+			           c->desc.logical_id, (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6,
+			           st == ACAMERA_OK ? "through" : "refused again");
+		}
+	}
 	const bool opened = st == ACAMERA_OK && c->dev != nullptr;
 	if (leia_cag_after_open(&c->gate, opened, c->gate_answer)) {
 		SCAM_LOG_W("leia stereo camera (android): openCamera(%s) got through although camera access read \"not "
@@ -5515,6 +5578,7 @@ start_locked(xrt_plugin_stereo_camera *c)
 		handover_locked(c, false);
 		return false;
 	}
+	dev_count(+1);
 	c->opened_ok_ns = clock_ns(CLOCK_MONOTONIC);
 	if (c->open_refused) {
 		SCAM_LOG_W("leia stereo camera (android): openCamera(%s) let through after %d refusal(s) over %.0f ms "
