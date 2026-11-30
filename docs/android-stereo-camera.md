@@ -449,7 +449,73 @@ is `leia_stereo_camera_android_modes.{h,c}`, host-tested by
 The numbers below come from the stage 0 measurements on an NP02J rear pair
 (DisplayXR Camera, `docs/STAGE0.md`): 29.80 fps in every mode that keeps up
 (never 30.0), YUV at full rate up to 3264x2448 per lens, 4000x3000 and
-4208x3120 YUV at ~27.4 fps with ~220 ms latency.
+4208x3120 YUV at ~27.4 fps with ~220 ms latency. Those are the full-array
+sensor mode's numbers; the rear stream now runs the binned mode where it can
+(*Rear pair: the binned sensor mode* below).
+
+### Rear pair: the binned sensor mode
+
+The rear sensors list four modes in the HAL's sensor mode table
+(`org.quic.camera2.sensormode.info.SensorModeTable`): 4208x3120 at 30 fps (the
+full array), 2104x1560 at 59 (the whole array binned 2x2: the same field of
+view), and two 1280x720 high-speed modes (another field). The HAL picks the
+mode from the **requested rate**, not from the stream sizes. Measured on the
+tablet, per lens, from the capture results:
+
+| Request (`AE_TARGET_FPS_RANGE`, a session parameter) | Sensor mode | Read-out (rolling-shutter skew) | Frame | Image arrives after its stamp |
+|---|---|---|---|---|
+| 30, any stream sizes, with or without the JPEG outputs | full array | 32.5 ms | 33.3 ms | 65-130 ms |
+| **59** | binned 2104x1560 | 16.4 ms | 16.95 ms (59.0 fps, steady) | 44-72 ms |
+| 60 | a high-speed mode | 5.3 ms | 23.8 ms (42 fps, irregular) | not usable |
+
+`SCALER_CROP_REGION` is the whole array in all three. So the rear stream asks
+for **exactly the listed rate of the binned whole-field mode** (59, never 60)
+whenever that mode is at least the capture size on both lenses
+(`leia_scam_pick_fast_rate`: the array's aspect exactly, not smaller than the
+capture, faster than the full array). Both stream captures qualify (1280x960
+and 1920x1440); a larger one (`debug.dxr.leia.scam_max_stream`) stays on the
+full array at 30. Through the runtime, a consumer that asks for 30 fps still
+gets 30 (the service drops every other frame); each frame is about 70 ms
+younger than before (camera app, 1920x1440: 71 ms from capture to acquire
+against 143 ms; a rectified 1280x720 stream: 90 ms against 159 ms).
+
+What it costs:
+
+- **Exposure is at most one frame**, 16.9 ms instead of 33.3 ms: in low light
+  the stream is noisier (higher gain) than it was.
+- **A JPEG still must be asked at the full array's rate.** The 59 fps session
+  accepts the 4096x3072 JPEG outputs, but a still request at 59 returns a
+  JPEG of that size read out in 16.4 ms: the binned image scaled up. The still
+  request therefore carries the full array's rate (30): the HAL reads that
+  one request out from the full array (32.5 ms) and returns to the binned
+  mode by itself. The stream pauses about 0.4 s for it, and both JPEGs arrive
+  550-590 ms after the request instead of 290-320 ms (plug-in total 675-720 ms
+  against 390-430 ms). The still log names the read-out time of the still and
+  of the stream; if a still ever comes back with the stream's read-out time,
+  one WARN says its pixels are scaled up.
+- **The sensors switch mode twice per JPEG still**, which can move the lens
+  phase of the stream (seen in 2 of 10 stills taken through the plug-in). The 30-pair comparison after
+  each still (*Pairing*) then measures the phase again and re-pairs
+  (`debug.dxr.leia.scam_still_rephase=repair`, the default: no frame held, the
+  eyes end within half a frame, 8.5 ms; `restart` also re-rolls a gap over the
+  threshold, stopping the stream for each try; `off` only logs). Every still's
+  own R-L start of exposure is logged; it was 0.000 ms in all 22 measured.
+- **Never `TEMPLATE_STILL_CAPTURE` in this session**: at 59 fps it starts a
+  multi-frame pipeline that never finishes and takes the camera service down
+  for every client until the HAL process is restarted (seen once, from a
+  probe; the plug-in uses `TEMPLATE_PREVIEW`).
+
+The fallback rules are the front pair's (`debug.dxr.leia.scam_front_fps`): the
+rate drops to 30 for that open only when the camera rejects the session or the
+repeating request at the fast rate as such, or when two sessions in a row at it
+deliver no image. `debug.dxr.leia.scam_rear_fps=30` keeps the rear pair on the
+full array as before.
+
+Not verified by an image yet: that the binned mode's picture covers exactly
+the full array's field (the HAL reports the whole array as the crop region and
+the mode is listed at exactly half the array). The calibration is derived from
+the array, so a different field would show as a scale error of the rectified
+pair.
 
 ### Modes
 
@@ -709,7 +775,7 @@ and accepted gap.
 | Still | How | Stream | Expected latency |
 |---|---|---|---|
 | 1280x720 / 1280x960 (both pairs) | the next stream pair, packed at the still's crop | no frame lost | ~1 frame |
-| 4096x3072 (rear) | one request on the running session targeting the stream outputs **and** one JPEG output per lens (`TEMPLATE_PREVIEW`; `debug.dxr.leia.scam_still_template=zsl` for `TEMPLATE_ZERO_SHUTTER_LAG`, see *Pairing* below), then each JPEG decoded (`AImageDecoder`) and converted to NV12 | no frame lost | ~320 ms to both JPEGs (stage 0) + decode/convert, ~0.6–0.8 s to READY (estimate, not measured) |
+| 4096x3072 (rear) | one request on the running session targeting the stream outputs **and** one JPEG output per lens (`TEMPLATE_PREVIEW`; `debug.dxr.leia.scam_still_template=zsl` for `TEMPLATE_ZERO_SHUTTER_LAG`, see *Pairing* below), then each JPEG decoded (`AImageDecoder`) and converted to NV12. Under the 59 fps stream the request carries the full array's rate (*Rear pair: the binned sensor mode*) | 59 fps stream: pauses ~0.4 s while the sensors switch to the full array and back; 30 fps stream: no frame lost | 59 fps stream: 550-590 ms to both JPEGs, 675-720 ms to READY; 30 fps stream: 290-320 ms and 390-430 ms (tablet, measured) |
 
 - **Never a reconfigure** for a still (stage 0: 1.35 s without frames) and
   never `TEMPLATE_STILL_CAPTURE` on the live stream (a ~400 ms freeze).
@@ -816,6 +882,8 @@ On either, the source:
 | `debug.dxr.leia.scam_phase=0` | no lens-phase lock (pairs as delivered) |
 | `debug.dxr.leia.scam_phase_samples=<n>` | pairs measured per session (default 12) |
 | `debug.dxr.leia.scam_phase_max_ms=<ms>` | accepted lens-phase gap (default 3) |
+| `debug.dxr.leia.scam_rear_fps=auto\|30\|<n>` | the rear pair's capture rate. `auto` (default) = the listed rate of the sensors' binned whole-field mode (the tablet: 59) when that mode is at least the capture size on both lenses, else 30 (the full array). `30` = the full array always, as before this knob existed. JPEG stills are asked at the full array's rate either way. Falls back to 30 for an open by the front pair's rules (*Rear pair: the binned sensor mode*) |
+| `debug.dxr.leia.scam_still_rephase=repair\|restart\|off` | after a still moved the stream's lens phase: measure it again and re-pair without holding a frame (default), also restart to re-roll a gap over the threshold (frames held), or only log |
 | `debug.dxr.leia.scam_phase_restarts=<n>` | restarts at most (default 4) |
 | `debug.dxr.leia.scam_phase_restart=session\|device` | restart level (default device on the rear pair, session on the front) |
 | `debug.dxr.leia.scam_phase_repair=0` | no nearest-frame re-pairing |

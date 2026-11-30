@@ -253,6 +253,55 @@ leia_scam_build_modes(uint32_t array_w,
 }
 
 int
+leia_scam_pick_fast_rate(const int32_t *table,
+                         size_t n,
+                         uint32_t array_w,
+                         uint32_t array_h,
+                         uint32_t cap_w,
+                         uint32_t cap_h,
+                         int *out_full_fps)
+{
+	if (out_full_fps != NULL) {
+		*out_full_fps = 0;
+	}
+	if (table == NULL || n < 2 || table[0] <= 0 || table[1] < 3 || array_w == 0 || array_h == 0 || cap_w == 0 ||
+	    cap_h == 0) {
+		return 0;
+	}
+	const size_t modes = (size_t)table[0], fields = (size_t)table[1];
+	if (modes > 64 || fields > 16 || n < 2 + modes * fields) {
+		return 0;
+	}
+	int full = 0, best = 0;
+	for (size_t i = 0; i < modes; i++) {
+		const int32_t *m = &table[2 + i * fields];
+		if (m[0] <= 0 || m[1] <= 0 || m[2] <= 0) {
+			continue;
+		}
+		if ((uint32_t)m[0] == array_w && (uint32_t)m[1] == array_h && (full == 0 || m[2] < full)) {
+			full = m[2];
+		}
+	}
+	for (size_t i = 0; i < modes; i++) {
+		const int32_t *m = &table[2 + i * fields];
+		if (m[0] <= 0 || m[1] <= 0 || m[2] <= 0) {
+			continue;
+		}
+		const uint64_t w = (uint64_t)m[0], h = (uint64_t)m[1];
+		if (w * array_h != h * array_w || w >= array_w || w < cap_w || h < cap_h) {
+			continue; // another field of view, the full array itself, or smaller than the stream
+		}
+		if (full != 0 && m[2] > full && m[2] > best) {
+			best = m[2];
+		}
+	}
+	if (out_full_fps != NULL) {
+		*out_full_fps = full;
+	}
+	return best;
+}
+
+int
 leia_scam_find_still_mode(const struct leia_scam_mode *modes, size_t n, uint32_t w, uint32_t h)
 {
 	int best = -1;

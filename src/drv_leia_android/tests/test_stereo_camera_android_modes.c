@@ -850,9 +850,64 @@ test_phase_lock(void)
 	}
 }
 
+/*
+ * The fast whole-field sensor mode (leia_scam_pick_fast_rate). The tables are
+ * the tablet's: the rear lenses' (measured on the device: 59 selects the
+ * binned 2104x1560 mode, 60 a cropped high-speed one at 42 irregular fps) and
+ * a front-like one with no binned whole-field mode.
+ */
+static void
+test_fast_rate(void)
+{
+	const int32_t rear[] = {4, 3, 4208, 3120, 30, 2104, 1560, 59, 1280, 720, 90, 1280, 720, 120};
+	const size_t n = sizeof(rear) / sizeof(rear[0]);
+	int full = -1;
+	// The binned mode covers both stream captures: its own rate, exactly.
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 1280, 960, &full) == 59);
+	CHECK(full == 30);
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 1920, 1440, NULL) == 59);
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 2104, 1560, NULL) == 59);
+	// A capture larger than the binned mode would be scaled up: full array.
+	full = -1;
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 2560, 1920, &full) == 0);
+	CHECK(full == 30);
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 2106, 1560, NULL) == 0);
+	// The 16:9 high-speed modes never qualify (another field of view), whatever the capture.
+	const int32_t hs_only[] = {3, 3, 4208, 3120, 30, 1280, 720, 90, 1280, 720, 120};
+	CHECK(leia_scam_pick_fast_rate(hs_only, sizeof(hs_only) / sizeof(hs_only[0]), 4208, 3120, 1280, 720, NULL) == 0);
+	// Two whole-field modes: the faster one that still covers the capture.
+	const int32_t two[] = {3, 3, 4000, 3000, 30, 2000, 1500, 60, 1000, 750, 120};
+	CHECK(leia_scam_pick_fast_rate(two, 11, 4000, 3000, 640, 480, NULL) == 120);
+	CHECK(leia_scam_pick_fast_rate(two, 11, 4000, 3000, 1280, 960, NULL) == 60);
+	// A whole-field mode that is not faster than the full array is no gain.
+	const int32_t slow[] = {2, 3, 4000, 3000, 30, 2000, 1500, 30};
+	CHECK(leia_scam_pick_fast_rate(slow, 8, 4000, 3000, 1280, 960, NULL) == 0);
+	// No full-array entry: nothing to compare with, and no rate for the stills.
+	const int32_t nofull[] = {1, 3, 2000, 1500, 60};
+	full = -1;
+	CHECK(leia_scam_pick_fast_rate(nofull, 5, 4000, 3000, 1280, 960, &full) == 0);
+	CHECK(full == 0);
+	// Wider records keep width, height, fps first.
+	const int32_t wide[] = {2, 5, 4000, 3000, 30, 7, 7, 2000, 1500, 60, 7, 7};
+	CHECK(leia_scam_pick_fast_rate(wide, 12, 4000, 3000, 1280, 960, NULL) == 60);
+	// Malformed: absent, truncated, absurd counts, zero sizes.
+	CHECK(leia_scam_pick_fast_rate(NULL, 0, 4208, 3120, 1280, 960, NULL) == 0);
+	CHECK(leia_scam_pick_fast_rate(rear, 1, 4208, 3120, 1280, 960, NULL) == 0);
+	CHECK(leia_scam_pick_fast_rate(rear, n - 1, 4208, 3120, 1280, 960, NULL) == 0);
+	const int32_t bad_fields[] = {4, 2, 4208, 3120, 2104, 1560, 1280, 720, 1280, 720};
+	CHECK(leia_scam_pick_fast_rate(bad_fields, 10, 4208, 3120, 1280, 960, NULL) == 0);
+	const int32_t huge[] = {1000000, 3, 4208, 3120, 30};
+	CHECK(leia_scam_pick_fast_rate(huge, 5, 4208, 3120, 1280, 960, NULL) == 0);
+	const int32_t neg[] = {2, 3, 4208, 3120, 30, -2104, 1560, 59};
+	CHECK(leia_scam_pick_fast_rate(neg, 8, 4208, 3120, 1280, 960, NULL) == 0);
+	CHECK(leia_scam_pick_fast_rate(rear, n, 0, 0, 1280, 960, NULL) == 0);
+	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 0, 0, NULL) == 0);
+}
+
 int
 main(void)
 {
+	test_fast_rate();
 	test_phase_lock();
 	test_pairing();
 	test_regions();
