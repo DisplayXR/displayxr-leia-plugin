@@ -209,6 +209,13 @@ constexpr float kDefaultFocusD = 0.5f;
 //! session (12 pairs take ~400 ms): past it the lock gives up, WARNs why
 //! (no pairs / no results / no per-lens stamps) and frames flow unshifted.
 constexpr int64_t kPhaseHoldMaxNs = 2500 * kNsPerMs;
+//! Early preview: how long a pair published before the lock waits for its own
+//! capture result (it carries the pair's per-eye times; results normally come
+//! before the images).
+constexpr int64_t kUnlockedResultWaitNs = 25 * kNsPerMs;
+//! Early preview: how long a still waits for the lock of a start under way
+//! (4 restarts of ~0.7 s and the measurements between them fit).
+constexpr int64_t kStillPhaseWaitNs = 6000 * kNsPerMs;
 //! Metering rectangle: this fraction of the logical array's shorter side.
 constexpr double kMeteringFrac = 0.05;
 constexpr int kRateWindow = 60;
@@ -2580,6 +2587,8 @@ struct sbs_buf
 	int64_t ts_boot{0};
 	int64_t eye_mono_ns[2]{};
 	int64_t eye_ts_boot[2]{}; //!< each eye's own IMAGE stamp (BOOTTIME)
+	//! Published before the lens-phase lock decided (early preview): not known to be in phase.
+	bool unlocked{false};
 };
 
 struct pending_img
@@ -2754,11 +2763,24 @@ struct xrt_plugin_stereo_camera
 	int64_t phase_t0{0};
 	std::atomic<int> phase_shift{0};          //!< right eye taken this many frames after the left
 	std::atomic<bool> phase_hold{false};      //!< hold pairs back (WAITING) while locking a start
+	/*!
+	 * Early preview (debug.dxr.leia.scam_early_preview, default on): a start
+	 * publishes its pairs as they come instead of holding them back until the
+	 * lock decided, so the viewfinder is up one lock (and every restart)
+	 * earlier. Such a pair is not known to be in phase: it reports its two
+	 * lenses' own start-of-exposure times whenever they differ
+	 * (capture_state_of), and whatever needs the lock waits for it
+	 * (wait_phase_settled: the still worker).
+	 */
+	bool early_preview{true};
+	//! The lock of the running session has not decided yet, or a restart it asked for is due / under way.
+	std::atomic<bool> phase_settling{false};
 	std::atomic<bool> phase_reopen_due{false};
 	std::atomic<uint32_t> phase_restarts_done{0}; //!< lens-phase restarts carried out (the still worker waits on it)
 	std::atomic<int64_t> period_atomic{0};
 	bool phase_restarting{false}; //!< start_locked runs for a lens-phase restart
-	std::atomic<uint32_t> phase_pairs_held{0}; //!< pairs held back this session
+	std::atomic<uint32_t> phase_pairs_held{0}; //!< pairs held back (early preview: published) before the lock decided
+	std::atomic<uint32_t> phase_early_pairs{0}; //!< pairs published before the lock decided, since the stream start
 	uint32_t phase_results{0};                 //!< stream results seen this session (res_mu)
 	int open_attempts{0};
 	// Start timeline (spec v8 diagnostics): when the stream asked for frames
@@ -2773,6 +2795,8 @@ struct xrt_plugin_stereo_camera
 	const char *retry_trigger{"first open"};
 	const char *retry_trigger_used{"first open"}; //!< the trigger of the attempt in progress
 	std::atomic<bool> first_pair_logged{false};
+	std::atomic<bool> first_handoff_logged{false}; //!< the first pair's hand-off to the runtime was logged
+	std::atomic<int64_t> first_pair_ns{0};         //!< CLOCK_MONOTONIC of the first published pair
 	// Still watch: medians before a still, and the window after it.
 	std::atomic<bool> still_watch{false};
 	uint64_t still_watch_id{0};
@@ -3345,6 +3369,12 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		c->phase_pairs_held++;
 		return;
 	}
+	// Early preview: the pair goes out although the lock has not decided.
+	const bool unlocked = c->phase_settling.load(std::memory_order_relaxed);
+	if (unlocked) {
+		c->phase_pairs_held++;
+		c->phase_early_pairs++;
+	}
 	if ((uint32_t)vl.w != c->cap_w || (uint32_t)vl.h != c->cap_h || (uint32_t)vr.w != c->cap_w ||
 	    (uint32_t)vr.h != c->cap_h) {
 		// The tail of a session switch (an image of the previous capture size):
@@ -3388,6 +3418,7 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 	b.eye_mono_ns[1] = ts_r - off;
 	b.eye_ts_boot[0] = ts_l;
 	b.eye_ts_boot[1] = ts_r;
+	b.unlocked = unlocked;
 	leia_scam_skew_push(&c->img_dt, ts_r - ts_l);
 	if (c->still_watch) {
 		leia_scam_skew_push(&c->post_img_dt, ts_r - ts_l);
@@ -3399,12 +3430,17 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 	c->pairs++;
 	if (!c->first_pair_logged.exchange(true)) {
 		const int64_t t = clock_ns(CLOCK_MONOTONIC);
+		c->first_pair_ns.store(t);
 		auto ms = [](int64_t a, int64_t b) { return a != 0 && b != 0 ? (double)(b - a) / 1e6 : -1.0; };
 		SCAM_LOG_W("leia stereo camera (android): first pair published %.0f ms after the stream start (first open "
-		           "attempt at %.0f ms, open through at %.0f ms, %d open attempt(s); lens-phase lock %.0f ms of the "
-		           "last session)",
+		           "attempt at %.0f ms, open through at %.0f ms, %d open attempt(s); %s %.0f ms into the last "
+		           "session)",
 		           ms(c->stream_start_ns, t), ms(c->stream_start_ns, c->first_attempt_ns),
-		           ms(c->stream_start_ns, c->opened_ok_ns), c->open_attempts, ms(c->phase_t0, t));
+		           ms(c->stream_start_ns, c->opened_ok_ns), c->open_attempts,
+		           unlocked ? "BEFORE the lens-phase lock (early preview; debug.dxr.leia.scam_early_preview=0 waits "
+		                      "for it),"
+		                    : "lens-phase lock",
+		           ms(c->phase_t0, t));
 	}
 	const int64_t now = clock_ns(CLOCK_MONOTONIC);
 	{
@@ -4403,6 +4439,7 @@ phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 	c->phase_shift.store(after == LEIA_SCAM_PHASE_REOPEN ? 0 : l.shift);
 	if (after != LEIA_SCAM_PHASE_REOPEN) {
 		c->phase_hold.store(false);
+		c->phase_settling.store(false);
 	}
 }
 
@@ -4836,7 +4873,8 @@ capture_state_of(xrt_plugin_stereo_camera *c,
                  int64_t ts_boot,
                  const int64_t *img_ts,
                  bool still,
-                 leia_scam_capture_state *out)
+                 leia_scam_capture_state *out,
+                 bool unlocked = false)
 {
 	// Each eye from the result of ITS OWN request: with a lens-phase shift the
 	// right eye's image is of another request than the left's (its image stamp
@@ -4864,6 +4902,14 @@ capture_state_of(xrt_plugin_stereo_camera *c,
 	if (still && have_l && rl.have_left && rl.have_right && rl.left.have_timestamp && rl.right.have_timestamp &&
 	    rl.left.timestamp != rl.right.timestamp) {
 		indep = true; // a still's own two stamps differ: its eye times are real, report them
+	}
+	if (unlocked && have_l && have_r && rl.have_left && rr.have_right && rl.left.have_timestamp &&
+	    rr.right.have_timestamp && rl.left.timestamp != rr.right.timestamp) {
+		// A pair published before the lens-phase lock decided (early preview):
+		// its two stamps differ, so they are two measured times, and they are
+		// the only way a consumer can tell this pair is not in phase. The
+		// tracker's verdict (60 frames) comes after the lock's (12).
+		indep = true;
 	}
 	leia_scam_capture_state_from_hal(have_l && rl.have_left ? &rl.left : nullptr,
 	                                 have_r && rr.have_right ? &rr.right : nullptr,
@@ -5650,9 +5696,13 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 	if (!c->phase_enabled) {
 		c->phase.state = LEIA_SCAM_PHASE_LOCKED;
 		c->phase_hold.store(false);
+		c->phase_settling.store(false);
 		return;
 	}
-	c->phase_hold.store(kind != phase_start::MODE);
+	// Early preview: nothing is held back; the pairs published until the lock
+	// decides are marked instead (sbs_buf::unlocked).
+	c->phase_hold.store(kind != phase_start::MODE && !c->early_preview);
+	c->phase_settling.store(c->early_preview);
 }
 
 const char *
@@ -6154,6 +6204,18 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 	const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
 	const bool jpeg = m.source == LEIA_SCAM_SRC_STILL_OUTPUT;
 	std::string why;
+	// Early preview: pairs flow before the lens-phase lock decided, a still
+	// never does. It waits for the lock of a start that is still under way
+	// (and for the restarts that lock asks for).
+	if (c->phase_settling.load()) {
+		while (c->phase_settling.load() && !c->closing.load() && clock_ns(CLOCK_MONOTONIC) - t0 < kStillPhaseWaitNs) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		SCAM_LOG_W("leia stereo camera (android): still %llu waited %.0f ms for the lens-phase lock of the start "
+		           "under way: %s",
+		           (unsigned long long)request_id, (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6,
+		           c->phase_settling.load() ? "NOT decided in time, taken as the stream is" : "decided");
+	}
 	snapshot_pre_still(c);
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
@@ -6663,7 +6725,8 @@ phase_restart(xrt_plugin_stereo_camera *c)
 void
 phase_check_hold(xrt_plugin_stereo_camera *c)
 {
-	if (!c->phase_hold.load(std::memory_order_relaxed) || c->phase_reopen_due.load()) {
+	const bool holding = c->phase_hold.load(std::memory_order_relaxed);
+	if ((!holding && !c->phase_settling.load(std::memory_order_relaxed)) || c->phase_reopen_due.load()) {
 		return;
 	}
 	const int64_t now = clock_ns(CLOCK_MONOTONIC);
@@ -6677,13 +6740,15 @@ phase_check_hold(xrt_plugin_stereo_camera *c)
 	                                                              "result callbacks)"
 	                  : c->phase.n < c->phase.cfg.samples        ? "results without both lenses' physical stamps"
 	                                                             : "?";
-	SCAM_LOG_W("leia stereo camera (android): lens phase: gave up after %.0f ms: %s (%u pair(s) held, %u result(s), "
+	SCAM_LOG_W("leia stereo camera (android): lens phase: gave up after %.0f ms: %s (%u pair(s) %s, %u result(s), "
 	           "%u gap sample(s)); frames flow unshifted",
-	           (double)(now - c->phase_t0) / 1e6, why, held, c->phase_results, c->phase.n);
+	           (double)(now - c->phase_t0) / 1e6, why, held, holding ? "held" : "published meanwhile",
+	           c->phase_results, c->phase.n);
 	c->phase.state = LEIA_SCAM_PHASE_UNKNOWN;
 	c->phase.shift = 0;
 	c->phase_shift.store(0);
 	c->phase_hold.store(false);
+	c->phase_settling.store(false);
 }
 
 /*!
@@ -6923,6 +6988,7 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		                        "device";
 #ifdef LEIA_SCAM_V8
 		c->phase_enabled = prop_bool("debug.dxr.leia.scam_phase", true);
+		c->early_preview = prop_bool("debug.dxr.leia.scam_early_preview", true);
 		{
 			const std::string r = prop_str("debug.dxr.leia.scam_still_rephase", "repair");
 			c->still_rephase = r == "off" ? 0 : r == "restart" ? 2 : 1;
@@ -6990,8 +7056,19 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 	}
 	ensure_started(c);
 	const int64_t deadline = clock_ns(CLOCK_MONOTONIC) + std::max<int64_t>(timeout_ns, 0);
+	const int64_t entered = clock_ns(CLOCK_MONOTONIC);
 	for (;;) {
-		if (c->phase_reopen_due.exchange(false)) {
+		// Early preview: a pair that is ready goes out before a restart the
+		// lock asked for is carried out (the restart is this thread's next
+		// call): the few pairs between a start's first one and the lock's
+		// verdict are the whole point of publishing early, and a caller that
+		// came back late for them would otherwise find the restart first.
+		bool ready_first = false;
+		if (c->early_preview && c->phase_reopen_due.load()) {
+			std::lock_guard<std::mutex> lk(c->pair_mu);
+			ready_first = c->ready >= 0;
+		}
+		if (!ready_first && c->phase_reopen_due.exchange(false)) {
 			phase_restart(c);
 		}
 		phase_check_hold(c);
@@ -7010,6 +7087,13 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 				c->held = c->ready;
 				c->ready = -1;
 				const sbs_buf &b = c->bufs[c->held];
+				if (!c->first_handoff_logged.exchange(true)) {
+					const int64_t t = clock_ns(CLOCK_MONOTONIC);
+					SCAM_LOG_W("leia stereo camera (android): first pair handed to the runtime %.1f ms after it was "
+					           "published (pair %llu; this wait_frame call began %.1f ms ago)",
+					           (double)(t - c->first_pair_ns.load()) / 1e6, (unsigned long long)b.seq,
+					           (double)(t - entered) / 1e6);
+				}
 				leia_scam_skew_push(&c->lat_handoff, clock_ns(CLOCK_MONOTONIC) - b.time_mono_ns);
 				memset(out, 0, sizeof(*out));
 				out->sequence = b.seq;
@@ -7349,6 +7433,7 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	int64_t ts = 0, img_ts[2] = {0, 0};
+	bool unlocked = false;
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
 		if (c->held < 0) {
@@ -7357,9 +7442,21 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 		ts = c->bufs[c->held].ts_boot;
 		img_ts[0] = c->bufs[c->held].eye_ts_boot[0];
 		img_ts[1] = c->bufs[c->held].eye_ts_boot[1];
+		unlocked = c->bufs[c->held].unlocked;
+	}
+	if (unlocked) {
+		// The per-eye times are this pair's mark (capture_state_of): give its
+		// capture result a moment when the images came first. Only the pairs
+		// of the first ~0.4 s of a session are unlocked.
+		const int64_t until = clock_ns(CLOCK_MONOTONIC) + kUnlockedResultWaitNs;
+		hal_rec r;
+		while (!(lookup_result(c, img_ts[0], &r) && lookup_result(c, img_ts[1], &r)) && !c->closing.load() &&
+		       clock_ns(CLOCK_MONOTONIC) < until) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
 	}
 	leia_scam_capture_state s;
-	capture_state_of(c, ts, img_ts, false, &s); // camera thread: c->ctl is stable here
+	capture_state_of(c, ts, img_ts, false, &s, unlocked); // camera thread: c->ctl is stable here
 	put_capture_result(s, out);
 	return XRT_SUCCESS;
 }
