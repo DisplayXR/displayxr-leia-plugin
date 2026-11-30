@@ -2755,6 +2755,7 @@ struct xrt_plugin_stereo_camera
 	std::atomic<int> phase_shift{0};          //!< right eye taken this many frames after the left
 	std::atomic<bool> phase_hold{false};      //!< hold pairs back (WAITING) while locking a start
 	std::atomic<bool> phase_reopen_due{false};
+	std::atomic<uint32_t> phase_restarts_done{0}; //!< lens-phase restarts carried out (the still worker waits on it)
 	std::atomic<int64_t> period_atomic{0};
 	bool phase_restarting{false}; //!< start_locked runs for a lens-phase restart
 	std::atomic<uint32_t> phase_pairs_held{0}; //!< pairs held back this session
@@ -2943,6 +2944,35 @@ struct xrt_plugin_stereo_camera
 	std::atomic<int64_t> stream_readout_ns{0}, still_readout_ns{0};
 	//! The last still result's R - L physical start-of-exposure gap (INT64_MIN = not reported).
 	std::atomic<int64_t> still_gap_ns{INT64_MIN};
+	//! The newest result of a still request, whole (res_mu; res_cv tells the still worker).
+	hal_rec still_rec{};
+	/*
+	 * A JPEG still takes both eyes from ONE request, so nothing can re-pair
+	 * it: its R - L start of exposure is checked from its own capture result
+	 * before it is reported ready. Over the lens-phase threshold it is taken
+	 * again, at most still_retries times; then the attempt with the smallest
+	 * gap is delivered with a WARN. debug.dxr.leia.scam_still_retries (0 = off).
+	 */
+	int still_retries{2};
+	//! Requests at the still's rate sent ahead of the JPEG request in the same
+	//! burst (stream outputs only): debug.dxr.leia.scam_still_preroll, 0 = none.
+	int still_preroll{0};
+	/*
+	 * White balance of a still taken across a sensor mode switch. The HAL's
+	 * AWB starts over at the switch and needs many frames to settle: such a
+	 * still came out much warmer than one from a full-array stream (R/B 2.77
+	 * against 1.78 on the same scene; 2.13 after four pre-roll frames). So the
+	 * still carries the STREAM's converged colour gains and transform (the
+	 * stream's last capture result), with AWB off for that one request: it is
+	 * balanced like the viewfinder. debug.dxr.leia.scam_still_wb=auto leaves
+	 * it to the HAL.
+	 */
+	bool still_wb_stream{true};
+	bool wb_have{false};                    //!< res_mu: the stream's last gains / transform
+	float wb_gains[4]{};
+	ACameraMetadata_rational wb_xform[9]{};
+	//! The longest time between two published pairs since the last still began (the viewfinder's pause).
+	std::atomic<int64_t> still_pub_gap_ns{0};
 	//! After a still moved the stream's lens phase: 0 = leave it, 1 = measure and re-pair
 	//! again (default), 2 = also restart to re-roll it (debug.dxr.leia.scam_still_rephase).
 	int still_rephase{1};
@@ -3374,6 +3404,12 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		           ms(c->stream_start_ns, c->opened_ok_ns), c->open_attempts, ms(c->phase_t0, t));
 	}
 	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	{
+		const int64_t prev = c->last_pair_ns.load();
+		if (prev != 0 && now - prev > c->still_pub_gap_ns.load(std::memory_order_relaxed)) {
+			c->still_pub_gap_ns.store(now - prev, std::memory_order_relaxed);
+		}
+	}
 	c->last_pair_ns.store(now);
 	if (c->rate_n == 0) {
 		c->rate_t0 = now;
@@ -4497,6 +4533,22 @@ capture_completed(xrt_plugin_stereo_camera *c,
 	if (result != nullptr) {
 		rec.have_logical = true;
 		read_hal_result(result, &rec.logical, &ts);
+		if (!from_still && !c->desc.front && c->still_wb_stream) {
+			ACameraMetadata_const_entry g{}, x{}, st{};
+			// Only a converged (or locked) AWB is worth carrying.
+			const bool settled = ACameraMetadata_getConstEntry(result, ACAMERA_CONTROL_AWB_STATE, &st) != ACAMERA_OK ||
+			                     st.count == 0 || st.data.u8[0] == ACAMERA_CONTROL_AWB_STATE_CONVERGED ||
+			                     st.data.u8[0] == ACAMERA_CONTROL_AWB_STATE_LOCKED;
+			if (settled && ACameraMetadata_getConstEntry(result, ACAMERA_COLOR_CORRECTION_GAINS, &g) == ACAMERA_OK &&
+			    g.count >= 4 &&
+			    ACameraMetadata_getConstEntry(result, ACAMERA_COLOR_CORRECTION_TRANSFORM, &x) == ACAMERA_OK &&
+			    x.count >= 9) {
+				std::lock_guard<std::mutex> lk(c->res_mu);
+				memcpy(c->wb_gains, g.data.f, sizeof(c->wb_gains));
+				memcpy(c->wb_xform, x.data.r, sizeof(c->wb_xform));
+				c->wb_have = true;
+			}
+		}
 	}
 	const bool logical_ts = ts != 0; // else ts falls back to a lens's own stamp below
 	for (size_t i = 0; i < n && ids != nullptr && phys != nullptr; i++) {
@@ -4651,8 +4703,15 @@ capture_completed(xrt_plugin_stereo_camera *c,
 	}
 	if (!from_still) {
 		c->res_cv.notify_all();
-	} else if (rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp) {
-		c->still_gap_ns.store(rec.right.timestamp - rec.left.timestamp, std::memory_order_relaxed);
+	} else {
+		if (rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp) {
+			c->still_gap_ns.store(rec.right.timestamp - rec.left.timestamp, std::memory_order_relaxed);
+		}
+		{
+			std::lock_guard<std::mutex> lk(c->res_mu);
+			c->still_rec = rec;
+		}
+		c->res_cv.notify_all();
 	}
 	for (int k = 0; k < 2; k++) {
 		const sens_now &sn = sens[k];
@@ -4790,6 +4849,10 @@ capture_state_of(xrt_plugin_stereo_camera *c,
 				leia_scam_skew_push(&c->img_vs_phys[1], img_ts[1] - rr.right.timestamp);
 			}
 		}
+	}
+	if (still && have_l && rl.have_left && rl.have_right && rl.left.have_timestamp && rl.right.have_timestamp &&
+	    rl.left.timestamp != rl.right.timestamp) {
+		indep = true; // a still's own two stamps differ: its eye times are real, report them
 	}
 	leia_scam_capture_state_from_hal(have_l && rl.have_left ? &rl.left : nullptr,
 	                                 have_r && rr.have_right ? &rr.right : nullptr,
@@ -5454,6 +5517,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	c->sess_images.store(0);
 	{
 		std::lock_guard<std::mutex> lk(c->res_mu);
+		c->wb_have = false;
 		for (auto &a : c->sens_seen) {
 			for (auto &b : a) {
 				b = {};
@@ -5923,9 +5987,9 @@ check_still_watch(xrt_plugin_stereo_camera *c)
 	auto moved = [](bool a, int64_t x, bool b, int64_t y) { return a != b || (a && std::llabs(x - y) > kNsPerMs); };
 	const bool changed = moved(c->pre_img_have, c->pre_img_med, img_have, img_med) ||
 	                     moved(c->pre_phys_have, c->pre_phys_med, phys_have, phys_med);
-	SCAM_LOG_W("leia stereo camera (android): after still %llu: R-L median image stamp %.3f -> %.3f ms, physical "
-	           "result stamp %.3f -> %.3f ms%s",
-	           (unsigned long long)c->still_watch_id, c->pre_img_have ? (double)c->pre_img_med / 1e6 : 0.0,
+	SCAM_LOG_W("leia stereo camera (android): after still %llu: longest gap between published pairs %.0f ms; R-L "
+	           "median image stamp %.3f -> %.3f ms, physical result stamp %.3f -> %.3f ms%s",
+	           (unsigned long long)c->still_watch_id, (double)c->still_pub_gap_ns.load() / 1e6, c->pre_img_have ? (double)c->pre_img_med / 1e6 : 0.0,
 	           img_have ? (double)img_med / 1e6 : 0.0, c->pre_phys_have ? (double)c->pre_phys_med / 1e6 : 0.0,
 	           phys_have ? (double)phys_med / 1e6 : 0.0,
 	           changed ? " -- CHANGED by the still" : " (unchanged)");
@@ -6088,48 +6152,201 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 		c->still = jpeg ? still_state::WAIT_JPEG : still_state::GRAB;
 		c->still_readout_ns.store(0);
 		c->still_gap_ns.store(INT64_MIN);
+		c->still_pub_gap_ns.store(0);
 		c->still_lossy = jpeg;
-	}
-	if (jpeg) {
-		std::lock_guard<std::mutex> lk(c->cam_mu);
-		if (c->session == nullptr || c->still_req == nullptr) {
-			why = "the source is not streaming";
-		} else {
-			const camera_status_t st =
-			    ACameraCaptureSession_logicalCamera_capture(c->session, &c->still_cb, 1, &c->still_req, nullptr);
-			if (st != ACAMERA_OK) {
-				why = "the still request was refused (" + std::to_string((int)st) + ")";
-			}
-		}
 	}
 	int64_t t_pair = t0;
 	double dec_ms[2] = {0.0, 0.0}, cvt_ms[2] = {0.0, 0.0};
-	if (why.empty()) {
-		std::unique_lock<std::mutex> lk(c->pair_mu);
-		const int64_t deadline = t0 + (jpeg ? kStillJpegWaitNs : kStillSameCaptureNs);
-		for (;;) {
-			const int64_t now = clock_ns(CLOCK_MONOTONIC);
-			if (c->still == still_state::CAPTURED || c->closing.load() || now >= deadline) {
-				break;
+	// The attempt delivered (JPEG still): its JPEGs, stamps and capture result.
+	scam_bytes jl, jr;
+	int64_t tl = 0, tr = 0;
+	hal_rec still_rec;
+	bool have_rec = false;
+	int attempts = 0;
+	std::string gaps; // every attempt's gap, for the log
+	const int64_t gap_max = c->phase_cfg.threshold_ns;
+	for (;;) {
+		attempts++;
+		const int64_t t_try = clock_ns(CLOCK_MONOTONIC);
+		if (jpeg) {
+			std::lock_guard<std::mutex> lk(c->cam_mu);
+			if (c->session == nullptr || c->still_req == nullptr) {
+				why = "the source is not streaming";
+			} else {
+				// Optional pre-roll: stream-output requests at the still's rate ahead
+				// of the JPEG request, in one burst (the HAL keeps their order).
+				ACaptureRequest *burst[5] = {};
+				int n = 0;
+				ACaptureRequest *pre = nullptr;
+				if (c->still_preroll > 0 && c->still_fps != c->sess_fps && c->req != nullptr) {
+					pre = ACaptureRequest_copy(c->req);
+					if (pre != nullptr) {
+						const int32_t f[2] = {c->still_fps, c->still_fps};
+						ACaptureRequest_setEntry_i32(pre, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, f);
+						for (int i = 0; i < c->still_preroll && n < 4; i++) {
+							burst[n++] = pre;
+						}
+					}
+				}
+				if (c->still_wb_stream && c->still_fps != c->sess_fps) {
+					float gains[4];
+					ACameraMetadata_rational xform[9];
+					bool have;
+					{
+						std::lock_guard<std::mutex> rl(c->res_mu);
+						have = c->wb_have;
+						memcpy(gains, c->wb_gains, sizeof(gains));
+						memcpy(xform, c->wb_xform, sizeof(xform));
+					}
+					if (have) {
+						const uint8_t awb_off = ACAMERA_CONTROL_AWB_MODE_OFF;
+						const uint8_t cc = ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX;
+						ACaptureRequest_setEntry_u8(c->still_req, ACAMERA_CONTROL_AWB_MODE, 1, &awb_off);
+						ACaptureRequest_setEntry_u8(c->still_req, ACAMERA_COLOR_CORRECTION_MODE, 1, &cc);
+						ACaptureRequest_setEntry_float(c->still_req, ACAMERA_COLOR_CORRECTION_GAINS, 4, gains);
+						ACaptureRequest_setEntry_rational(c->still_req, ACAMERA_COLOR_CORRECTION_TRANSFORM, 9, xform);
+						if (attempts == 1) {
+							SCAM_LOG_W("leia stereo camera (android): still %llu carries the stream's white balance "
+							           "(gains R %.3f G %.3f / %.3f B %.3f; debug.dxr.leia.scam_still_wb=auto|stream)",
+							           (unsigned long long)request_id, gains[0], gains[1], gains[2], gains[3]);
+						}
+					}
+				}
+				burst[n++] = c->still_req;
+				const camera_status_t st =
+				    ACameraCaptureSession_logicalCamera_capture(c->session, &c->still_cb, n, burst, nullptr);
+				if (pre != nullptr) {
+					ACaptureRequest_free(pre);
+				}
+				if (st != ACAMERA_OK) {
+					why = "the still request was refused (" + std::to_string((int)st) + ")";
+				}
 			}
-			c->still_cv.wait_for(lk, std::chrono::nanoseconds(std::min<int64_t>(deadline - now, 100 * kNsPerMs)));
 		}
-		if (c->still != still_state::CAPTURED) {
-			why = c->closing.load() ? "the camera closed"
-			      : jpeg            ? "no JPEG pair from the HAL within 3 s"
-			                        : "no stream pair within 1 s";
+		if (why.empty()) {
+			std::unique_lock<std::mutex> lk(c->pair_mu);
+			const int64_t deadline = t_try + (jpeg ? kStillJpegWaitNs : kStillSameCaptureNs);
+			for (;;) {
+				const int64_t now = clock_ns(CLOCK_MONOTONIC);
+				if (c->still == still_state::CAPTURED || c->closing.load() || now >= deadline) {
+					break;
+				}
+				c->still_cv.wait_for(lk, std::chrono::nanoseconds(std::min<int64_t>(deadline - now, 100 * kNsPerMs)));
+			}
+			if (c->still != still_state::CAPTURED) {
+				why = c->closing.load() ? "the camera closed"
+				      : jpeg            ? "no JPEG pair from the HAL within 3 s"
+				                        : "no stream pair within 1 s";
+			}
+			t_pair = clock_ns(CLOCK_MONOTONIC);
 		}
-		t_pair = clock_ns(CLOCK_MONOTONIC);
-	}
-	if (why.empty() && jpeg) {
-		scam_bytes jl, jr;
-		int64_t tl = 0, tr = 0;
+		if (!why.empty() || !jpeg) {
+			break;
+		}
+		// This attempt's JPEGs, and its own capture result (it normally arrives
+		// before the JPEGs; give it a moment when it has not).
+		scam_bytes al, ar;
+		int64_t atl = 0, atr = 0;
 		{
 			std::lock_guard<std::mutex> lk(c->pair_mu);
-			jl.swap(c->jpeg[0]);
-			jr.swap(c->jpeg[1]);
-			tl = c->jpeg_ts[0];
-			tr = c->jpeg_ts[1];
+			al.swap(c->jpeg[0]);
+			ar.swap(c->jpeg[1]);
+			atl = c->jpeg_ts[0];
+			atr = c->jpeg_ts[1];
+		}
+		hal_rec arec;
+		bool ahave = false;
+		{
+			std::unique_lock<std::mutex> lk(c->res_mu);
+			const auto mine = [&] { return c->still_rec.ts != 0 && std::llabs(c->still_rec.ts - atl) <= kPairToleranceNs; };
+			c->res_cv.wait_for(lk, std::chrono::milliseconds(150), mine);
+			if (mine()) {
+				arec = c->still_rec;
+				ahave = true;
+			}
+		}
+		const bool agap_known = ahave && arec.have_left && arec.have_right && arec.left.have_timestamp &&
+		                        arec.right.have_timestamp;
+		const int64_t agap = agap_known ? arec.right.timestamp - arec.left.timestamp : 0;
+		const int64_t best_gap = have_rec && still_rec.have_left && still_rec.have_right
+		                             ? still_rec.right.timestamp - still_rec.left.timestamp
+		                             : 0;
+		{
+			char g[48];
+			snprintf(g, sizeof(g), "%s%s%.3f", gaps.empty() ? "" : ", ", agap_known ? "" : "?", (double)agap / 1e6);
+			gaps += g;
+		}
+		// Keep the attempt with the smallest gap.
+		if (attempts == 1 || std::llabs(agap) < std::llabs(best_gap)) {
+			jl.swap(al);
+			jr.swap(ar);
+			tl = atl;
+			tr = atr;
+			still_rec = arec;
+			have_rec = ahave;
+		}
+		if (!agap_known || std::llabs(agap) <= gap_max || attempts > c->still_retries || c->closing.load()) {
+			break;
+		}
+		SCAM_LOG_W("leia stereo camera (android): still %llu attempt %d: the two eyes' exposures start %.3f ms apart "
+		           "(over %.2f ms; one request, so nothing can re-pair it): taking it again (%d of %d retries; "
+		           "debug.dxr.leia.scam_still_retries)",
+		           (unsigned long long)request_id, attempts, (double)agap / 1e6, (double)gap_max / 1e6, attempts,
+		           c->still_retries);
+		// Taking it again only helps with the sensors in another phase, and the
+		// gap is a property of the running capture, not of the one request:
+		// device runs saw 47.6 ms on ten stills in a row under a full-array
+		// stream, and -12 .. -18 ms on every attempt of four stills in a row
+		// under the binned stream while the stream itself was in phase. So the
+		// capture is restarted first (the lens-phase restart: the device is
+		// closed and re-opened, frames are held while the lock measures, and it
+		// restarts again while the stream's own gap is over the threshold).
+		if (c->phase_enabled) {
+			const int64_t t_roll = clock_ns(CLOCK_MONOTONIC);
+			const uint32_t before = c->phase_restarts_done.load();
+			c->phase_reopen_due.store(true);
+			leia_scam_phase_action state = LEIA_SCAM_PHASE_MEASURING;
+			bool restarted = false;
+			while (!c->closing.load() && clock_ns(CLOCK_MONOTONIC) - t_roll < 6000 * kNsPerMs) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				restarted = restarted || c->phase_restarts_done.load() != before;
+				if (!restarted) {
+					continue;
+				}
+				std::lock_guard<std::mutex> lk(c->res_mu);
+				state = c->phase.state;
+				if ((state == LEIA_SCAM_PHASE_LOCKED || state == LEIA_SCAM_PHASE_ACCEPTED ||
+				     state == LEIA_SCAM_PHASE_UNKNOWN) &&
+				    !c->phase_reopen_due.load()) {
+					break;
+				}
+			}
+			SCAM_LOG_W("leia stereo camera (android): still %llu: capture restarted before the retake: %s after %.0f "
+			           "ms",
+			           (unsigned long long)request_id,
+			           !restarted                          ? "the restart did not happen in time"
+			           : state == LEIA_SCAM_PHASE_LOCKED   ? "stream in phase"
+			           : state == LEIA_SCAM_PHASE_ACCEPTED ? "stream still out of phase (no restart left)"
+			           : state == LEIA_SCAM_PHASE_UNKNOWN  ? "no per-lens stamps"
+			                                               : "not decided in time",
+			           (double)(clock_ns(CLOCK_MONOTONIC) - t_roll) / 1e6);
+		}
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		c->jpeg[0].reset();
+		c->jpeg[1].reset();
+		c->still = still_state::WAIT_JPEG;
+	}
+	if (why.empty() && jpeg) {
+		if (have_rec) {
+			// The delivered attempt's result back where the capture state is read
+			// from (the stream's results may have pushed it out of the ring).
+			std::lock_guard<std::mutex> lk(c->res_mu);
+			c->res_ring[c->res_next] = still_rec;
+			c->res_next = (c->res_next + 1) % kResultRing;
+			c->still_gap_ns.store(still_rec.have_left && still_rec.have_right && still_rec.left.have_timestamp &&
+			                              still_rec.right.have_timestamp
+			                          ? still_rec.right.timestamp - still_rec.left.timestamp
+			                          : INT64_MIN);
 		}
 		if (std::llabs(tl - tr) > kPairToleranceNs) {
 			SCAM_LOG_W("leia stereo camera (android): still %llu: the two JPEGs' timestamps differ by %.1f ms",
@@ -6212,11 +6429,27 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 			const size_t l = strlen(mode);
 			snprintf(mode + l, sizeof(mode) - l, "; R-L start of exposure %.3f ms", (double)gap / 1e6);
 		}
+		std::string tries;
+		if (jpeg) {
+			char b[200];
+			const leia_scam_hal_result &hl = still_rec.left;
+			snprintf(b, sizeof(b), "; %d attempt(s), gaps [%s] ms, pre-roll %d; exposure %.2f ms ISO %d", attempts,
+			         gaps.c_str(), c->still_fps != c->sess_fps ? c->still_preroll : 0,
+			         have_rec && hl.have_exposure ? (double)hl.exposure_ns / 1e6 : 0.0,
+			         have_rec && hl.have_iso ? hl.iso : 0);
+			tries = b;
+		}
 		SCAM_LOG_W("leia stereo camera (android): still %llu: %ux%u per eye from %s in %.0f ms (pair after %.0f ms, "
-		           "decode + NV12 %.0f ms%s)%s",
+		           "decode + NV12 %.0f ms%s)%s%s",
 		           (unsigned long long)request_id, c->still_w, c->still_h,
 		           jpeg ? "the JPEG outputs" : "the next stream pair", (double)(t_end - t0) / 1e6,
-		           (double)(t_pair - t0) / 1e6, (double)(t_end - t_pair) / 1e6, split, mode);
+		           (double)(t_pair - t0) / 1e6, (double)(t_end - t_pair) / 1e6, split, mode, tries.c_str());
+		if (jpeg && gap != INT64_MIN && std::llabs(gap) > gap_max) {
+			SCAM_LOG_W("leia stereo camera (android): STILL %llu DELIVERED WITH ITS EYES' EXPOSURES %.3f ms APART (over "
+			           "%.2f ms) after %d attempt(s), gaps [%s] ms: the best of them. Moving subjects show a "
+			           "depth error; the still's capture result carries both eye times",
+			           (unsigned long long)request_id, (double)gap / 1e6, (double)gap_max / 1e6, attempts, gaps.c_str());
+		}
 		if (switched && ro_still > 0.0 && ro_stream > 0.0 && ro_still < 1.5 * ro_stream) {
 			SCAM_LOG_W("leia stereo camera (android): STILL %llu WAS READ OUT IN THE STREAM'S BINNED SENSOR MODE (%.1f "
 			           "ms, stream %.1f ms): its %ux%u pixels are scaled up, not full resolution. "
@@ -6400,6 +6633,7 @@ phase_restart(xrt_plugin_stereo_camera *c)
 		}
 	}
 	c->last_pair_ns.store(clock_ns(CLOCK_MONOTONIC));
+	c->phase_restarts_done.fetch_add(1);
 	if (!ok) {
 		c->device_failed = true; // the watchdog re-opens it (a fresh lock)
 	}
@@ -6681,6 +6915,9 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		{
 			const std::string r = prop_str("debug.dxr.leia.scam_still_rephase", "repair");
 			c->still_rephase = r == "off" ? 0 : r == "restart" ? 2 : 1;
+			c->still_wb_stream = prop_str("debug.dxr.leia.scam_still_wb", "stream") != "auto";
+			c->still_retries = std::max(0, std::min(5, atoi(prop_str("debug.dxr.leia.scam_still_retries", "2").c_str())));
+			c->still_preroll = std::max(0, std::min(4, atoi(prop_str("debug.dxr.leia.scam_still_preroll", "0").c_str())));
 		}
 #else
 		c->phase_enabled = false; // pre-v8 builds register no per-lens result callbacks
