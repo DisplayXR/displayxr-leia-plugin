@@ -808,8 +808,32 @@ without a restart, ~1.6–1.7 s with one, 3.3 s with three.
    request (no re-pairing possible for them), is judged on the raw gap G; a
    pair without same-request stills (the front) on the re-paired residual.
 
-While a start locks, no pair is published: the camera stays WAITING and
-consumers see one clean start (~12 frames, 400 ms, plus any restart).
+**Early preview** (default; `debug.dxr.leia.scam_early_preview=0` restores
+the wait). A start publishes its pairs as they arrive, while the lock still
+measures and through every restart the lock asks for: the viewfinder is up
+one lock earlier, and a restart shows as a pause of the picture (no pair for
+the restart's duration; the camera stays AVAILABLE, the runtime's last frame
+stays with its consumers), not as a longer wait for the first one.
+
+- **Marked.** A pair published before the lock decided is not known to be in
+  phase. It reports its two lenses' own start-of-exposure times
+  (`XR_STEREO_CAMERA_CAPTURE_RESULT_EYE_CAPTURE_TIMES_BIT_DXR`) whenever the
+  two differ, without waiting for the 60-frame proof the stream's later pairs
+  need; its capture result is waited for up to 25 ms when the images came
+  first. A pair whose two stamps are equal reports none, as always (in phase,
+  or one shared stamp: not distinguishable). There is no explicit "lock not
+  decided" flag in the extension; a consumer that needs both eyes of one
+  moment checks the per-eye times.
+- **Stills wait.** A still requested while a start is still locking waits for
+  the lock (and its restarts), at most 6 s, one WARN. The JPEG still's own
+  gap check and retake are unchanged.
+- **Consumers of the stream** (a photo taken from a stream frame, a
+  recording) are the app's to hold back: the camera app waits for per-eye
+  times within 3 ms after a start (`src/pair_sync.h` there).
+
+With `scam_early_preview=0`, while a start locks, no pair is published: the
+camera stays WAITING and consumers see one clean start (~12 frames, 400 ms,
+plus any restart).
 After a mode reconfigure (a new session, so a new phase) the lock re-measures
 and re-pairs but neither restarts nor holds frames, to keep the switch inside
 its 500 ms budget. A HAL with no per-lens stamps: no lock (after 36 pairs).
@@ -959,6 +983,7 @@ above.
 | `debug.dxr.leia.scam_still=0` | v8: no JPEG still outputs (stills from stream pairs only) |
 | `debug.dxr.leia.scam_still_template=preview\|zsl` | v8: template of the still request (default preview) |
 | `debug.dxr.leia.scam_phase=0` | no lens-phase lock (pairs as delivered) |
+| `debug.dxr.leia.scam_early_preview=0` | hold a start's pairs back until its lens-phase lock decided (the behaviour before early preview) |
 | `debug.dxr.leia.scam_phase_samples=<n>` | pairs measured per session (default 12) |
 | `debug.dxr.leia.scam_phase_max_ms=<ms>` | accepted lens-phase gap (default 3) |
 | `debug.dxr.leia.scam_rear_fps=auto\|30\|<n>` | the rear pair's capture rate. `auto` (default) = 45 fps (`LEIA_SCAM_REAR_DEFAULT_FPS`; the listed rate of the sensors' binned whole-field mode when that is lower) when that mode is at least the capture size on both lenses, else 30 (the full array). Not the listed 59: beside the head tracker's 90 fps lens the tablet's sensors deliver only ~49 of it and starve the tracker to ~73 (*Rear pair: the binned sensor mode*). Any integer 10-120 forces that rate (59 = the binned mode's listed rate). `30` = the full array always, as before this knob existed. JPEG stills are asked at the full array's rate either way. Falls back to 30 for an open by the front pair's rules (*Rear pair: the binned sensor mode*) |
