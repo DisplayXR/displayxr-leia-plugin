@@ -187,6 +187,35 @@ leia_scam_build_modes(uint32_t array_w,
                       size_t cap);
 
 /*!
+ * The rate to ask a camera for so that its sensor runs a FASTER mode that
+ * still sees the whole field, from the HAL's sensor mode table (@p table:
+ * n_modes, n_fields, then n_fields int32 per mode starting with width, height,
+ * fps; the QTI characteristics key org.quic.camera2.sensormode.info.SensorModeTable).
+ *
+ * A mode qualifies when it has the active array's aspect exactly (a binned
+ * read-out of the whole array: same field of view, so the calibration derived
+ * from the array still holds), is at least @p cap_w x @p cap_h (the stream is
+ * not upscaled), and runs faster than the full-array mode. The highest such
+ * rate wins and is returned EXACTLY as listed: the HAL picks the sensor mode
+ * by the requested rate, and a rate just above (60 for a 59 fps mode) selects
+ * a cropped high-speed mode instead (measured: 42 irregular fps).
+ *
+ * @p out_full_fps (may be NULL) gets the rate of the full-array mode (0 when
+ * not listed): a still request carrying that rate is read out from the full
+ * array even while the stream runs the fast mode.
+ *
+ * 0 = no such mode (no table, a malformed one, or nothing that qualifies).
+ */
+int
+leia_scam_pick_fast_rate(const int32_t *table,
+                         size_t n,
+                         uint32_t array_w,
+                         uint32_t array_h,
+                         uint32_t cap_w,
+                         uint32_t cap_h,
+                         int *out_full_fps);
+
+/*!
  * Find the listed mode that a still request of @p w x @p h per eye names: an
  * exact STILL mode, or (0, 0) for the largest STILL mode. -1 when none.
  */

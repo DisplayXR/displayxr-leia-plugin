@@ -2900,7 +2900,7 @@ struct xrt_plugin_stereo_camera
 	 * its stamp instead of 90-130 ms, and the tracker gets twice the samples.
 	 *
 	 * The rate falls back to 30 only on evidence against the rate itself
-	 * (front_fps_why), and then for this open of the stream:
+	 * (fast_fps_why), and then for this open of the stream:
 	 *  - the camera rejects the session configuration or the repeating
 	 *    request at that rate as such (invalid parameter, stream configuration
 	 *    failed, unsupported);
@@ -2914,13 +2914,46 @@ struct xrt_plugin_stereo_camera
 	 * change it. Every camera open (flip, resume, a new consumer) starts at
 	 * the fast rate again; a mode switch and a still keep the running rate.
 	 */
-	int front_fps{30};
-	bool front_fps_listed{false}; //!< the HAL lists the capture at 60 fps
-	bool front_fps_forced{false}; //!< debug.dxr.leia.scam_front_fps set the rate
+	//! The front pair's rate; on the rear pair only a forced one (else rear_fps_for decides per capture).
+	int fast_fps{30};
+	bool fast_fps_listed{false}; //!< the HAL lists the capture at 60 fps
+	bool fast_fps_forced{false}; //!< debug.dxr.leia.scam_front_fps set the rate
 	enum class fps_why { NONE, SESSION_REJECTED, REPEAT_REJECTED, NO_IMAGE_TWICE };
-	fps_why front_fps_why{fps_why::NONE};
-	int front_fps_strikes{0};        //!< consecutive sessions at the fast rate without an image
+	fps_why fast_fps_why{fps_why::NONE};
+	int fast_fps_strikes{0};        //!< consecutive sessions at the fast rate without an image
 	int sess_fps{30};                //!< the rate the running session asked for
+	/*
+	 * The rear pair's capture rate (pick_rear_fps). Its sensors list a 2x2
+	 * binned mode of the whole array (the tablet: 2104x1560 at 59 fps beside
+	 * 4208x3120 at 30): half the read-out time (16.4 ms against 32.5 ms), and
+	 * a frame reaches us ~50-65 ms after its stamp instead of 70-130 ms. The
+	 * HAL chooses the sensor mode from the requested rate alone, so the stream
+	 * asks for exactly the binned mode's rate whenever that mode covers the
+	 * capture, and a still from the JPEG outputs asks for the full array's
+	 * rate (full_fps) so that its pixels are real (build_session_locked).
+	 * The fast_fps_* fallback rules above apply to it unchanged.
+	 * debug.dxr.leia.scam_rear_fps=auto|30|<n> overrides it (30 = as before).
+	 */
+	std::vector<int32_t> sensor_modes[2]; //!< the HAL's sensor mode table of the main / sub lens (rear)
+	int full_fps{0};                      //!< the full-array mode's rate by those tables (0 = not listed)
+	int still_fps{30};                    //!< the rate the still request carries
+	int rear_fps_logged{0};               //!< the rear rate last logged (one line per change)
+	bool rear_fallback_logged{false};
+	//! The sensor read-out time (rolling-shutter skew) of the last stream / still result.
+	std::atomic<int64_t> stream_readout_ns{0}, still_readout_ns{0};
+	//! The last still result's R - L physical start-of-exposure gap (INT64_MIN = not reported).
+	std::atomic<int64_t> still_gap_ns{INT64_MIN};
+	//! After a still moved the stream's lens phase: 0 = leave it, 1 = measure and re-pair
+	//! again (default), 2 = also restart to re-roll it (debug.dxr.leia.scam_still_rephase).
+	int still_rephase{1};
+	//! The sensor timing each lens last reported ([still request][right eye]),
+	//! so a change of sensor mode is logged once (under res_mu).
+	struct lens_timing
+	{
+		bool have{false};
+		int32_t crop[4]{};
+		int64_t frame_ns{0}, skew_ns{0};
+	} sens_seen[2][2];
 	std::atomic<uint64_t> sess_images{0}; //!< lens images received since the session was built
 	std::atomic<bool> device_disconnected{false}; //!< onDisconnected (eviction, policy), not an error
 	//! The tracking lens's last reported SCALER_CROP_REGION (HAL thread; logged on change).
@@ -3527,6 +3560,55 @@ pick_front_fps(const pair_desc &d, bool *out_listed, bool *out_forced)
 	return both ? 60 : 30;
 }
 
+/*!
+ * Camera open, rear pair: read both lenses' sensor mode tables (the rate is
+ * chosen per capture size by rear_fps_for) and say what they offer.
+ */
+void
+pick_rear_fps(xrt_plugin_stereo_camera *c)
+{
+	const pair_desc &d = c->desc;
+	const char *ids[2] = {d.main_id, d.sub_id};
+	for (int i = 0; i < 2; i++) {
+		c->sensor_modes[i].clear();
+		read_vendor_i32(ids[i], "org.quic.camera2.sensormode.info.SensorModeTable", c->sensor_modes[i]);
+	}
+	const int forced = atoi(prop_str("debug.dxr.leia.scam_rear_fps", "auto").c_str());
+	c->fast_fps_forced = forced >= 10 && forced <= 120;
+	c->fast_fps = c->fast_fps_forced ? forced : 0;
+	int full[2] = {0, 0};
+	const int a = leia_scam_pick_fast_rate(c->sensor_modes[0].data(), c->sensor_modes[0].size(), d.array_w, d.array_h,
+	                                       d.cap_w, d.cap_h, &full[0]);
+	const int b = leia_scam_pick_fast_rate(c->sensor_modes[1].data(), c->sensor_modes[1].size(), d.array_w, d.array_h,
+	                                       d.cap_w, d.cap_h, &full[1]);
+	c->fast_fps_listed = a > 30 && a == b;
+	c->full_fps = full[0] == full[1] ? full[0] : 0;
+	c->rear_fps_logged = 0;
+	SCAM_LOG_W("leia stereo camera (android): rear pair rate: the lenses' sensor mode tables %s (full array at %d "
+	           "fps)%s",
+	           c->fast_fps_listed ? "list a faster whole-field mode" : "list no faster whole-field mode both share",
+	           c->full_fps, c->fast_fps_forced ? "; rate forced by debug.dxr.leia.scam_rear_fps" : "");
+	if (c->fast_fps_listed) {
+		SCAM_LOG_W("leia stereo camera (android): rear pair rate: %d fps at the default capture %ux%u", a, d.cap_w,
+		           d.cap_h);
+	}
+}
+
+//! The rate a rear session of @p cap_w x @p cap_h per lens asks for (30 = the full array).
+int
+rear_fps_for(const xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h)
+{
+	if (c->fast_fps_forced) {
+		return c->fast_fps;
+	}
+	const pair_desc &d = c->desc;
+	const int a = leia_scam_pick_fast_rate(c->sensor_modes[0].data(), c->sensor_modes[0].size(), d.array_w, d.array_h,
+	                                       cap_w, cap_h, nullptr);
+	const int b = leia_scam_pick_fast_rate(c->sensor_modes[1].data(), c->sensor_modes[1].size(), d.array_w, d.array_h,
+	                                       cap_w, cap_h, nullptr);
+	return a > 30 && a == b ? a : 30;
+}
+
 bool
 pick_tracking_lens(xrt_plugin_stereo_camera *c)
 {
@@ -3594,7 +3676,7 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 			nm = leia_scam_parse_sensor_modes(tbl.data(), tbl.size(), modes, 8);
 		}
 		double r = leia_scam_track_fov_ratio(c->desc.array_w, c->desc.array_h, modes, nm, c->desc.cap_w, c->desc.cap_h,
-		                                     (uint32_t)c->front_fps, kTrackW, kTrackH, trk_fps);
+		                                     (uint32_t)c->fast_fps, kTrackW, kTrackH, trk_fps);
 		const char *src = "sensor-mode table";
 		if (r > 0.0 && c->desc.cap_w * 3 > c->desc.cap_h * 4) {
 			r *= (double)c->desc.cap_h * 4.0 / (3.0 * (double)c->desc.cap_w); // our 4:3 cut of a wider capture
@@ -3613,7 +3695,7 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 		snprintf(ei.lens, sizeof(ei.lens), "%s", c->trk_lens);
 		SCAM_LOG_W("leia stereo camera (android): tracking frame field = %.4f x the tracker's own %ux%u@%u "
 		           "capture (%s; %zu sensor mode(s); our %ux%u@%d cut to 640x480); block-derived fx %.1f",
-		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, c->front_fps, tl.fx);
+		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, c->fast_fps, tl.fx);
 	}
 	c->trk_intr = ei; // handed over by start_locked, around the actual open
 	c->trk_lens_guessed = forced.empty() && !have_cfg;
@@ -4129,20 +4211,20 @@ fps_why_str(xrt_plugin_stereo_camera::fps_why w)
  * fault as far as anyone can tell. True = it now falls back to 30.
  */
 bool
-front_fps_strike(xrt_plugin_stereo_camera *c, const char *what, int code)
+fast_fps_strike(xrt_plugin_stereo_camera *c, const char *what, int code)
 {
-	c->front_fps_strikes++;
-	if (c->front_fps_strikes >= 2) {
-		c->front_fps_why = xrt_plugin_stereo_camera::fps_why::NO_IMAGE_TWICE;
-		SCAM_LOG_W("leia stereo camera (android): front pair falls back to 30 fps for this open: %s (%d fps; the "
+	c->fast_fps_strikes++;
+	if (c->fast_fps_strikes >= 2) {
+		c->fast_fps_why = xrt_plugin_stereo_camera::fps_why::NO_IMAGE_TWICE;
+		SCAM_LOG_W("leia stereo camera (android): %s pair falls back to 30 fps for this open: %s (%d fps; the "
 		           "second: %s, code %d)",
-		           fps_why_str(c->front_fps_why), c->sess_fps, what, code);
+		           c->desc.front ? "front" : "rear", fps_why_str(c->fast_fps_why), c->sess_fps, what, code);
 		return true;
 	}
-	SCAM_LOG_W("leia stereo camera (android): front pair session at %d fps ended without an image (%s, code %d): "
+	SCAM_LOG_W("leia stereo camera (android): %s pair session at %d fps ended without an image (%s, code %d): "
 	           "one such session is not evidence against the rate, the next attempt asks for %d fps again (a "
 	           "second in a row falls back to 30)",
-	           c->sess_fps, what, code, c->sess_fps);
+	           c->desc.front ? "front" : "rear", c->sess_fps, what, code, c->sess_fps);
 	return false;
 }
 
@@ -4405,6 +4487,13 @@ capture_completed(xrt_plugin_stereo_camera *c,
 		int64_t exposure_ns, frame_ns, skew_ns;
 		int32_t iso, crop[4], ae, flo, fhi;
 	} x = {};
+	// Each lens's sensor timing in this result (left, right), for the mode log below.
+	struct sens_now
+	{
+		bool have{false}, log{false};
+		int32_t crop[4]{-1, -1, -1, -1}, pixel_mode{-1};
+		int64_t frame_ns{0}, skew_ns{0}, exposure_ns{0};
+	} sens[2];
 	if (result != nullptr) {
 		rec.have_logical = true;
 		read_hal_result(result, &rec.logical, &ts);
@@ -4422,6 +4511,26 @@ capture_completed(xrt_plugin_stereo_camera *c,
 		int64_t pts = 0;
 		read_hal_result(phys[i], is_left ? &rec.left : &rec.right, &pts);
 		(is_left ? rec.have_left : rec.have_right) = true;
+		{
+			sens_now &sn = sens[is_left ? 0 : 1];
+			ACameraMetadata_const_entry v{};
+			sn.have = true;
+			sn.exposure_ns = (is_left ? rec.left : rec.right).exposure_ns;
+			if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SCALER_CROP_REGION, &v) == ACAMERA_OK && v.count >= 4) {
+				memcpy(sn.crop, v.data.i32, sizeof(sn.crop));
+			}
+			if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SENSOR_FRAME_DURATION, &v) == ACAMERA_OK && v.count > 0) {
+				sn.frame_ns = v.data.i64[0];
+			}
+			if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW, &v) == ACAMERA_OK &&
+			    v.count > 0) {
+				sn.skew_ns = v.data.i64[0];
+				(from_still ? c->still_readout_ns : c->stream_readout_ns).store(sn.skew_ns, std::memory_order_relaxed);
+			}
+			if (ACameraMetadata_getConstEntry(phys[i], ACAMERA_SENSOR_PIXEL_MODE, &v) == ACAMERA_OK && v.count > 0) {
+				sn.pixel_mode = v.data.i32[0];
+			}
+		}
 		if (!from_still && c->track && strcmp(ids[i], c->trk_lens) == 0) {
 			// The tracking lens's exposure and readout time (stamp_for_tracker).
 			const leia_scam_hal_result &hr = is_left ? rec.left : rec.right;
@@ -4518,6 +4627,20 @@ capture_completed(xrt_plugin_stereo_camera *c,
 	{
 		std::lock_guard<std::mutex> lk(c->res_mu);
 		store_result_locked(c, rec);
+		for (int k = 0; k < 2; k++) {
+			// A lens's readout time or crop moved: its sensor mode changed.
+			auto &seen = c->sens_seen[from_still ? 1 : 0][k];
+			sens_now &sn = sens[k];
+			const int64_t dskew = sn.skew_ns - seen.skew_ns;
+			if (sn.have && (!seen.have || memcmp(seen.crop, sn.crop, sizeof(sn.crop)) != 0 || dskew > 500000 ||
+			                dskew < -500000)) {
+				seen.have = true;
+				memcpy(seen.crop, sn.crop, sizeof(sn.crop));
+				seen.frame_ns = sn.frame_ns;
+				seen.skew_ns = sn.skew_ns;
+				sn.log = true;
+			}
+		}
 		// A frame that went in before this result carries an estimated stamp:
 		// its X row carries the same one, so the recorder's rows still join.
 		for (const auto &e : c->trk_est) {
@@ -4528,6 +4651,20 @@ capture_completed(xrt_plugin_stereo_camera *c,
 	}
 	if (!from_still) {
 		c->res_cv.notify_all();
+	} else if (rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp) {
+		c->still_gap_ns.store(rec.right.timestamp - rec.left.timestamp, std::memory_order_relaxed);
+	}
+	for (int k = 0; k < 2; k++) {
+		const sens_now &sn = sens[k];
+		if (sn.log) {
+			SCAM_LOG_W("leia stereo camera (android): %s pair, %s lens, %s result: sensor readout (rolling-shutter "
+			           "skew) %.2f ms, frame duration %.2f ms, exposure %.2f ms, SCALER_CROP_REGION %d,%d %dx%d of "
+			           "the %ux%u array, SENSOR_PIXEL_MODE %d; session %ux%u per lens at %d fps",
+			           c->desc.front ? "front" : "rear", k == 0 ? "left" : "right", from_still ? "STILL" : "stream",
+			           (double)sn.skew_ns / 1e6, (double)sn.frame_ns / 1e6, (double)sn.exposure_ns / 1e6, sn.crop[0],
+			           sn.crop[1], sn.crop[2], sn.crop[3], c->desc.array_w, c->desc.array_h, sn.pixel_mode,
+			           c->sess_cap_w, c->sess_cap_h, c->sess_fps);
+		}
 	}
 	if (trk_seen) {
 		track_result_lag(c, ts, rec.arrive_boot);
@@ -5186,9 +5323,9 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 			// manual exposure (the mirror latency rig needs a short, fixed one):
 			//  debug.dxr.leia.scam_front_exposure_us=U  manual exposure (AE off), with
 			//  debug.dxr.leia.scam_front_iso=I          its sensitivity (default 400)
-			const bool fallback = c->front_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
+			const bool fallback = c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
 			if (!fallback) {
-				fps[0] = fps[1] = c->front_fps;
+				fps[0] = fps[1] = c->fast_fps;
 			}
 			int exp_us = atoi(prop_str("debug.dxr.leia.scam_front_exposure_us", "0").c_str());
 			int iso = atoi(prop_str("debug.dxr.leia.scam_front_iso", "400").c_str());
@@ -5228,28 +5365,61 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s%s%s (debug.dxr.leia.scam_front_fps), "
 			           "exposure %s",
 			           fps[1], fallback ? " instead of the faster rate (reason: " : "",
-			           fallback ? fps_why_str(c->front_fps_why) : "", fallback ? ")" : "",
+			           fallback ? fps_why_str(c->fast_fps_why) : "", fallback ? ")" : "",
 			           rig_exposure ? "MANUAL (debug.cnsdk.cam.exposure_us / .iso: the fed frames are being recorded)"
 			           : exp_us > 0 ? "MANUAL (debug.dxr.leia.scam_front_exposure_us / _iso)"
 			                        : "auto");
-			if (c->front_fps_listed && fps[1] < 60) {
+			if (c->fast_fps_listed && fps[1] < 60) {
 				// The one line to look for when the tracked 3D is unstable: at
 				// 30 the sensors run the full array and a frame is 90-130 ms
 				// old when it reaches the tracker (40-50 ms at 60).
 				SCAM_LOG_W("leia stereo camera (android): FRONT PAIR AT %d FPS WHILE THE HAL LISTS 60: %s. Tracking "
 				           "frames are 90-130 ms old instead of 40-50",
 				           fps[1],
-				           fallback              ? fps_why_str(c->front_fps_why)
-				           : c->front_fps_forced ? "forced by debug.dxr.leia.scam_front_fps"
+				           fallback              ? fps_why_str(c->fast_fps_why)
+				           : c->fast_fps_forced ? "forced by debug.dxr.leia.scam_front_fps"
 				                                 : "no reason recorded (a bug)");
+			}
+		}
+		if (!c->desc.front) {
+			// The rear pair's rate (pick_rear_fps): the binned whole-field sensor
+			// mode when it covers this capture, else the full array's 30.
+			const bool fallback = c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
+			const int fast = fallback ? 0 : rear_fps_for(c, cap_w, cap_h);
+			if (fast > 30) {
+				fps[0] = fps[1] = fast;
+			}
+			if (fps[1] != c->rear_fps_logged || fallback != c->rear_fallback_logged) {
+				c->rear_fps_logged = fps[1];
+				c->rear_fallback_logged = fallback;
+				SCAM_LOG_W("leia stereo camera (android): rear pair request: %d fps for %ux%u per lens (%s; "
+				           "debug.dxr.leia.scam_rear_fps)%s",
+				           fps[1], cap_w, cap_h,
+				           fallback               ? fps_why_str(c->fast_fps_why)
+				           : c->fast_fps_forced   ? "forced"
+				           : fast > 30            ? "the sensors' binned whole-field mode"
+				           : c->fast_fps_listed   ? "the binned mode is smaller than this capture: full array"
+				                                  : "the HAL lists no faster whole-field sensor mode: full array",
+				           fast > 30 && sm != nullptr ? "; stills are asked at the full array's rate" : "");
 			}
 		}
 		c->sess_fps = fps[1];
 		ACaptureRequest_setEntry_i32(c->req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
 		if (c->still_req != nullptr) {
-			// The still request runs inside the stream: same rate, upright-agnostic
-			// JPEG (no EXIF turn: the eyes are published unturned), quality 95.
-			ACaptureRequest_setEntry_i32(c->still_req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
+			// The still request runs inside the stream: upright-agnostic JPEG (no
+			// EXIF turn: the eyes are published unturned), quality 95. Its rate is
+			// the stream's, EXCEPT while the stream runs the binned sensor mode:
+			// a still at that rate is the binned read-out scaled up to the JPEG
+			// size (measured: 4096x3072 read out in 16.4 ms). Carrying the full
+			// array's rate, the one request is read out from the full array
+			// (32.5 ms) and the sensors return to the binned mode by themselves;
+			// the stream pauses ~0.4 s for it and the lens phase is kept.
+			int32_t still_fps[2] = {fps[0], fps[1]};
+			if (!c->desc.front && fps[1] > 30) {
+				still_fps[0] = still_fps[1] = c->full_fps > 0 ? c->full_fps : 30;
+			}
+			c->still_fps = still_fps[1];
+			ACaptureRequest_setEntry_i32(c->still_req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, still_fps);
 			const int32_t orient = 0;
 			ACaptureRequest_setEntry_i32(c->still_req, ACAMERA_JPEG_ORIENTATION, 1, &orient);
 			uint8_t q = 95;
@@ -5270,7 +5440,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	// refusing the configuration or the request AS SUCH is evidence against
 	// it. A device that is being taken away (DISCONNECTED: an eviction, a
 	// policy change) fails the same calls and says nothing; any other error
-	// counts like a session without an image (front_fps_strike).
+	// counts like a session without an image (fast_fps_strike).
 	auto taken_away = [c](camera_status_t st) {
 		return st == ACAMERA_ERROR_CAMERA_DISCONNECTED || st == ACAMERA_ERROR_CAMERA_DISABLED ||
 		       st == ACAMERA_ERROR_SESSION_CLOSED || c->device_disconnected.load();
@@ -5282,6 +5452,14 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	auto why = xrt_plugin_stereo_camera::fps_why::NONE;
 	camera_status_t why_st = ACAMERA_OK;
 	c->sess_images.store(0);
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		for (auto &a : c->sens_seen) {
+			for (auto &b : a) {
+				b = {};
+			}
+		}
+	}
 #ifdef LEIA_SCAM_V8
 	track_stamp_session_reset(c); // capture results (and so the physical stamp) exist only with the v8 slots
 #endif
@@ -5308,21 +5486,22 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 		}
 	}
 	free_session_objs(old); // the device already closed the old session when the new one was created
-	if (!ok && c->desc.front && c->sess_fps > 30 && why != xrt_plugin_stereo_camera::fps_why::NONE &&
-	    c->front_fps_why == xrt_plugin_stereo_camera::fps_why::NONE) {
+	if (!ok && c->sess_fps > 30 && why != xrt_plugin_stereo_camera::fps_why::NONE &&
+	    c->fast_fps_why == xrt_plugin_stereo_camera::fps_why::NONE) {
 		if (taken_away(why_st)) {
-			SCAM_LOG_W("leia stereo camera (android): the front pair's session did not start at %d fps (status %d, "
+			SCAM_LOG_W("leia stereo camera (android): the %s pair's session did not start at %d fps (status %d, "
 			           "device %s): the device was taken away, which says nothing about the rate; the next "
 			           "attempt asks for %d fps again",
-			           c->sess_fps, (int)why_st, c->device_disconnected.load() ? "DISCONNECTED" : "lost",
+			           c->desc.front ? "front" : "rear", c->sess_fps, (int)why_st,
+			           c->device_disconnected.load() ? "DISCONNECTED" : "lost",
 			           c->sess_fps);
-		} else if (rejected(why_st) && cap_w == c->desc.cap_w && cap_h == c->desc.cap_h) {
-			c->front_fps_why = why;
-			SCAM_LOG_W("leia stereo camera (android): front pair falls back to 30 fps for this open: %s (%d fps, "
+		} else if (rejected(why_st) && (!c->desc.front || (cap_w == c->desc.cap_w && cap_h == c->desc.cap_h))) {
+			c->fast_fps_why = why;
+			SCAM_LOG_W("leia stereo camera (android): %s pair falls back to 30 fps for this open: %s (%d fps, "
 			           "status %d)",
-			           fps_why_str(why), c->sess_fps, (int)why_st);
+			           c->desc.front ? "front" : "rear", fps_why_str(why), c->sess_fps, (int)why_st);
 		} else {
-			front_fps_strike(c,
+			fast_fps_strike(c,
 			                 why == xrt_plugin_stereo_camera::fps_why::SESSION_REJECTED
 			                     ? "createCaptureSession failed"
 			                     : "setRepeatingRequest failed",
@@ -5750,6 +5929,20 @@ check_still_watch(xrt_plugin_stereo_camera *c)
 	           img_have ? (double)img_med / 1e6 : 0.0, c->pre_phys_have ? (double)c->pre_phys_med / 1e6 : 0.0,
 	           phys_have ? (double)phys_med / 1e6 : 0.0,
 	           changed ? " -- CHANGED by the still" : " (unchanged)");
+	// A still read out in another sensor mode (the rear pair's fast stream) can
+	// leave the two sensors in a new phase: pair by the new one. Re-pairing
+	// brings the eyes within half a frame of each other at no cost; a restart
+	// re-rolls the phase until it is within the threshold, and stops the
+	// stream for each try.
+	if (phys_have && moved(c->pre_phys_have, c->pre_phys_med, phys_have, phys_med) && c->still_rephase != 0 &&
+	    c->phase_enabled) {
+		const bool restart = c->still_rephase == 2;
+		SCAM_LOG_W("leia stereo camera (android): the still moved the lens phase: measuring it again (%s; "
+		           "debug.dxr.leia.scam_still_rephase=off|repair|restart)",
+		           restart ? "frames held, a restart re-rolls a gap over the threshold"
+		                   : "re-pairing only, no frame held, no restart");
+		phase_session_started(c, restart ? phase_start::START : phase_start::MODE);
+	}
 }
 
 #ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL
@@ -5893,6 +6086,8 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 		c->jpeg[0].reset();
 		c->jpeg[1].reset();
 		c->still = jpeg ? still_state::WAIT_JPEG : still_state::GRAB;
+		c->still_readout_ns.store(0);
+		c->still_gap_ns.store(INT64_MIN);
 		c->still_lossy = jpeg;
 	}
 	if (jpeg) {
@@ -6001,11 +6196,33 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
 			snprintf(split, sizeof(split), ": L decode %.0f + NV12 %.0f ms, R decode %.0f + NV12 %.0f ms, in parallel",
 			         dec_ms[0], cvt_ms[0], dec_ms[1], cvt_ms[1]);
 		}
+		// A JPEG still under a fast (binned) stream must have been read out from
+		// the full array: its read-out time says which sensor mode took it.
+		const bool switched = jpeg && c->sess_fps > 30 && c->still_fps < c->sess_fps;
+		const double ro_still = (double)c->still_readout_ns.load() / 1e6;
+		const double ro_stream = (double)c->stream_readout_ns.load() / 1e6;
+		char mode[260] = "; the stream lost no frame for it";
+		if (switched) {
+			snprintf(mode, sizeof(mode), "; asked at %d fps under the %d fps stream: sensor read-out %.1f ms (stream "
+			         "%.1f ms), the stream pauses while the sensors switch",
+			         c->still_fps, c->sess_fps, ro_still, ro_stream);
+		}
+		const int64_t gap = c->still_gap_ns.load();
+		if (jpeg && gap != INT64_MIN) {
+			const size_t l = strlen(mode);
+			snprintf(mode + l, sizeof(mode) - l, "; R-L start of exposure %.3f ms", (double)gap / 1e6);
+		}
 		SCAM_LOG_W("leia stereo camera (android): still %llu: %ux%u per eye from %s in %.0f ms (pair after %.0f ms, "
-		           "decode + NV12 %.0f ms%s); the stream lost no frame for it",
+		           "decode + NV12 %.0f ms%s)%s",
 		           (unsigned long long)request_id, c->still_w, c->still_h,
 		           jpeg ? "the JPEG outputs" : "the next stream pair", (double)(t_end - t0) / 1e6,
-		           (double)(t_pair - t0) / 1e6, (double)(t_end - t_pair) / 1e6, split);
+		           (double)(t_pair - t0) / 1e6, (double)(t_end - t_pair) / 1e6, split, mode);
+		if (switched && ro_still > 0.0 && ro_stream > 0.0 && ro_still < 1.5 * ro_stream) {
+			SCAM_LOG_W("leia stereo camera (android): STILL %llu WAS READ OUT IN THE STREAM'S BINNED SENSOR MODE (%.1f "
+			           "ms, stream %.1f ms): its %ux%u pixels are scaled up, not full resolution. "
+			           "debug.dxr.leia.scam_rear_fps=30 keeps the sensors on the full array",
+			           (unsigned long long)request_id, ro_still, ro_stream, c->still_w, c->still_h);
+		}
 	} else {
 		SCAM_LOG_W("leia stereo camera (android): still %llu (%ux%u per eye) FAILED after %.0f ms: %s",
 		           (unsigned long long)request_id, m.eye_w, m.eye_h, (double)(t_end - t0) / 1e6, why.c_str());
@@ -6034,8 +6251,8 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 		if (c->early_fails != 0 && now - c->opened_ns >= kEarlyFailNs) {
 			c->early_fails = 0; // this open held
 		}
-		if (c->front_fps_strikes != 0 && c->sess_fps > 30 && c->sess_images.load() != 0) {
-			c->front_fps_strikes = 0; // the fast rate delivers
+		if (c->fast_fps_strikes != 0 && c->sess_fps > 30 && c->sess_images.load() != 0) {
+			c->fast_fps_strikes = 0; // the fast rate delivers
 		}
 		if (now - c->stats_ns >= 10000 * kNsPerMs) {
 			const uint64_t p = c->pairs.load();
@@ -6064,34 +6281,34 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 		// this). Reopening into it again only crashes the HAL again, and every
 		// crash also drops the tracking camera.
 		const bool early = c->opened_ns != 0 && (last == 0 || now - c->opened_ns < kEarlyFailNs);
-		// Is this loss evidence against the fast rate (front_fps_why)? Only a
+		// Is this loss evidence against the fast rate (fast_fps_why)? Only a
 		// session that ran at it and delivered no image at all, with the
 		// device still there or failed with an error, and only the second
-		// such session in a row (front_fps_strike). A DISCONNECTED device was
+		// such session in a row (fast_fps_strike). A DISCONNECTED device was
 		// taken away (the tracking service or another client evicted the
 		// pair, or the policy changed), and a loss after images flowed
 		// happened to a rate that worked: neither changes the rate.
-		const bool was_fast = c->desc.front && c->sess_fps > 30 && c->session != nullptr;
+		const bool was_fast = c->sess_fps > 30 && c->session != nullptr;
 		const bool no_images = c->sess_images.load() == 0;
 		const bool disconnected = c->device_disconnected.load();
-		if (was_fast && no_images && !disconnected && c->front_fps_why == xrt_plugin_stereo_camera::fps_why::NONE) {
+		if (was_fast && no_images && !disconnected && c->fast_fps_why == xrt_plugin_stereo_camera::fps_why::NONE) {
 			// Charged to the rate's account, not to the device's: the reopen
 			// (at the fast rate once more, then at 30) counts from zero.
-			front_fps_strike(c, stalled ? "no image while the device stayed up" : "device error before the first image",
+			fast_fps_strike(c, stalled ? "no image while the device stayed up" : "device error before the first image",
 			                 c->device_error.load());
 			c->early_fails = 0;
 		} else {
 			c->early_fails = early ? c->early_fails + 1 : 0;
 			if (was_fast) {
-				SCAM_LOG_W("leia stereo camera (android): front pair lost at %d fps (%s, device error %d, %llu "
+				SCAM_LOG_W("leia stereo camera (android): %s pair lost at %d fps (%s, device error %d, %llu "
 				           "image(s) this session, %lld ms after the open): not evidence against the rate, the "
 				           "reopen asks for %d fps again",
-				           c->sess_fps,
+				           c->desc.front ? "front" : "rear", c->sess_fps,
 				           disconnected ? "DISCONNECTED: evicted or disabled by policy"
 				           : stalled    ? "stalled after images flowed"
 				                        : "device error after images flowed",
 				           c->device_error.load(), (unsigned long long)c->sess_images.load(),
-				           (long long)((now - c->opened_ns) / kNsPerMs), c->front_fps);
+				           (long long)((now - c->opened_ns) / kNsPerMs), c->sess_fps);
 			}
 		}
 		std::lock_guard<std::mutex> lk(c->cam_mu);
@@ -6461,6 +6678,10 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		                        "device";
 #ifdef LEIA_SCAM_V8
 		c->phase_enabled = prop_bool("debug.dxr.leia.scam_phase", true);
+		{
+			const std::string r = prop_str("debug.dxr.leia.scam_still_rephase", "repair");
+			c->still_rephase = r == "off" ? 0 : r == "restart" ? 2 : 1;
+		}
 #else
 		c->phase_enabled = false; // pre-v8 builds register no per-lens result callbacks
 #endif
@@ -6470,7 +6691,11 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		const double v = t.empty() ? -1.0 : atof(t.c_str());
 		c->pair_tol_cfg_ns = v > 0.0 && v < 100.0 ? (int64_t)(v * 1e6) : kPairTolDefaultNs;
 	}
-	c->front_fps = c->desc.front ? pick_front_fps(c->desc, &c->front_fps_listed, &c->front_fps_forced) : 30;
+	if (c->desc.front) {
+		c->fast_fps = pick_front_fps(c->desc, &c->fast_fps_listed, &c->fast_fps_forced);
+	} else {
+		pick_rear_fps(c);
+	}
 	c->track = c->desc.front && prop_bool("debug.dxr.leia.scam_track", true);
 	{
 		// physical (default) | image | raw (= image, and no stopgap shift) | mid (old name of the default).
