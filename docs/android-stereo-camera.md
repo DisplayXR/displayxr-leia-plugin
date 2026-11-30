@@ -489,21 +489,65 @@ What it costs:
   request therefore carries the full array's rate (30): the HAL reads that
   one request out from the full array (32.5 ms) and returns to the binned
   mode by itself. The stream pauses about 0.4 s for it, and both JPEGs arrive
-  550-590 ms after the request instead of 290-320 ms (plug-in total 675-720 ms
-  against 390-430 ms). The still log names the read-out time of the still and
+  550-600 ms after the request instead of 290-320 ms (plug-in total 700-750 ms
+  against 415-470 ms). The still log names the read-out time of the still and
   of the stream; if a still ever comes back with the stream's read-out time,
   one WARN says its pixels are scaled up.
 - **The sensors switch mode twice per JPEG still**, which can move the lens
-  phase of the stream (seen in 2 of 10 stills taken through the plug-in). The 30-pair comparison after
+  phase of the stream (16 of 90 stills in one run). The 30-pair comparison after
   each still (*Pairing*) then measures the phase again and re-pairs
   (`debug.dxr.leia.scam_still_rephase=repair`, the default: no frame held, the
   eyes end within half a frame, 8.5 ms; `restart` also re-rolls a gap over the
-  threshold, stopping the stream for each try; `off` only logs). Every still's
-  own R-L start of exposure is logged; it was 0.000 ms in all 22 measured.
+  threshold, stopping the stream for each try; `off` only logs).
+- **The still's white balance and exposure do not settle in one frame.** The
+  HAL's AWB starts over at the switch: on one dim, warm-lit scene a still taken
+  that way had R/B 2.77 against 1.78 for a still from a 30 fps stream, and was
+  13 % darker; two pre-roll frames at the still's rate gave 2.18, four 2.13.
+  The still request therefore carries the stream's converged colour gains and
+  transform with AWB off for that one request
+  (`debug.dxr.leia.scam_still_wb=stream`, the default; `auto` leaves it to the
+  HAL): R/B 2.25, the viewfinder's balance. It is still warmer than a 30 fps
+  still and about 8 % darker (ISO 1200 against 1250-1350 at the same 33 ms):
+  the binned stream itself balances warmer than the full-array one, and its
+  exposure is clamped. `debug.dxr.leia.scam_still_preroll=<n>` (default 0)
+  sends n stream-output requests at the still's rate ahead of the JPEG
+  request; it costs about 15 ms a frame and changed neither the eye gap nor
+  the exposure enough to be the default.
 - **Never `TEMPLATE_STILL_CAPTURE` in this session**: at 59 fps it starts a
   multi-frame pipeline that never finishes and takes the camera service down
   for every client until the HAL process is restarted (seen once, from a
   probe; the plug-in uses `TEMPLATE_PREVIEW`).
+
+### A JPEG still's two eyes: checked, and taken again
+
+A JPEG still takes both eyes from **one** request, so no re-pairing can fix
+it. Its two lenses' physical start-of-exposure stamps are read from its own
+capture result before it is reported ready:
+
+- within the lens-phase threshold (3 ms, `debug.dxr.leia.scam_phase_max_ms`):
+  delivered;
+- over it: the capture is restarted (the lens-phase restart: frames held, the
+  lock measured again) and the still is taken again, at most
+  `debug.dxr.leia.scam_still_retries` times (default 2, 0 = never);
+- still over it after the retries: the attempt with the smallest gap is
+  delivered, with one WARN (`STILL n DELIVERED WITH ITS EYES' EXPOSURES x ms
+  APART`).
+
+The gap is a property of the running capture, not of the one request, which is
+why a plain second request is not enough: runs on the tablet saw 47.6 ms on ten
+stills in a row under a 30 fps stream (a state the first still put the sensors
+in), and -12 to -18 ms on every attempt of four stills in a row under the
+59 fps stream while the stream itself was in phase. With the restart, each of
+three such stills came back at 0.000 ms on the first retake.
+
+How often, on the tablet: 7 of 135 first attempts under the 59 fps stream were
+over the threshold (5 before the restart existed, in two sessions; 2 after,
+both 0.000 ms on the retake), and 11 of 34 under a 30 fps stream (10 of them
+in the one session described above). A still that needs a retake takes
+2.9-4.3 s instead of 0.7 s, and the stream stops for the restart.
+
+The still log line carries every attempt's gap, and the still's capture result
+carries both eyes' times whenever they differ.
 
 The fallback rules are the front pair's (`debug.dxr.leia.scam_front_fps`): the
 rate drops to 30 for that open only when the camera rejects the session or the
@@ -883,6 +927,9 @@ On either, the source:
 | `debug.dxr.leia.scam_phase_samples=<n>` | pairs measured per session (default 12) |
 | `debug.dxr.leia.scam_phase_max_ms=<ms>` | accepted lens-phase gap (default 3) |
 | `debug.dxr.leia.scam_rear_fps=auto\|30\|<n>` | the rear pair's capture rate. `auto` (default) = the listed rate of the sensors' binned whole-field mode (the tablet: 59) when that mode is at least the capture size on both lenses, else 30 (the full array). `30` = the full array always, as before this knob existed. JPEG stills are asked at the full array's rate either way. Falls back to 30 for an open by the front pair's rules (*Rear pair: the binned sensor mode*) |
+| `debug.dxr.leia.scam_still_retries=<n>` | a JPEG still whose two eyes' exposures start more than the lens-phase threshold apart is taken again after a restart of the capture, at most n times (default 2, 0 = never); then the best attempt is delivered with a WARN |
+| `debug.dxr.leia.scam_still_wb=stream\|auto` | white balance of a still taken across the sensor mode switch: the stream's converged gains (default), or the HAL's AWB |
+| `debug.dxr.leia.scam_still_preroll=<n>` | stream-output requests at the still's rate ahead of the JPEG request, 0-4 (default 0) |
 | `debug.dxr.leia.scam_still_rephase=repair\|restart\|off` | after a still moved the stream's lens phase: measure it again and re-pair without holding a frame (default), also restart to re-roll a gap over the threshold (frames held), or only log |
 | `debug.dxr.leia.scam_phase_restarts=<n>` | restarts at most (default 4) |
 | `debug.dxr.leia.scam_phase_restart=session\|device` | restart level (default device on the rear pair, session on the front) |
