@@ -204,6 +204,7 @@ cp "$SCRIPT_DIR/scripts/postinstall" "$WORK/scripts/postinstall"
 chmod 0755 "$WORK/scripts/preinstall" "$WORK/scripts/postinstall"
 subst "$SCRIPT_DIR/resources/welcome.html" "$WORK/resources/welcome.html"
 cp "$ROOT/LICENSE" "$WORK/resources/LICENSE.txt"
+cp "$SCRIPT_DIR/resources/background.png" "$SCRIPT_DIR/resources/background-darkAqua.png" "$WORK/resources/"
 subst "$SCRIPT_DIR/Distribution.xml.in" "$WORK/Distribution.xml"
 
 pkgbuild --root "$PAYLOAD" \

@@ -701,8 +701,13 @@ FunctionEnd
 ; Interface Settings
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "${SOURCE_DIR}\assets\displayxr_white.ico"
-!define MUI_UNICON "${SOURCE_DIR}\assets\displayxr_white.ico"
+!define MUI_ICON   "${SOURCE_DIR}\assets\displayxr_white.ico"
+!define MUI_UNICON "${SOURCE_DIR}\assets\displayxr_uninstall.ico"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "${SOURCE_DIR}\assets\nsis_header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP   "${SOURCE_DIR}\assets\nsis_welcome.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${SOURCE_DIR}\assets\nsis_welcome.bmp"
 
 ;--------------------------------
 ; Pages
@@ -808,6 +813,9 @@ Section "Leia SR Plug-in" SecPlugin
 	; it to release the DLL before deleting it.
 	File "${BIN_DIR}\tools\dxr-rm-close.exe"
 
+	; Apps & Features icon: the plug-in DLL carries no icon resource.
+	File "/oname=displayxr-leia-plugin.ico" "${SOURCE_DIR}\assets\displayxr_white.ico"
+
 	; The superseded conversion provider: unregister it (only if the row is
 	; still this installer's) and remove the copy an older release left here.
 	Call ConvLegacyUnregister
@@ -868,7 +876,7 @@ Section "Leia SR Plug-in" SecPlugin
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
 		"InstallLocation" "$INSTDIR"
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
-		"DisplayIcon" "$INSTDIR\DisplayXR-LeiaSR.dll"
+		"DisplayIcon" "$INSTDIR\displayxr-leia-plugin.ico"
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
 		"Publisher" "Leia Inc."
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
@@ -965,6 +973,7 @@ Section "Uninstall"
 		!insertmacro UnDeleteHeld "$INSTDIR\${CONV_DLL}"
 	${EndIf}
 	Delete "$INSTDIR\dxr-rm-close.exe"
+	Delete "$INSTDIR\displayxr-leia-plugin.ico"
 	Delete "$INSTDIR\Uninstall.exe"
 
 	Call un.ConvLegacyDone
