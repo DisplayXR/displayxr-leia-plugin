@@ -2795,6 +2795,18 @@ struct xrt_plugin_stereo_camera
 	const char *retry_trigger{"first open"};
 	const char *retry_trigger_used{"first open"}; //!< the trigger of the attempt in progress
 	std::atomic<bool> first_pair_logged{false};
+	/*
+	 * Hand-off of a published pair. The reader threads pack under pair_mu and
+	 * take it again for the next image at once when images are queued (a
+	 * start's backlog, a busy moment); a std::mutex is not fair, so the
+	 * runtime's thread, woken for the pair, could wait behind several more
+	 * packs (measured 76-98 ms on the rear pair's first pair, half of the
+	 * starts). A reader thread gives it a moment first: pair_unfetched is a
+	 * published pair nobody took yet, consumer_waiting the runtime inside
+	 * wait_frame without one.
+	 */
+	std::atomic<bool> pair_unfetched{false};
+	std::atomic<bool> consumer_waiting{false};
 	std::atomic<bool> first_handoff_logged{false}; //!< the first pair's hand-off to the runtime was logged
 	std::atomic<int64_t> first_pair_ns{0};         //!< CLOCK_MONOTONIC of the first published pair
 	// Still watch: medians before a still, and the window after it.
@@ -3427,6 +3439,7 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		c->drops++; // previous never fetched: latest wins
 	}
 	c->ready = slot;
+	c->pair_unfetched.store(true);
 	c->pairs++;
 	if (!c->first_pair_logged.exchange(true)) {
 		const int64_t t = clock_ns(CLOCK_MONOTONIC);
@@ -3504,6 +3517,13 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 				crop_track_from_eye(vm, scratch.data());
 				push_tracking(c, scratch.data(), kTrackW, ts, true);
 			}
+		}
+		// A pair is out and the runtime is waiting for it: let it take pair_mu
+		// before this thread packs under it again (at most 3 ms).
+		for (int i = 0; i < 30 && c->pair_unfetched.load(std::memory_order_relaxed) &&
+		                c->consumer_waiting.load(std::memory_order_relaxed);
+		     i++) {
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
 		}
 		std::lock_guard<std::mutex> lk(c->pair_mu);
 		// A reader of a session that was just replaced (spec v8 mode switch or
@@ -7091,6 +7111,7 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 		bool gave_up = false;
 		const bool up = supervise(c, now, &gave_up);
 		if (gave_up) {
+			c->consumer_waiting.store(false);
 			return XRT_PLUGIN_STEREO_CAMERA_WAIT_ERROR; // supervise logged why, once
 		}
 		{
@@ -7101,6 +7122,8 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 				}
 				c->held = c->ready;
 				c->ready = -1;
+				c->pair_unfetched.store(false);
+				c->consumer_waiting.store(false);
 				const sbs_buf &b = c->bufs[c->held];
 				if (!c->first_handoff_logged.exchange(true)) {
 					const int64_t t = clock_ns(CLOCK_MONOTONIC);
@@ -7126,12 +7149,14 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 				return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
 			}
 			if (now >= deadline) {
+				c->consumer_waiting.store(false);
 				return up ? XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT : XRT_PLUGIN_STEREO_CAMERA_WAIT_SUSPENDED;
 			}
 			if (c->gate.hold_start_ns != 0) {
 				continue; // holding for camera access: the ask (kAccessWaitMs) paces this loop
 			}
 			const int64_t step = std::min<int64_t>(deadline - now, 100 * kNsPerMs);
+			c->consumer_waiting.store(true);
 			c->cv.wait_for(lk, std::chrono::nanoseconds(step));
 		}
 	}
