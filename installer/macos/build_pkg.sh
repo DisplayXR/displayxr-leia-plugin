@@ -167,7 +167,7 @@ cat >"$P_PREFIX/DisplayProcessors/050-leia-sr.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "leia-sr",
-        "display_name": "DisplayXR Leia SR (macOS)",
+        "display_name": "DXR Leia SR Plug-in (macOS)",
         "vendor":       "Leia Inc.",
         "version":      "$VERSION",
         "binary_path":  "$INSTALL_PREFIX/lib/displayxr/plugins/DisplayXR-LeiaSR.dylib",

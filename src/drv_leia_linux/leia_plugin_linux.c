@@ -677,9 +677,9 @@ static struct xrt_plugin_iface g_leia_lnx_iface = {
 
     .id = "leia-sr",
 #ifdef DXR_LEIA_WEAVER_SDK
-    .display_name = "DisplayXR Leia SR (Linux)",
+    .display_name = "DXR Leia SR Plug-in (Linux)",
 #else
-    .display_name = "DisplayXR Leia SR (Linux, stub weaver)",
+    .display_name = "DXR Leia SR Plug-in (Linux, stub weaver)",
 #endif
     .vendor = "Leia Inc.",
     .version = DXR_PLUGIN_GIT_DESC,

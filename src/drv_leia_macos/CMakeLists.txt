@@ -111,7 +111,7 @@ file(GENERATE
     \"file_format_version\": \"1.0\",
     \"plugin\": {
         \"id\":           \"leia-sr\",
-        \"display_name\": \"DisplayXR Leia SR (macOS)\",
+        \"display_name\": \"DXR Leia SR Plug-in (macOS)\",
         \"vendor\":       \"Leia Inc.\",
         \"version\":      \"${DXR_PLUGIN_GIT_DESC}\",
         \"binary_path\":  \"$<TARGET_FILE:DisplayXR-LeiaSR>\",

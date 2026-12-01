@@ -365,7 +365,7 @@ static struct xrt_plugin_iface g_leia_android_iface = {
     .reserved_0 = 0,
 
     .id = "leia-cnsdk",
-    .display_name = "DisplayXR Leia CNSDK (Android)",
+    .display_name = "DXR Leia CNSDK Plug-in (Android)",
     .vendor = "Leia Inc.",
     .version = DXR_PLUGIN_GIT_DESC,
 

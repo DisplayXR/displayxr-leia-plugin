@@ -10,7 +10,7 @@
   no LeiaSR platform all install.
 -->
 <installer-gui-script minSpecVersion="2">
-    <title>DisplayXR Leia SR Plug-in @VERSION@</title>
+    <title>DXR Leia SR Plug-in @VERSION@</title>
     <organization>com.displayxr</organization>
     <os-version min="@MIN_MACOS@"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
@@ -39,7 +39,7 @@ function dxr_runtime_floor_ok() {
     <choices-outline>
         <line choice="leia_sr_plugin"/>
     </choices-outline>
-    <choice id="leia_sr_plugin" visible="true" title="DisplayXR Leia SR Plug-in"
+    <choice id="leia_sr_plugin" visible="true" title="DXR Leia SR Plug-in"
         description="Leia SR display processor (Metal weaver) for the DisplayXR runtime.">
         <pkg-ref id="com.displayxr.leia-sr-plugin"/>
     </choice>
