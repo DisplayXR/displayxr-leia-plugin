@@ -304,6 +304,35 @@ leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
 bool
 leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float out_right[3]);
 
+//! What @ref leia_cnsdk_get_viewer returned.
+enum leia_cnsdk_viewer
+{
+	LEIA_CNSDK_VIEWER_NONE = 0, //!< Nobody: nothing was written.
+	LEIA_CNSDK_VIEWER_EYES = 1, //!< out_left / out_right hold the eye pair.
+	LEIA_CNSDK_VIEWER_FACE = 2, //!< out_face holds the face point.
+};
+
+/*!
+ * The display processor's viewer query: @ref leia_cnsdk_get_primary_eyes when
+ * @p want_eyes, else or failing that @ref leia_cnsdk_get_primary_face, same
+ * frames and units.
+ *
+ * With nobody at the panel the answer "nobody" is held for about one tracker
+ * frame (LEIA_NOFACE_HOLD_NS): the queries made in that time do not ask the
+ * core. A viewer is never held, every query that finds one asks the core
+ * again. `debug.dxr.leia.noface_cache=0` (read once, at the calibration knob
+ * load) turns the hold off and restores the previous order of the core's face
+ * getters. Callable from any thread.
+ *
+ * @param      want_eyes  Try the eye pair first (@ref leia_cnsdk_use_lookaround_eyes).
+ * @param[out] out_left   Left-eye xyz, written on LEIA_CNSDK_VIEWER_EYES.
+ * @param[out] out_right  Right-eye xyz, written on LEIA_CNSDK_VIEWER_EYES.
+ * @param[out] out_face   Face xyz, written on LEIA_CNSDK_VIEWER_FACE.
+ */
+enum leia_cnsdk_viewer
+leia_cnsdk_get_viewer(
+    struct leia_cnsdk *cnsdk, bool want_eyes, float out_left[3], float out_right[3], float out_face[3]);
+
 /*!
  * Kill switch for @ref leia_cnsdk_get_primary_eyes, read from
  * `debug.dxr.leia.lookaround_eyes` (default ON) and cached.
@@ -588,9 +617,11 @@ void
 leia_cnsdk_ext_tracking_end(void);
 
 /*!
- * Cumulative face polls of this process (leia_cnsdk_get_primary_face calls
- * that reached the core) and how many of them got a face from the core
- * (predicted or not). For the tracking feed's rate report.
+ * Cumulative viewer polls of this process (viewer queries that asked the core
+ * for eyes, a face, or both) and how many of them the core answered with eyes
+ * or a face. A query answered in the no-viewer hold of
+ * @ref leia_cnsdk_get_viewer did not ask the core and is not counted. For the
+ * tracking feed's rate report.
  */
 void
 leia_cnsdk_face_poll_counters(uint64_t *out_polls, uint64_t *out_faces);

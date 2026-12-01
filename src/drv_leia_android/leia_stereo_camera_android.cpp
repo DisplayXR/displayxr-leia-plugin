@@ -3977,7 +3977,7 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 		if (leia_tfs_report_due(&stats, clock_ns(CLOCK_MONOTONIC), c->trk_in.load(), faces, polls, &r)) {
 			SCAM_LOG_W("leia stereo camera (android): tracking feed %.1f captured/s -> %.1f fed/s to the sink "
 			           "(call avg %.1f ms max %.0f ms, longest gap %.0f ms, %llu engine stall(s) >= 400 ms), "
-			           "faces %.1f/s of %.1f polls/s, lens %s",
+			           "viewer %.1f/s of %.1f core polls/s (no-viewer hold not counted), lens %s",
 			           r.captured_per_s, r.fed_per_s, r.avg_call_ms, r.max_call_ms, r.max_gap_ms,
 			           (unsigned long long)r.stalls, r.faces_per_s, r.polls_per_s, c->trk_lens);
 			// When the fed frame is, against its sensor stamp, and what stamp the

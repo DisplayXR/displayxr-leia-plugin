@@ -436,6 +436,15 @@ add_executable(test_track_stamp_policy
 target_include_directories(test_track_stamp_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_track_stamp_policy COMMAND test_track_stamp_policy)
 
+# --- Host unit test: Android viewer query, the "nobody is there" hold ---
+# Only the negative answer is held, for one tracker frame, and a query
+# answered in the hold never extends it.
+add_executable(test_noface_hold
+    ../drv_leia_android/tests/test_noface_hold.c
+    ../drv_leia_android/leia_noface_hold.c)
+target_include_directories(test_noface_hold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_noface_hold COMMAND test_noface_hold)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness
