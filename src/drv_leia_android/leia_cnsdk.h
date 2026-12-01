@@ -565,9 +565,11 @@ leia_cnsdk_ext_tracking_begin(const struct leia_cnsdk_ext_intrinsics *intr);
  * Push one Y8 frame (tight stride = @p width) to every in-app core.
  * @p ts_boottime_ns is the sensor timestamp (CLOCK_BOOTTIME, the clock CNSDK's
  * "system" timestamps use). Runs detection on the caller's thread: call it
- * from a dedicated thread, never a camera callback.
+ * from a dedicated thread, never a camera callback. Returns how many sinks the
+ * frame was handed to (0 = no in-app core, or none of their sinks is active):
+ * the sink calls themselves return nothing, so this is all the caller can know.
  */
-void
+uint32_t
 leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, int64_t ts_boottime_ns);
 
 /*!
@@ -598,7 +600,7 @@ leia_cnsdk_ext_tracking_timed_available(void);
  * (@p timing may be NULL). @p ts_boottime_ns is then the stamp exactly as the
  * HAL gave it (start of exposure of the first row).
  */
-void
+uint32_t
 leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
                                    int32_t width,
                                    int32_t height,
