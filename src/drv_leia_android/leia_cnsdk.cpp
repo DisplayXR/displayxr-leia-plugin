@@ -2172,7 +2172,7 @@ leia_cnsdk_ensure_interlacer(struct leia_cnsdk *cnsdk,
 	    &leia_interlacer_vulkan_initialize_with_queue != nullptr) {
 		cnsdk->interlacer = leia_interlacer_vulkan_initialize_with_queue(
 		    cnsdk->core, ic, device, physDev, queue, queue_family,
-		    targetFmt, VK_FORMAT_D32_SFLOAT, 3);
+		    targetFmt, VK_FORMAT_D32_SFLOAT, LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT);
 		queue_path = cnsdk->interlacer != NULL
 		                 ? "runtime weave queue (initialize_with_queue)"
 		                 : "legacy (initialize_with_queue returned NULL: core < 0.10.77)";
@@ -2182,7 +2182,7 @@ leia_cnsdk_ensure_interlacer(struct leia_cnsdk *cnsdk,
 	if (cnsdk->interlacer == NULL) {
 		cnsdk->interlacer = leia_interlacer_vulkan_initialize(
 		    cnsdk->core, ic, device, physDev,
-		    targetFmt, VK_FORMAT_D32_SFLOAT, 3);
+		    targetFmt, VK_FORMAT_D32_SFLOAT, LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT);
 	}
 	leia_interlacer_init_configuration_free(ic);
 	if (cnsdk->interlacer != NULL) {
@@ -3476,7 +3476,8 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
                  uint32_t vp_w,
                  uint32_t vp_h,
                  VkSemaphore wait_sem,
-                 VkSemaphore signal_sem)
+                 VkSemaphore signal_sem,
+                 uint32_t frame_slot)
 {
 	(void)device; (void)physDev; (void)targetFmt;
 
@@ -3784,9 +3785,17 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
 	//
 	// Both are optional: NULL keeps the pre-L11 "caller already synchronised"
 	// behaviour, which is what the fallback paths still use.
+	//
+	// currentFrame = the caller's in-flight slot (runtime#2905). CNSDK waits for
+	// that slot's previous weave before rewriting the slot's uniforms, descriptor
+	// set and command buffer; a constant 0 made every weave wait for the one
+	// before it, one weave in flight however deep the caller's ring was.
+	if (frame_slot >= LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT) {
+		frame_slot = 0;
+	}
 	leia_interlacer_vulkan_do_post_process(
 	    cnsdk->interlacer, w, h, false, fb, targetImage, NULL,
-	    wait_sem, signal_sem, 0);
+	    wait_sem, signal_sem, (int32_t)frame_slot);
 
 	/*
 	 * #1394 — read CNSDK's verdict for THIS frame, right here.
