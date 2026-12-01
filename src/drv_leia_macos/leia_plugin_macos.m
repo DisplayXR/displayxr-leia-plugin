@@ -414,7 +414,7 @@ static struct xrt_plugin_iface g_leia_mac_iface = {
     .reserved_0 = 0,
 
     .id = "leia-sr",
-    .display_name = "DisplayXR Leia SR (macOS)",
+    .display_name = "DXR Leia SR Plug-in (macOS)",
     .vendor = "Leia Inc.",
     .version = DXR_PLUGIN_GIT_DESC,
 

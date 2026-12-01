@@ -92,7 +92,7 @@
 ;--------------------------------
 ; General Attributes
 
-Name "DisplayXR Leia SR Plug-in ${VERSION}"
+Name "DXR Leia SR Plug-in ${VERSION}"
 !ifdef INNER
 	; Throwaway inner installer: only emits the uninstaller to %TEMP%.
 	OutFile "$%TEMP%\DisplayXRLeiaSR_inner.exe"
@@ -843,7 +843,7 @@ Section "Leia SR Plug-in" SecPlugin
 	WriteRegStr   HKLM "Software\DisplayXR\DisplayProcessors\leia-sr" \
 		"Binary"          "$INSTDIR\DisplayXR-LeiaSR.dll"
 	WriteRegStr   HKLM "Software\DisplayXR\DisplayProcessors\leia-sr" \
-		"DisplayName"     "DisplayXR Leia SR"
+		"DisplayName"     "DXR Leia SR Plug-in"
 	WriteRegStr   HKLM "Software\DisplayXR\DisplayProcessors\leia-sr" \
 		"Vendor"          "Leia Inc."
 	WriteRegStr   HKLM "Software\DisplayXR\DisplayProcessors\leia-sr" \
@@ -868,7 +868,7 @@ Section "Leia SR Plug-in" SecPlugin
 
 	; Add to Add/Remove Programs.
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
-		"DisplayName" "DisplayXR Leia SR Plug-in"
+		"DisplayName" "DXR Leia SR Plug-in"
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
 		"UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
 	WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DisplayXRLeiaSR" \
@@ -1005,7 +1005,7 @@ FunctionEnd
 ; Section Descriptions
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-	!insertmacro MUI_DESCRIPTION_TEXT ${SecPlugin} "DisplayXR Leia SR display-processor plug-in (required)"
+	!insertmacro MUI_DESCRIPTION_TEXT ${SecPlugin} "DXR Leia SR Plug-in: the Leia SR display processor (required)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ;--------------------------------
@@ -1021,7 +1021,7 @@ Function .onInit
 	Quit
 !endif
 	${IfNot} ${RunningX64}
-		!insertmacro AbortWithReason 3 "DisplayXR Leia SR Plug-in requires 64-bit Windows."
+		!insertmacro AbortWithReason 3 "DXR Leia SR Plug-in requires 64-bit Windows."
 	${EndIf}
 
 	; -----------------------------------------------------------------
@@ -1079,9 +1079,9 @@ FunctionEnd
 ; Version Information
 
 VIProductVersion "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}.0"
-VIAddVersionKey "ProductName" "DisplayXR Leia SR Plug-in"
+VIAddVersionKey "ProductName" "DXR Leia SR Plug-in"
 VIAddVersionKey "CompanyName" "Leia Inc."
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Leia Inc."
-VIAddVersionKey "FileDescription" "DisplayXR Leia SR Display Processor Plug-in Installer"
+VIAddVersionKey "FileDescription" "DXR Leia SR Plug-in Installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"

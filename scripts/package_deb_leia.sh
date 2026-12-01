@@ -245,7 +245,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/050-leia-sr.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "leia-sr",
-        "display_name": "DisplayXR Leia SR$STUB_SUFFIX",
+        "display_name": "DXR Leia SR Plug-in$STUB_SUFFIX",
         "vendor":       "Leia Inc.",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-LeiaSR.so",
@@ -387,7 +387,7 @@ Recommends: $RECOMMENDS
 Installed-Size: $INSTALLED_KB
 Maintainer: Leia Inc / The DisplayXR Project <noreply@displayxr.dev>
 Homepage: https://github.com/DisplayXR/displayxr-leia-plugin
-Description: DisplayXR Leia SR display processor (Linux plug-in)
+Description: DXR Leia SR Plug-in - Leia SR display processor for Linux
  The Leia SR display-processor plug-in for the DisplayXR OpenXR runtime. Drops
  into the runtime's built-in plug-in dir (/usr/lib/displayxr/plugins) with a
  vendor probe_order (50), so it claims the display ahead of the built-in

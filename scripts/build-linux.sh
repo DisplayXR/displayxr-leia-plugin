@@ -116,7 +116,7 @@ cat >"$PLUGIN_DIR/050-leia-sr.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "leia-sr",
-        "display_name": "DisplayXR Leia SR (Linux, stub weaver)",
+        "display_name": "DXR Leia SR Plug-in (Linux, stub weaver)",
         "vendor":       "Leia Inc.",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-LeiaSR.so",

@@ -1165,7 +1165,7 @@ static struct xrt_plugin_iface g_leia_iface = {
     .reserved_0 = 0,
 
     .id = LEIA_PLUGIN_ID,
-    .display_name = "DisplayXR Leia SR",
+    .display_name = "DXR Leia SR Plug-in",
     .vendor = "Leia Inc.",
     .version = DXR_PLUGIN_GIT_DESC,
 

@@ -325,7 +325,7 @@ jobs:
               "file_format_version": "1.0",
               "plugin": {
                   "id":           "leia-sr",
-                  "display_name": "DisplayXR Leia SR (Linux, stub weaver)",
+                  "display_name": "DXR Leia SR Plug-in (Linux, stub weaver)",
                   "vendor":       "Leia Inc.",
                   "version":      "ci",
                   "binary_path":  "$PWD/build/_plugins/DisplayXR-LeiaSR.so",
