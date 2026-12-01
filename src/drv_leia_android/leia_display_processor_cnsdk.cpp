@@ -3285,12 +3285,24 @@ get_predicted_eye_positions_ipd(struct xrt_display_processor *xdp,
 	float r[3] = {0, 0, 0};
 	float fx = 0.0f, fy = 0.0f, fz = kEyeViewerDistM;
 
+	// One query for the pair, else the face point. It holds a "nobody" answer
+	// for about one tracker frame, so the several calls the runtime makes per
+	// woven frame do not each walk the core's getters for nothing
+	// (leia_cnsdk_get_viewer; a viewer is never held).
 	if (impl->cnsdk != nullptr && leia_cnsdk_ensure_face_tracking_started(impl->cnsdk)) {
-		if (leia_cnsdk_use_lookaround_eyes() && leia_cnsdk_get_primary_eyes(impl->cnsdk, l, r)) {
+		float face[3] = {fx, fy, fz};
+		switch (leia_cnsdk_get_viewer(impl->cnsdk, leia_cnsdk_use_lookaround_eyes(), l, r, face)) {
+		case LEIA_CNSDK_VIEWER_EYES:
 			have_pair = true;
 			tracked = true;
-		} else if (leia_cnsdk_get_primary_face(impl->cnsdk, &fx, &fy, &fz)) {
+			break;
+		case LEIA_CNSDK_VIEWER_FACE:
+			fx = face[0];
+			fy = face[1];
+			fz = face[2];
 			tracked = true;
+			break;
+		default: break;
 		}
 	}
 

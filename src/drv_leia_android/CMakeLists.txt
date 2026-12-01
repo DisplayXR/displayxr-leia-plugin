@@ -120,6 +120,10 @@ set(DRV_LEIA_ANDROID_SOURCES
     # (tests/test_track_stamp_policy.c, Linux CI).
     leia_track_stamp_policy.c
     leia_track_stamp_policy.h
+    # How long the viewer query reuses a "nobody is there" answer. Pure C,
+    # host-tested (tests/test_noface_hold.c, Linux CI).
+    leia_noface_hold.c
+    leia_noface_hold.h
     # Recorder of the fed tracking frames, in CNSDK's camera-trace formats (the
     # mirror latency rig's input for a take whose camera is the front pair).
     leia_stereo_camera_android_rec.cpp

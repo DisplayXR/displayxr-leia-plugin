@@ -9,6 +9,7 @@
  */
 
 #include "leia_cnsdk.h"
+#include "leia_noface_hold.h"
 #include "leia_stereo_camera_android.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_user_calib.h"
@@ -439,6 +440,11 @@ struct leia_cnsdk
 	float eyes_held_r[3]{0, 0, 0};
 	int64_t eyes_held_ns{0};
 
+	// End of the "nobody is there" hold of leia_cnsdk_get_viewer (monotonic ns,
+	// 0 = none; leia_noface_hold.h). Atomic: the query comes from whichever
+	// thread serves the runtime's eye-position call.
+	std::atomic<int64_t> noface_until_ns{0};
+
 	// Cached display metrics. Populated by the worker thread alongside
 	// the camera-center snapshot; the atomic flag gives the render
 	// thread happens-before visibility on the float/int writes. Once
@@ -532,6 +538,12 @@ struct calibration_knobs {
 	// (LeiaInc/CNSDK#709). Read once per satellite process, so setting it
 	// between two app launches gives the two clients different values.
 	bool capture_lux;
+	// debug.dxr.leia.noface_cache   default 1. The viewer query
+	// (leia_cnsdk_get_viewer) holds a "nobody is there" answer for
+	// LEIA_NOFACE_HOLD_NS and asks the core for the non-predicted face first.
+	// 0 = the previous behaviour: every query asks the core, predicted face
+	// first and both face getters every time.
+	bool noface_cache;
 };
 
 static struct calibration_knobs g_calib = {};
@@ -642,11 +654,20 @@ ensure_calibration_loaded(void)
 	g_calib.face_flip_z   = get_prop_bool("debug.dxr.leia.face_flip_z",   false);
 	g_calib.face_swap_xy  = get_prop_bool("debug.dxr.leia.face_swap_xy",  false);
 	g_calib.capture_lux   = get_prop_bool("debug.dxr.leia.capture_lux",   false);
+	g_calib.noface_cache  = get_prop_bool("debug.dxr.leia.noface_cache",  true);
 	g_calib_loaded.store(true, std::memory_order_release);
 	U_LOG_W("HW_DBG_CNSDK calibration: flip_uv=%d face_flip_xyz=%d%d%d face_swap_xy=%d capture_lux=%d",
 	        (int)g_calib.flip_uv,
 	        (int)g_calib.face_flip_x, (int)g_calib.face_flip_y, (int)g_calib.face_flip_z,
 	        (int)g_calib.face_swap_xy, (int)g_calib.capture_lux);
+	if (g_calib.noface_cache) {
+		U_LOG_W("HW_FACE: viewer query holds a no-viewer answer for %lld ms and asks the core for the "
+		        "non-predicted face first (debug.dxr.leia.noface_cache=0 restores a core poll on every query)",
+		        (long long)(LEIA_NOFACE_HOLD_NS / 1000000));
+	} else {
+		U_LOG_W("HW_FACE: viewer query asks the core every time, predicted face first "
+		        "(debug.dxr.leia.noface_cache=0; no no-viewer hold)");
+	}
 }
 
 extern "C" void
@@ -2810,9 +2831,19 @@ check_orientation_tripwire(struct leia_cnsdk *cnsdk)
 }
 #endif // XRT_OS_ANDROID
 
-// leia_cnsdk_face_poll_counters: every poll that reached the core, and the
-// ones that came back with a face.
+// leia_cnsdk_face_poll_counters: every viewer query that asked the core (its
+// eye getters, its face getters, or both), and the ones the core answered
+// with eyes or a face. A query answered in the no-viewer hold is not a poll.
 static std::atomic<uint64_t> g_face_polls{0}, g_face_hits{0};
+
+static void
+count_core_poll(bool core_hit)
+{
+	g_face_polls.fetch_add(1, std::memory_order_relaxed);
+	if (core_hit) {
+		g_face_hits.fetch_add(1, std::memory_order_relaxed);
+	}
+}
 
 extern "C" void
 leia_cnsdk_face_poll_counters(uint64_t *out_polls, uint64_t *out_faces)
@@ -2825,12 +2856,25 @@ leia_cnsdk_face_poll_counters(uint64_t *out_polls, uint64_t *out_faces)
 	}
 }
 
-extern "C" bool
-leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
-                            float *out_x,
-                            float *out_y,
-                            float *out_z)
+/*
+ * The face point (leia_cnsdk_get_primary_face).
+ *
+ * ask_core = false skips the core's getters (the query is being answered in
+ * the no-viewer hold); the frame listener's latch is still read and still
+ * expired, it costs no core call. pred_first = the previous order: both the
+ * predicted and the non-predicted getter, every time. *out_core_hit = a core
+ * getter returned a face.
+ */
+static bool
+primary_face_impl(struct leia_cnsdk *cnsdk,
+                  float *out_x,
+                  float *out_y,
+                  float *out_z,
+                  bool ask_core,
+                  bool pred_first,
+                  bool *out_core_hit)
 {
+	*out_core_hit = false;
 	if (cnsdk == NULL || cnsdk->core == NULL ||
 	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
 		return false;
@@ -2843,8 +2887,11 @@ leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
 	// U_LOG_W (WARN) on purpose — aux INFO is dropped from the Android hot path.
 #ifdef XRT_OS_ANDROID
 	// #1079 tripwire: a wrong core orientation is THE reason face detection dies
-	// in a floating window, so check it right where we read the face.
-	check_orientation_tripwire(cnsdk);
+	// in a floating window, so check it right where we read the face. It asks
+	// the core too, so not in the no-viewer hold.
+	if (ask_core) {
+		check_orientation_tripwire(cnsdk);
+	}
 #endif
 
 	bool lst_ok = cnsdk->listener_face_valid.load(std::memory_order_acquire);
@@ -2893,18 +2940,35 @@ leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
 	float np_pos[3] = {0, 0, 0};
 	struct leia_float_slice pred_slice = {pred_pos, 3};
 	struct leia_float_slice np_slice = {np_pos, 3};
-	const bool pred_ok = leia_core_get_primary_face(cnsdk->core, pred_slice);
-	const bool np_ok = leia_core_get_non_predicted_primary_face(cnsdk->core, np_slice);
-	g_face_polls.fetch_add(1, std::memory_order_relaxed);
-	if (pred_ok || np_ok) {
-		g_face_hits.fetch_add(1, std::memory_order_relaxed);
+	// The non-predicted face is the one served (see "Source preference"
+	// below); the predicted one is only its stand-in when it is empty. So ask
+	// for the non-predicted face first and for the predicted one only then:
+	// one core call instead of two whenever a face is there. pred_first keeps
+	// the previous two calls (debug.dxr.leia.noface_cache=0).
+	bool pred_ok = false;
+	bool np_ok = false;
+	bool pred_asked = false;
+	if (ask_core) {
+		if (pred_first) {
+			pred_ok = leia_core_get_primary_face(cnsdk->core, pred_slice);
+			pred_asked = true;
+			np_ok = leia_core_get_non_predicted_primary_face(cnsdk->core, np_slice);
+		} else {
+			np_ok = leia_core_get_non_predicted_primary_face(cnsdk->core, np_slice);
+			if (!np_ok) {
+				pred_ok = leia_core_get_primary_face(cnsdk->core, pred_slice);
+				pred_asked = true;
+			}
+		}
 	}
+	*out_core_hit = pred_ok || np_ok;
 
+	// pred=-1: the predicted face was not asked for (the non-predicted one answered).
 	static int dbg = 0;
-	if ((dbg++ % 60) == 0) {
+	if (ask_core && (dbg++ % 60) == 0) {
 		U_LOG_W("HW_FACE: listener=%d(%.0f,%.0f,%.0f) pred=%d(%.0f,%.0f,%.0f) nonpred=%d(%.0f,%.0f,%.0f)",
 		        (int)lst_ok, lst_pos[0], lst_pos[1], lst_pos[2],
-		        (int)pred_ok, pred_pos[0], pred_pos[1], pred_pos[2],
+		        pred_asked ? (int)pred_ok : -1, pred_pos[0], pred_pos[1], pred_pos[2],
 		        (int)np_ok, np_pos[0], np_pos[1], np_pos[2]);
 	}
 
@@ -3001,6 +3065,23 @@ leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
 	return true;
 }
 
+extern "C" bool
+leia_cnsdk_get_primary_face(struct leia_cnsdk *cnsdk,
+                            float *out_x,
+                            float *out_y,
+                            float *out_z)
+{
+	if (cnsdk == NULL || cnsdk->core == NULL ||
+	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
+		return false;
+	}
+	ensure_calibration_loaded();
+	bool core_hit = false;
+	const bool ok = primary_face_impl(cnsdk, out_x, out_y, out_z, true, !g_calib.noface_cache, &core_hit);
+	count_core_poll(core_hit);
+	return ok;
+}
+
 /*
  * #ROLL: per-EYE readout.
  *
@@ -3057,9 +3138,19 @@ leia_cnsdk_use_lookaround_eyes(void)
 	return v != 0;
 }
 
-extern "C" bool
-leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float out_right[3])
+/*
+ * The eye pair (leia_cnsdk_get_primary_eyes).
+ *
+ * ask_core = false skips tiers 1 + 2 (the query is being answered in the
+ * no-viewer hold); for everything below them that is the same as the core
+ * returning no pair. *out_core_hit = a core getter returned a pair, whether or
+ * not the unit / separation gates then served it.
+ */
+static bool
+primary_eyes_impl(
+    struct leia_cnsdk *cnsdk, float out_left[3], float out_right[3], bool ask_core, bool *out_core_hit)
 {
+	*out_core_hit = false;
 	if (cnsdk == NULL || cnsdk->core == NULL || out_left == NULL || out_right == NULL ||
 	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
 		return false;
@@ -3078,11 +3169,14 @@ leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float o
 	// --- 1 + 2: the experimental core accessors --------------------------------
 	struct leia_float_slice ls = {l, 3};
 	struct leia_float_slice rs = {r, 3};
-	if (cnsdk->fn_lookaround_eyes != nullptr && cnsdk->fn_lookaround_eyes(cnsdk->core, ls, rs)) {
+	if (!ask_core) {
+		// No-viewer hold: no core call. Same as "no pair" for what follows.
+	} else if (cnsdk->fn_lookaround_eyes != nullptr && cnsdk->fn_lookaround_eyes(cnsdk->core, ls, rs)) {
 		src = "lookaround";
 	} else if (cnsdk->fn_nonpred_eyes != nullptr && cnsdk->fn_nonpred_eyes(cnsdk->core, ls, rs)) {
 		src = "non_predicted";
 	}
+	*out_core_hit = src != NULL;
 
 	// Unit auto-detect. core.h documents neither mm nor metres for these two,
 	// and guessing wrong is a 1000x IPD error — instantly visible but easy to
@@ -3288,6 +3382,84 @@ leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float o
 		        atan2f(dy, dx) * 57.2958f);
 	}
 	return true;
+}
+
+extern "C" bool
+leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float out_right[3])
+{
+	if (cnsdk == NULL || cnsdk->core == NULL || out_left == NULL || out_right == NULL ||
+	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
+		return false;
+	}
+	bool core_hit = false;
+	const bool ok = primary_eyes_impl(cnsdk, out_left, out_right, true, &core_hit);
+	count_core_poll(core_hit);
+	return ok;
+}
+
+/*
+ * The display processor's viewer query: the eye pair, else the face point,
+ * with the no-viewer hold (leia_noface_hold.h) in front of the core.
+ *
+ * With nobody at the panel one query used to cost four core calls that all
+ * come back empty (look-around eyes, non-predicted eyes, predicted face,
+ * non-predicted face), and the runtime asks several times per woven frame.
+ * A query that asked the core, got nothing from any getter and had no other
+ * source either now starts a hold of LEIA_NOFACE_HOLD_NS; until it ends the
+ * queries skip the core. They still read the frame listener's latch and the
+ * held pair (no core call), so nothing but the core's own getters is delayed.
+ *
+ * Never held: a viewer. With a face the core computes the eyes at call time,
+ * so every query that finds one asks again. Not started either when a core
+ * getter returned a pair that was then refused (unit not settled, transient
+ * separation): the unit latch needs those samples at the rate they come.
+ *
+ * What the hold leaves as it was:
+ *  - the unit latch (eyes_unit_*) counts samples the core RETURNED. A query in
+ *    the hold is, for the latch, a query where the core returned no pair:
+ *    it neither resets nor advances the run, exactly as before;
+ *  - the 100 ms holdover (eyes_held_*) is written only by a good core pair.
+ *    The hold starts only from a query that the holdover did NOT answer, so
+ *    the held pair is already older than 100 ms (or was never there) when a
+ *    hold begins: tracking is declared lost by the same query as before;
+ *  - regained tracking is seen by the first query after the hold ends, at
+ *    most LEIA_NOFACE_HOLD_NS later than before;
+ *  - the weave's own eye read inside the interlacer is not this function.
+ */
+extern "C" enum leia_cnsdk_viewer
+leia_cnsdk_get_viewer(
+    struct leia_cnsdk *cnsdk, bool want_eyes, float out_left[3], float out_right[3], float out_face[3])
+{
+	if (cnsdk == NULL || cnsdk->core == NULL || out_left == NULL || out_right == NULL || out_face == NULL ||
+	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
+		return LEIA_CNSDK_VIEWER_NONE;
+	}
+	ensure_calibration_loaded();
+	const bool hold_on = g_calib.noface_cache;
+	const int64_t hold_ns = hold_on ? LEIA_NOFACE_HOLD_NS : 0;
+	const int64_t until_ns = cnsdk->noface_until_ns.load(std::memory_order_relaxed);
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	const bool ask_core = !leia_noface_hold_active(until_ns, now_ns, hold_ns);
+
+	bool eyes_hit = false;
+	bool face_hit = false;
+	enum leia_cnsdk_viewer got = LEIA_CNSDK_VIEWER_NONE;
+	if (want_eyes && primary_eyes_impl(cnsdk, out_left, out_right, ask_core, &eyes_hit)) {
+		got = LEIA_CNSDK_VIEWER_EYES;
+	} else if (primary_face_impl(cnsdk, &out_face[0], &out_face[1], &out_face[2], ask_core, !hold_on,
+	                             &face_hit)) {
+		got = LEIA_CNSDK_VIEWER_FACE;
+	}
+
+	if (ask_core) {
+		count_core_poll(eyes_hit || face_hit);
+	}
+	const int64_t next_ns = leia_noface_hold_next(until_ns, now_ns, ask_core, !(eyes_hit || face_hit),
+	                                              got != LEIA_CNSDK_VIEWER_NONE, hold_ns);
+	if (next_ns != until_ns) {
+		cnsdk->noface_until_ns.store(next_ns, std::memory_order_relaxed);
+	}
+	return got;
 }
 
 // Live 2D/3D A-B toggle: `adb shell setprop debug.dxr.leia.backlight 0|1`.
