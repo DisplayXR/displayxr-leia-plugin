@@ -2595,10 +2595,10 @@ ext_intrinsics_for_core(struct leia_cnsdk *c,
 	return cfg;
 }
 
-extern "C" void
+extern "C" uint32_t
 leia_cnsdk_ext_tracking_feed(const uint8_t *y, int32_t width, int32_t height, int64_t ts_boottime_ns)
 {
-	leia_cnsdk_ext_tracking_feed_timed(y, width, height, ts_boottime_ns, nullptr);
+	return leia_cnsdk_ext_tracking_feed_timed(y, width, height, ts_boottime_ns, nullptr);
 }
 
 extern "C" bool
@@ -2618,7 +2618,7 @@ leia_cnsdk_ext_tracking_timed_available(void)
 	return any;
 }
 
-extern "C" void
+extern "C" uint32_t
 leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
                                    int32_t width,
                                    int32_t height,
@@ -2626,7 +2626,7 @@ leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
                                    const struct leia_cnsdk_ext_capture_timing *timing)
 {
 	if (y == nullptr || width <= 0 || height <= 0) {
-		return;
+		return 0;
 	}
 	// Snapshot the sinks (retained), then feed without any lock: detection
 	// runs inside on_image and can take hundreds of ms.
@@ -2662,8 +2662,10 @@ leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
 	struct leia_timestamp ts = {};
 	ts.ms = (double)ts_boottime_ns / 1e6;
 	ts.space = LEIA_TIMESTAMP_SPACE_SYSTEM;
+	uint32_t handed = 0;
 	for (const fed &f : sinks) {
 		if (leia_shared_camera_sink_is_active(f.sink)) {
+			handed++;
 			if (f.push_intr) {
 				leia_shared_camera_sink_on_intrinsics_change(f.sink, &f.ci);
 			}
@@ -2683,6 +2685,7 @@ leia_cnsdk_ext_tracking_feed_timed(const uint8_t *y,
 		}
 		leia_shared_camera_sink_release(f.sink);
 	}
+	return handed;
 }
 
 extern "C" bool

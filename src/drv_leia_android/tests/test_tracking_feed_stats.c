@@ -109,6 +109,45 @@ test_uninitialised_starts_window(void)
 	CHECK(s.window_ns == 7 * MS && s.captured_at == 100 && s.faces_at == 5 && s.polls_at == 9);
 }
 
+static void
+test_age_at_handover(void)
+{
+	// 100 frames: 90 are 50 ms old with their own stamp, 8 are 95 ms old with
+	// an estimate, 2 are taken by no sink; one stamp repeats.
+	struct leia_tfs s;
+	struct leia_tfs_report r;
+	const int64_t t0 = 1000 * MS;
+	leia_tfs_init(&s, t0);
+	int64_t stamp = 500 * MS;
+	for (int i = 0; i < 100; i++) {
+		stamp += (i == 40) ? 0 : 16 * MS;
+		if (i >= 98) {
+			leia_tfs_on_handover(&s, 0, stamp, false, false);
+		} else if (i >= 90) {
+			leia_tfs_on_handover(&s, stamp, stamp + 95 * MS + MS / 4, false, true);
+		} else {
+			leia_tfs_on_handover(&s, stamp, stamp + 50 * MS + MS / 4, true, true);
+		}
+	}
+	// Past the last bin: counted in it, and the maximum keeps its real value.
+	leia_tfs_on_handover(&s, stamp + 16 * MS, stamp + 16 * MS + 900 * MS, false, true);
+	CHECK(leia_tfs_report_due(&s, t0 + LEIA_TFS_PERIOD_NS, 0, 0, 0, &r));
+	CHECK(r.age_n == 99 && r.own_n == 90);
+	NEAR(r.age_p50_ms, 50.5, 1e-9);
+	NEAR(r.age_p95_ms, 95.5, 1e-9);
+	NEAR(r.age_max_ms, 900.0, 1e-9);
+	NEAR(r.own_p50_ms, 50.5, 1e-9);
+	NEAR(r.own_max_ms, 50.25, 1e-9);
+	CHECK(r.not_handed == 2);
+	CHECK(r.stamp_back == 1);
+	// The next window starts empty, but still knows the last stamp.
+	leia_tfs_on_handover(&s, stamp, stamp + 20 * MS, true, true);
+	CHECK(leia_tfs_report_due(&s, t0 + 2 * LEIA_TFS_PERIOD_NS, 0, 0, 0, &r));
+	CHECK(r.age_n == 1 && r.not_handed == 0 && r.stamp_back == 1);
+	NEAR(r.age_p50_ms, 20.5, 1e-9);
+	NEAR(r.age_p95_ms, 20.5, 1e-9);
+}
+
 int
 main(void)
 {
@@ -116,6 +155,7 @@ main(void)
 	test_engine_throttle();
 	test_no_frames();
 	test_uninitialised_starts_window();
+	test_age_at_handover();
 	if (g_fail != 0) {
 		printf("%d check(s) FAILED\n", g_fail);
 		return 1;
