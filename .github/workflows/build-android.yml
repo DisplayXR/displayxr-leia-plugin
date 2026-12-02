@@ -67,7 +67,11 @@ env:
   # plug-in still runs on older runtimes. (No installer derives a
   # MIN_RUNTIME_VERSION from the Android pin; that derivation is off the
   # Windows DXR_RUNTIME_GIT_TAG, which stays where it is.)
-  RUNTIME_REF_ANDROID: v2.41.0
+  # v2.71.1: the stereo camera's frame_orientation (first in v2.58.1) compiled
+  # OUT at v2.41.0, so release builds reported UNKNOWN; the source now #errors
+  # without it. Also compiles in the stereo camera v8 slots and the camera-access
+  # host slot. See the CMakeLists.txt note on DXR_RUNTIME_GIT_TAG_ANDROID.
+  RUNTIME_REF_ANDROID: v2.71.1
   # NDK the runtime APK is built with (displayxr-runtime build-android.yml +
   # gradle.properties). Bump together, or the plug-in links against a different
   # libc++/sysroot than the APK it gets dropped into.

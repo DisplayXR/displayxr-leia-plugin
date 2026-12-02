@@ -309,7 +309,19 @@ set(DXR_RUNTIME_GIT_TAG_MACOS "v2.39.0" CACHE STRING
 # reads the slot only when struct_size covers it). That is also why the runtime's
 # ABI-gated runtime-pin-bump.yml SKIPS this track -- an appended slot is
 # invisible to an ABI comparison, so the repin is human-driven.
-set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.41.0" CACHE STRING
+# v2.71.1 (from v2.41.0): the stereo camera's frame_orientation
+# (XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION, first in v2.58.1). At
+# v2.41.0 it compiled OUT, so release builds reported UNKNOWN and a consumer
+# mis-rotated the pair on a portrait-natural phone while every dev build (against
+# runtime main) was right. leia_stereo_camera_android.cpp now #errors without
+# it, so the EFFECTIVE floor of any pin that announces the stereo camera is
+# v2.58.1. The same move compiles in the stereo camera v8 slots (modes, controls,
+# stills, calibration source/generation; v2.70.13) and the Android camera-access
+# host slot (v2.71.1). All appended + struct_size-gated: plugin ABI is v5 at
+# both tags and vk_bundle is byte-identical, so the .so still loads into older
+# runtimes. The runtime's downstream-pins.json gates this track on `features`
+# from here on, so the next such macro opens a repin PR by itself.
+set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.71.1" CACHE STRING
     "Runtime git ref for Android builds (floor v2.7.2). Must equal build-android.yml's RUNTIME_REF_ANDROID (rule-5 CI check enforces).")
 
 if(DXR_RUNTIME_SOURCE_DIR)
