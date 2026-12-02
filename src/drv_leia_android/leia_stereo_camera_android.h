@@ -140,6 +140,14 @@ leia_stereo_camera_android_release_still(struct xrt_plugin_stereo_camera *cam);
 bool
 leia_stereo_camera_android_tracking_lens(char *out, size_t cap);
 
+/*!
+ * The runtime's host slot `android_camera_access` ("may this process open a
+ * camera now?", answers XRT_PLUGIN_ANDROID_CAMERA_ACCESS_* / LEIA_CAG_*), or
+ * NULL when the runtime has none. Set once at negotiate, before any open.
+ */
+void
+leia_stereo_camera_android_set_camera_access(int32_t (*fn)(uint32_t wait_ms));
+
 #ifdef __cplusplus
 }
 #endif

@@ -124,6 +124,10 @@ set(DRV_LEIA_ANDROID_SOURCES
     # host-tested (tests/test_noface_hold.c, Linux CI).
     leia_noface_hold.c
     leia_noface_hold.h
+    # Hold the stereo camera's open while the runtime says the platform would
+    # refuse it. Pure C, host-tested (tests/test_camera_access_gate.c, Linux CI).
+    leia_camera_access_gate.c
+    leia_camera_access_gate.h
     # Recorder of the fed tracking frames, in CNSDK's camera-trace formats (the
     # mirror latency rig's input for a take whose camera is the front pair).
     leia_stereo_camera_android_rec.cpp

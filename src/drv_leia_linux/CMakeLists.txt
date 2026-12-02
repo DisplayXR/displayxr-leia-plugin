@@ -445,6 +445,15 @@ add_executable(test_noface_hold
 target_include_directories(test_noface_hold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_noface_hold COMMAND test_noface_hold)
 
+# --- Host unit test: Android stereo camera, hold the open for camera access ---
+# While the runtime answers "not allowed yet" the open is held (bounded by
+# LEIA_CAG_BUDGET_NS), then the refusal retry loop takes over as before.
+add_executable(test_camera_access_gate
+    ../drv_leia_android/tests/test_camera_access_gate.c
+    ../drv_leia_android/leia_camera_access_gate.c)
+target_include_directories(test_camera_access_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_camera_access_gate COMMAND test_camera_access_gate)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness
