@@ -83,9 +83,12 @@ ABI from the runtime headers it was built against:
   Linux support; `build-linux.yml`'s rule-5 self-check keeps it equal to that
   workflow's `RUNTIME_REF`. **Android likewise**
   (`DXR_RUNTIME_GIT_TAG_ANDROID`, floor `v2.7.2`, kept equal to
-  `build-android.yml`'s `RUNTIME_REF_ANDROID`) — it holds the same value as the
-  Windows pin today; the point is that it can move independently without
-  dragging the Windows installer's derived `MIN_RUNTIME_VERSION` with it.
+  `build-android.yml`'s `RUNTIME_REF_ANDROID`; a pin that announces the stereo
+  camera must be `v2.58.1`+, which `leia_stereo_camera_android.cpp` enforces with
+  `#error`) — it moves independently, without dragging the Windows installer's
+  derived `MIN_RUNTIME_VERSION` with it. The runtime's `downstream-pins.json`
+  gates it on `features`, so a new feature macro in the headers it compiles
+  against opens a repin PR.
 - That ref's `xrt_plugin.h` defines `XRT_PLUGIN_API_VERSION_CURRENT`.
 - `src/drv_leia/leia_plugin.c::xrtPluginNegotiate` reports that value.
 - The runtime's loader (`target_plugin_loader.c`) **rejects** plug-ins reporting an ABI major different from the runtime's current ABI (ADR-020 rule 3).

@@ -59,6 +59,20 @@
 
 #ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA
 
+/*
+ * A camera that does not say how its frame is turned is wrong on a
+ * portrait-natural phone: the consumer guesses the turn, mis-rotates the pair
+ * and drops to one eye. The field and this macro first ship in runtime v2.58.1
+ * (XR_DXR_stereo_camera v7). Before this guard an older runtime pin compiled
+ * the field OUT silently and release builds reported UNKNOWN while every dev
+ * build (against runtime main) reported the real turn. Fail the build instead:
+ * this only constrains the headers we compile against, not the runtimes the
+ * .so loads into (the info struct is struct_size-gated).
+ */
+#ifndef XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION
+#error "runtime headers predate XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION: raise DXR_RUNTIME_GIT_TAG_ANDROID to v2.58.1 or newer"
+#endif
+
 #include "leia_camera_access_gate.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_modes.h"
@@ -107,7 +121,7 @@
 /*
  * Spec v8 (capture modes, controls, stills): each slot group is compiled only
  * when the runtime headers announce it, like every earlier appended field, so
- * the plug-in still builds against the pinned (pre-v8) runtime and behaves
+ * the plug-in still builds against an older (pre-v8) runtime and behaves
  * exactly as before there. LEIA_SCAM_V8 = any of them.
  */
 #if defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES) || defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS) ||   \
@@ -6213,7 +6227,6 @@ leia_stereo_camera_android_enumerate(struct xrt_plugin_instance *inst,
 		info.eye_height = p.eye_h;
 		info.max_frame_rate = p.measured_rate; // 0 until an open measured it
 		info.native_format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
-#ifdef XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION
 		// Runtime XR_DXR_stereo_camera v7: how the published frame is turned, so
 		// a consumer does not add its own guess on top of our turn. Tablets keep
 		// the sensor's 270 (front) / 90 (rear); a pair we turn upright reports 0.
@@ -6224,7 +6237,6 @@ leia_stereo_camera_android_enumerate(struct xrt_plugin_instance *inst,
 		case 270: info.frame_orientation = XRT_PLUGIN_STEREO_CAMERA_FRAME_ORIENTATION_270; break;
 		default: info.frame_orientation = XRT_PLUGIN_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN; break;
 		}
-#endif
 		auto *dst = reinterpret_cast<xrt_plugin_stereo_camera_info *>(reinterpret_cast<uint8_t *>(out) + (size_t)i * sz);
 		memcpy(dst, &info, std::min<size_t>(sz, sizeof(info)));
 		dst->struct_size = sz;
