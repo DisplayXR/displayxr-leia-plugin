@@ -71,6 +71,7 @@ struct leia_cag
 {
 	int64_t hold_start_ns; //!< 0 = not holding
 	uint32_t checks;       //!< answers read during this hold
+	uint32_t held_checks;  //!< answers read during the hold that just ended (LIFTED / BUDGET_SPENT), the last one included
 	bool spent;            //!< the budget ran out while WAITING: open despite it
 	bool distrust;         //!< an open got through while WAITING: never hold again
 };
@@ -84,7 +85,8 @@ leia_cag_reset(struct leia_cag *g);
  *
  * @param[out] out_event   what changed (never NULL)
  * @param[out] out_held_ns for LIFTED and BUDGET_SPENT, how long the open was
- *                         held (never NULL)
+ *                         held (never NULL); held_checks then says how many
+ *                         answers were read during it
  */
 enum leia_cag_action
 leia_cag_before_open(struct leia_cag *g,

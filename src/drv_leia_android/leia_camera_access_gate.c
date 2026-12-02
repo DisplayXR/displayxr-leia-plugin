@@ -33,6 +33,7 @@ leia_cag_before_open(struct leia_cag *g,
 		if (g->hold_start_ns != 0) {
 			*out_event = LEIA_CAG_EVENT_LIFTED;
 			*out_held_ns = now_ns - g->hold_start_ns;
+			g->held_checks = g->checks + 1; // this answer ended the hold
 		}
 		g->hold_start_ns = 0;
 		g->checks = 0;
@@ -53,6 +54,7 @@ leia_cag_before_open(struct leia_cag *g,
 	if (now_ns - g->hold_start_ns >= LEIA_CAG_BUDGET_NS) {
 		*out_event = LEIA_CAG_EVENT_BUDGET_SPENT;
 		*out_held_ns = now_ns - g->hold_start_ns;
+		g->held_checks = g->checks;
 		g->hold_start_ns = 0;
 		g->spent = true;
 		return LEIA_CAG_OPEN;

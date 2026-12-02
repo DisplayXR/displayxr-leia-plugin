@@ -57,6 +57,8 @@ test_waiting_holds_until_allowed(void)
 	CHECK(leia_cag_before_open(&g, LEIA_CAG_ALLOWED, MS(5230), &ev, &held) == LEIA_CAG_OPEN);
 	CHECK(ev == LEIA_CAG_EVENT_LIFTED);
 	CHECK(held == MS(4230));
+	// 1 (began) + 83 (1050..5150 step 50) + 1 (the answer that lifted it).
+	CHECK(g.held_checks == 85);
 	CHECK(!leia_cag_after_open(&g, true, LEIA_CAG_ALLOWED));
 	CHECK(!g.distrust);
 
@@ -81,6 +83,7 @@ test_budget_bounds_the_hold(void)
 	CHECK(leia_cag_before_open(&g, LEIA_CAG_WAITING, MS(100) + LEIA_CAG_BUDGET_NS, &ev, &held) == LEIA_CAG_OPEN);
 	CHECK(ev == LEIA_CAG_EVENT_BUDGET_SPENT);
 	CHECK(held == LEIA_CAG_BUDGET_NS);
+	CHECK(g.held_checks == 3);
 	// The open is refused (the usual case: the consumer's app is not in front).
 	CHECK(!leia_cag_after_open(&g, false, LEIA_CAG_WAITING));
 	// From here every attempt opens: the retry loop behaves as without the gate.
@@ -133,6 +136,7 @@ test_denied_during_a_hold_ends_it(void)
 	CHECK(leia_cag_before_open(&g, LEIA_CAG_DENIED, MS(500), &ev, &held) == LEIA_CAG_OPEN);
 	CHECK(ev == LEIA_CAG_EVENT_LIFTED);
 	CHECK(held == MS(490));
+	CHECK(g.held_checks == 2);
 	CHECK(!leia_cag_after_open(&g, false, LEIA_CAG_DENIED));
 }
 

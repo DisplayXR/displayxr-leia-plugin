@@ -5358,15 +5358,15 @@ access_gate_holds(xrt_plugin_stereo_camera *c)
 		           c->desc.front ? "front" : "rear", (long long)(LEIA_CAG_BUDGET_NS / kNsPerMs));
 		break;
 	case LEIA_CAG_EVENT_LIFTED:
-		SCAM_LOG_W("leia stereo camera (android): camera access %s after holding the open %.0f ms (%u check(s)); "
-		           "opening",
-		           access_answer_str(answer), (double)held_ns / 1e6, c->gate.checks);
+		SCAM_LOG_W("leia stereo camera (android): camera access %s after holding the open %.0f ms (%u answer(s) "
+		           "from the runtime); opening",
+		           access_answer_str(answer), (double)held_ns / 1e6, c->gate.held_checks);
 		c->retry_trigger = answer == LEIA_CAG_ALLOWED ? "camera access allowed" : "camera access answer changed";
 		break;
 	case LEIA_CAG_EVENT_BUDGET_SPENT:
-		SCAM_LOG_W("leia stereo camera (android): camera access still not allowed after holding the open %.0f ms; "
-		           "opening anyway (the refusal retry takes over); %s",
-		           (double)held_ns / 1e6, process_state_str().c_str());
+		SCAM_LOG_W("leia stereo camera (android): camera access still not allowed after holding the open %.0f ms "
+		           "(%u answer(s) from the runtime); opening anyway (the refusal retry takes over); %s",
+		           (double)held_ns / 1e6, c->gate.held_checks, process_state_str().c_str());
 		c->retry_trigger = "camera access hold spent";
 		break;
 	default: break;
