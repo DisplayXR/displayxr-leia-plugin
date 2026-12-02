@@ -34,6 +34,14 @@
 #include "leia_display_processor_cnsdk.h"
 #include "leia_stereo_camera_android.h"
 
+#if defined(XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS) && defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA)
+#include "leia_camera_access_gate.h"
+_Static_assert(LEIA_CAG_UNKNOWN == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_UNKNOWN, "camera access answers");
+_Static_assert(LEIA_CAG_ALLOWED == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_ALLOWED, "camera access answers");
+_Static_assert(LEIA_CAG_WAITING == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_WAITING, "camera access answers");
+_Static_assert(LEIA_CAG_DENIED == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_DENIED, "camera access answers");
+#endif
+
 #include <math.h>
 #include <stddef.h>
 
@@ -474,6 +482,16 @@ xrtPluginNegotiate(uint32_t runtime_api_version,
 		// #ifdef keeps this compiling against runtime headers that predate
 		// the field (DXR_RUNTIME_GIT_TAG may still point at such a tag).
 		leia_cnsdk_set_host_class_context_accessor(host->get_android_class_host_context);
+#endif
+#if defined(XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS) && defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA)
+		// "May this process open a camera now?": the stereo camera holds its
+		// open while the platform would refuse it (leia_camera_access_gate.h).
+		// Carved from reserved[] like the slots above: NULL on an older
+		// runtime, which keeps the refusal retry loop exactly as before.
+		if (host->struct_size >= offsetof(struct xrt_plugin_host_iface, android_camera_access) +
+		                             sizeof(host->android_camera_access)) {
+			leia_stereo_camera_android_set_camera_access(host->android_camera_access);
+		}
 #endif
 	}
 

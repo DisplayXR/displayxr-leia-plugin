@@ -59,6 +59,7 @@
 
 #ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA
 
+#include "leia_camera_access_gate.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_modes.h"
 #include "leia_stereo_camera_android_rec.h"
@@ -136,6 +137,10 @@ constexpr int64_t kGiveUpNs = 15000 * kNsPerMs;     //!< device gone this long -
 constexpr int64_t kEarlyFailNs = 3000 * kNsPerMs;   //!< a loss this soon after open counts as an open failure
 constexpr int kEarlyFailMax = 2;                    //!< consecutive open failures -> ERROR, no more reopens
 constexpr int64_t kLensFreeNs = 3000 * kNsPerMs;    //!< how long the tracking service gets to release its lens
+//! While an open is held for camera access (leia_camera_access_gate.h), how long
+//! one ask of the runtime may block; it returns as soon as the answer changes.
+constexpr uint32_t kAccessWaitMs = 50;
+static_assert(LEIA_CAG_BUDGET_NS < kGiveUpNs, "the access hold must leave the refusal retry loop some of the budget");
 //! Capture-result lookup: a result belongs to a pair when its logical stamp is
 //! this close to the pair's (the logical stamp is the primary lens's).
 constexpr int64_t kPairToleranceNs = 1 * kNsPerMs;
@@ -1498,6 +1503,8 @@ ACameraManager_AvailabilityCallbacks g_avail_cb{nullptr, avail_on, avail_off};
  * 250 ms poll stays as the fallback.
  */
 std::atomic<uint64_t> g_access_gen{0};
+//! The runtime's "may this process open a camera now?" (host slot), or NULL.
+std::atomic<int32_t (*)(uint32_t)> g_camera_access{nullptr};
 std::atomic<uint64_t> g_avail_gen{0};
 
 void
@@ -2596,6 +2603,12 @@ struct xrt_plugin_stereo_camera
 	//! The last openCamera was refused by policy (ACAMERA_ERROR_CAMERA_DISABLED):
 	//! the next start opens the device first and hands tracking over after.
 	bool open_refused{false};
+	//! Holds the open while the runtime says camera access is not allowed yet
+	//! (the platform has not applied the state the consumer's binding gives the
+	//! runtime). Camera thread (wait_frame) only, and the first start.
+	struct leia_cag gate{};
+	//! The answer read right before the attempt in progress (LEIA_CAG_*).
+	int gate_answer{LEIA_CAG_UNKNOWN};
 	//! SBS eye (0 = left, 1 = right) whose lens feeds the tracker, and its id.
 	//! Which SBS eye carries trk_lens. Atomic: the feeder can re-pick the lens
 	//! (pick_tracking_lens) while the reader threads read it.
@@ -5301,6 +5314,70 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 	c->phase_hold.store(kind != phase_start::MODE);
 }
 
+const char *
+access_answer_str(int answer)
+{
+	switch (answer) {
+	case LEIA_CAG_ALLOWED: return "allowed";
+	case LEIA_CAG_WAITING: return "not allowed yet";
+	case LEIA_CAG_DENIED: return "denied";
+	default: return "unknown";
+	}
+}
+
+/*!
+ * Before an open attempt (NOT under cam_mu: it may block for kAccessWaitMs):
+ * ask the runtime whether the platform would let an open through now, and
+ * hold the attempt while it says "not allowed yet", for at most
+ * LEIA_CAG_BUDGET_NS (leia_camera_access_gate.h). Up to Android 13 the
+ * platform applies the camera capability the consumer's binding gives the
+ * runtime only after a settle time when the runtime's uid was a foreground
+ * service, and every open in that window is refused: holding instead keeps the
+ * camera service and the tracking hand-over out of it. True = do not open now
+ * (call again soon). Without the host slot (an older runtime), never holds.
+ * One WARN per hold, none per check.
+ */
+bool
+access_gate_holds(xrt_plugin_stereo_camera *c)
+{
+	auto *fn = g_camera_access.load();
+	int answer = LEIA_CAG_UNKNOWN;
+	if (fn != nullptr && !c->gate.distrust) {
+		// The first ask of a hold answers at once; later ones wait for a change.
+		answer = (int)fn(c->gate.hold_start_ns != 0 ? kAccessWaitMs : 0);
+	}
+	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	enum leia_cag_event ev;
+	int64_t held_ns;
+	const enum leia_cag_action act = leia_cag_before_open(&c->gate, answer, now, &ev, &held_ns);
+	switch (ev) {
+	case LEIA_CAG_EVENT_HOLD_BEGAN:
+		SCAM_LOG_W("leia stereo camera (android): camera access for this process is not allowed yet (the platform "
+		           "has not applied the state the client's binding gives the runtime); holding the %s pair open for "
+		           "up to %lld ms instead of opening into a refusal",
+		           c->desc.front ? "front" : "rear", (long long)(LEIA_CAG_BUDGET_NS / kNsPerMs));
+		break;
+	case LEIA_CAG_EVENT_LIFTED:
+		SCAM_LOG_W("leia stereo camera (android): camera access %s after holding the open %.0f ms (%u answer(s) "
+		           "from the runtime); opening",
+		           access_answer_str(answer), (double)held_ns / 1e6, c->gate.held_checks);
+		c->retry_trigger = answer == LEIA_CAG_ALLOWED ? "camera access allowed" : "camera access answer changed";
+		break;
+	case LEIA_CAG_EVENT_BUDGET_SPENT:
+		SCAM_LOG_W("leia stereo camera (android): camera access still not allowed after holding the open %.0f ms "
+		           "(%u answer(s) from the runtime); opening anyway (the refusal retry takes over); %s",
+		           (double)held_ns / 1e6, c->gate.held_checks, process_state_str().c_str());
+		c->retry_trigger = "camera access hold spent";
+		break;
+	default: break;
+	}
+	if (act == LEIA_CAG_HOLD) {
+		return true;
+	}
+	c->gate_answer = answer;
+	return false;
+}
+
 //! Under cam_mu: open the device and start the repeating request of the running mode.
 bool
 start_locked(xrt_plugin_stereo_camera *c)
@@ -5364,7 +5441,14 @@ start_locked(xrt_plugin_stereo_camera *c)
 	}
 	c->dev_cb = {c, dev_disconnected, dev_error};
 	camera_status_t st = ACameraManager_openCamera(mgr(), c->desc.logical_id, &c->dev_cb, &c->dev);
-	if (st != ACAMERA_OK || c->dev == nullptr) {
+	const bool opened = st == ACAMERA_OK && c->dev != nullptr;
+	if (leia_cag_after_open(&c->gate, opened, c->gate_answer)) {
+		SCAM_LOG_W("leia stereo camera (android): openCamera(%s) got through although camera access read \"not "
+		           "allowed yet\"; that answer no longer holds opens of this camera",
+		           c->desc.logical_id);
+	}
+	c->gate_answer = LEIA_CAG_UNKNOWN;
+	if (!opened) {
 		const bool refused = st == ACAMERA_ERROR_CAMERA_DISABLED;
 		if (refused) {
 			// Every refusal (the camera service refuses a process in the
@@ -5940,6 +6024,9 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 	} else if (now >= c->next_reopen_ns) {
 		c->retry_trigger = "watchdog back-off";
 	}
+	if (now >= c->next_reopen_ns && access_gate_holds(c)) {
+		return false; // asked again on the next pass, at once (the ask itself waits)
+	}
 	if (now >= c->next_reopen_ns) {
 		std::lock_guard<std::mutex> lk(c->cam_mu);
 		c->reopens++;
@@ -6048,6 +6135,15 @@ ensure_started(xrt_plugin_stereo_camera *c)
 	}
 	c->started = true;
 	c->stream_start_ns = clock_ns(CLOCK_MONOTONIC);
+	if (access_gate_holds(c)) {
+		// Not an open failure: no attempt was made. The watchdog asks again on
+		// every pass and opens when the answer moves (or the hold is spent).
+		c->down_since_ns = clock_ns(CLOCK_MONOTONIC);
+		c->backoff_ns = kReopenRefusedNs;
+		c->next_reopen_ns = c->down_since_ns;
+		c->stats_ns = c->down_since_ns;
+		return;
+	}
 	bool ok;
 	{
 		std::lock_guard<std::mutex> lk(c->cam_mu);
@@ -6070,6 +6166,12 @@ ensure_started(xrt_plugin_stereo_camera *c)
  * Slots.
  *
  */
+
+extern "C" void
+leia_stereo_camera_android_set_camera_access(int32_t (*fn)(uint32_t wait_ms))
+{
+	g_camera_access.store(fn);
+}
 
 extern "C" uint32_t
 leia_stereo_camera_android_enumerate(struct xrt_plugin_instance *inst,
@@ -6353,6 +6455,9 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 			}
 			if (now >= deadline) {
 				return up ? XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT : XRT_PLUGIN_STEREO_CAMERA_WAIT_SUSPENDED;
+			}
+			if (c->gate.hold_start_ns != 0) {
+				continue; // holding for camera access: the ask (kAccessWaitMs) paces this loop
 			}
 			const int64_t step = std::min<int64_t>(deadline - now, 100 * kNsPerMs);
 			c->cv.wait_for(lk, std::chrono::nanoseconds(step));
