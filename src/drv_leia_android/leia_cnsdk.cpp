@@ -9,6 +9,7 @@
  */
 
 #include "leia_cnsdk.h"
+#include "leia_listener_fresh.h"
 #include "leia_noface_hold.h"
 #include "leia_roll_frame.h"
 #include "leia_stereo_camera_android.h"
@@ -346,6 +347,13 @@ struct leia_cnsdk
 	// the last tuple would stay valid forever and the DP would keep weaving a
 	// stale eye. This wall clock is what bounds that (#152 L-c).
 	std::atomic<int64_t> listener_frame_ns{0};
+	// Monotonic timestamp of the last invocation that DELIVERED a face (a hit).
+	// The callback keeps firing with nobody in view (about 3 times a second
+	// measured), so the miss counter took ~27 s to drop a face that left and
+	// the frame clock above never fired: this bounds the latch to
+	// LEIA_LISTENER_HIT_MAX_AGE_NS after the last detection
+	// (leia_listener_fresh.h). Stored before listener_face_valid's release.
+	std::atomic<int64_t> listener_hit_ns{0};
 	std::atomic<float> listener_face_x_mm{0.0f};
 	std::atomic<float> listener_face_y_mm{0.0f};
 	std::atomic<float> listener_face_z_mm{0.0f};
@@ -549,6 +557,14 @@ struct calibration_knobs {
 	// 0 = the previous behaviour: every query asks the core, predicted face
 	// first and both face getters every time.
 	bool noface_cache;
+	// debug.dxr.leia.listener_expiry   default 1. The frame listener's last face
+	// (face fallback, listener_eyepoints / listener_roll eye tiers) is served
+	// for at most LEIA_LISTENER_HIT_MAX_AGE_NS after the detection that produced
+	// it, and the eye tiers honour the callback clock as well
+	// (leia_listener_fresh.h). 0 = the previous behaviour: the face is dropped
+	// only by the listener's 90-miss counter (~27 s with nobody in view) or by
+	// the callback stopping, and the eye tiers check neither clock.
+	bool listener_expiry;
 };
 
 static struct calibration_knobs g_calib = {};
@@ -660,6 +676,7 @@ ensure_calibration_loaded(void)
 	g_calib.face_swap_xy  = get_prop_bool("debug.dxr.leia.face_swap_xy",  false);
 	g_calib.capture_lux   = get_prop_bool("debug.dxr.leia.capture_lux",   false);
 	g_calib.noface_cache  = get_prop_bool("debug.dxr.leia.noface_cache",  true);
+	g_calib.listener_expiry = get_prop_bool("debug.dxr.leia.listener_expiry", true);
 	g_calib_loaded.store(true, std::memory_order_release);
 	U_LOG_W("HW_DBG_CNSDK calibration: flip_uv=%d face_flip_xyz=%d%d%d face_swap_xy=%d capture_lux=%d",
 	        (int)g_calib.flip_uv,
@@ -672,6 +689,14 @@ ensure_calibration_loaded(void)
 	} else {
 		U_LOG_W("HW_FACE: viewer query asks the core every time, predicted face first "
 		        "(debug.dxr.leia.noface_cache=0; no no-viewer hold)");
+	}
+	if (g_calib.listener_expiry) {
+		U_LOG_W("HW_FACE: frame-listener face served for %lld ms after its last detection "
+		        "(debug.dxr.leia.listener_expiry=0 restores the 90-miss expiry)",
+		        (long long)(LEIA_LISTENER_HIT_MAX_AGE_NS / 1000000));
+	} else {
+		U_LOG_W("HW_FACE: frame-listener face expires on 90 misses only "
+		        "(debug.dxr.leia.listener_expiry=0)");
 	}
 }
 
@@ -700,11 +725,10 @@ namespace {
 // and keeps delivering them with numFaces==0 while it sees nobody, so 500 ms is
 // >=15 consecutive missed DELIVERIES: far beyond scheduler jitter, yet short
 // enough that a wedged/evicted service can't steer the weave off a stale eye
-// for a human-noticeable stretch. Deliberately looser than the 90-miss
-// (~1 s at the service rate) hold in on_headtracking_frame, which stays the
-// authority while the callback is alive: this timer only fires when the
-// callback itself has stopped. (#152 L-c)
-constexpr int64_t kListenerFrameStaleNs = 500 * 1000 * 1000LL;
+// for a human-noticeable stretch. This timer only fires when the callback
+// itself has stopped (#152 L-c); while it is alive the detection clock
+// (listener_hit_ns, LEIA_LISTENER_HIT_MAX_AGE_NS) drops a face that left.
+constexpr int64_t kListenerFrameStaleNs = LEIA_LISTENER_FRAME_STALE_NS;
 
 // Frame listener callback — invoked on a CNSDK background thread for every
 // head-tracking frame the service delivers (the HTS-Binder onMessage(Frame)
@@ -718,8 +742,9 @@ on_headtracking_frame(struct leia_headtracking_frame *frame, void *userData)
 	// Stamp the liveness clock on EVERY invocation, hit or miss — this measures
 	// "is the listener still being called at all", which is exactly the
 	// condition the miss counter below cannot observe (#152 L-c).
+	const int64_t frame_now_ns = (int64_t)os_monotonic_get_ns();
 	if (cnsdk != nullptr) {
-		cnsdk->listener_frame_ns.store(os_monotonic_get_ns(), std::memory_order_relaxed);
+		cnsdk->listener_frame_ns.store(frame_now_ns, std::memory_order_relaxed);
 	}
 
 	// Read the head position. On this device the Kalman tracking_result comes
@@ -852,14 +877,19 @@ on_headtracking_frame(struct leia_headtracking_frame *frame, void *userData)
 		cnsdk->listener_eyes_valid.store(got_eyes, std::memory_order_relaxed);
 		cnsdk->listener_roll_rad.store(roll_rad, std::memory_order_relaxed);
 		cnsdk->listener_roll_valid.store(got_roll, std::memory_order_relaxed);
+		cnsdk->listener_hit_ns.store(frame_now_ns, std::memory_order_relaxed);
 		cnsdk->listener_face_valid.store(true, std::memory_order_release);
 		cnsdk->listener_miss_count.store(0, std::memory_order_relaxed);
 	} else if (cnsdk != nullptr) {
 		// The service's detector drops to num_faces==0 intermittently (steep
 		// camera angle / brief loss). Don't snap the view back to the default
 		// on a single miss — hold the last position and only invalidate after a
-		// sustained loss (~1 s at the service's frame rate), so head tracking
-		// stays smooth instead of flickering to the static fallback.
+		// sustained loss, so head tracking stays smooth instead of flickering
+		// to the static fallback. NOT a time bound: with nobody in view the
+		// callback comes about 3 times a second, so 90 misses took ~27 s. The
+		// readers bound the latch by the time of the last hit instead
+		// (listener_latch_valid); this counter only matters with
+		// debug.dxr.leia.listener_expiry=0.
 		const int misses = cnsdk->listener_miss_count.fetch_add(1, std::memory_order_relaxed) + 1;
 		if (misses > 90) {
 			cnsdk->listener_eyes_valid.store(false, std::memory_order_relaxed);
@@ -2870,6 +2900,75 @@ leia_cnsdk_face_poll_counters(uint64_t *out_polls, uint64_t *out_faces)
 }
 
 /*
+ * May the frame listener's latched face still be served (leia_listener_fresh.h)?
+ *
+ * Expires the latch when the callback has stopped (frame clock) or, unless
+ * debug.dxr.leia.listener_expiry=0, when it has delivered no face for
+ * LEIA_LISTENER_HIT_MAX_AGE_NS (detection clock). Only the callback can set
+ * listener_face_valid, so an expired latch stays expired until the next
+ * detection. Called only where the listener would actually be served (the
+ * core had nothing), so a tracked viewer pays nothing for it.
+ */
+static bool
+listener_latch_valid(struct leia_cnsdk *cnsdk)
+{
+	if (!cnsdk->listener_face_valid.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	const int64_t frame_ns = cnsdk->listener_frame_ns.load(std::memory_order_relaxed);
+	const int64_t hit_ns = cnsdk->listener_hit_ns.load(std::memory_order_relaxed);
+	const enum leia_listener_fresh fresh =
+	    leia_listener_fresh_check(frame_ns, hit_ns, now_ns, kListenerFrameStaleNs,
+	                              g_calib.listener_expiry ? LEIA_LISTENER_HIT_MAX_AGE_NS : 0);
+	if (fresh == LEIA_LISTENER_FRESH) {
+		return true;
+	}
+	cnsdk->listener_face_valid.store(false, std::memory_order_release);
+
+	if (fresh == LEIA_LISTENER_STALE_HIT) {
+		// One WARN per expiry (the latch stays expired until the next
+		// detection, so this is once per lost viewer), at most every 10 s.
+		static std::atomic<int64_t> last_warn_ns{0};
+		static std::atomic<int> unlogged{0};
+		const int64_t last = last_warn_ns.load(std::memory_order_relaxed);
+		if (last == 0 || now_ns - last >= 10LL * 1000 * 1000 * 1000) {
+			last_warn_ns.store(now_ns, std::memory_order_relaxed);
+			U_LOG_W("HW_FACE: no face from the frame listener for %lld ms (limit %lld ms) — "
+			        "latched face dropped, viewer lost (%d earlier expiry(ies) not logged)",
+			        (long long)((now_ns - hit_ns) / 1000000),
+			        (long long)(LEIA_LISTENER_HIT_MAX_AGE_NS / 1000000),
+			        unlogged.exchange(0, std::memory_order_relaxed));
+		} else {
+			unlogged.fetch_add(1, std::memory_order_relaxed);
+		}
+		return false;
+	}
+
+	// The callback itself stopped. One-shot WARN so the first expiry is
+	// unmissable in a bug report; recurrences are throttled INFO (this is a
+	// per-frame call site, so a repeating WARN would flood the log). NOTE: aux
+	// INFO is dropped from the Android hot path, so treat the WARN as the
+	// signal and the INFO as a bonus on verbose builds.
+	const int64_t age_ns = now_ns - frame_ns;
+	static bool warned_once = false;
+	if (!warned_once) {
+		warned_once = true;
+		U_LOG_W("HW_FACE: frame listener stale (%lld ms, limit %lld ms) — "
+		        "invalidating latched face, falling back to the nominal viewer",
+		        (long long)(age_ns / 1000000), (long long)(kListenerFrameStaleNs / 1000000));
+	} else {
+		static int stale_dbg = 0;
+		if ((stale_dbg++ % 300) == 0) {
+			U_LOG_I("HW_FACE: frame listener stale again (%lld ms) — "
+			        "latched face invalidated",
+			        (long long)(age_ns / 1000000));
+		}
+	}
+	return false;
+}
+
+/*
  * The face point (leia_cnsdk_get_primary_face).
  *
  * ask_core = false skips the core's getters (the query is being answered in
@@ -2907,47 +3006,21 @@ primary_face_impl(struct leia_cnsdk *cnsdk,
 	}
 #endif
 
-	bool lst_ok = cnsdk->listener_face_valid.load(std::memory_order_acquire);
+	// Expire the latch if the frame listener has gone quiet, or has seen nobody
+	// for LEIA_LISTENER_HIT_MAX_AGE_NS. Only the callback can set
+	// listener_face_valid, so without this the last tuple stays latched once
+	// the callback stops firing (#152 L-c), or for the ~27 s the miss counter
+	// takes once the face has left, and the DP keeps weaving for an eye that
+	// is gone. Invalidating drops us to the no-face path (this function returns
+	// false unless the core has a face), and the DP then uses the nominal
+	// viewer with is_tracking = false — which is the honest answer, not the
+	// stale one.
+	const bool lst_ok = listener_latch_valid(cnsdk);
 	float lst_pos[3] = {
 	    cnsdk->listener_face_x_mm.load(std::memory_order_relaxed),
 	    cnsdk->listener_face_y_mm.load(std::memory_order_relaxed),
 	    cnsdk->listener_face_z_mm.load(std::memory_order_relaxed),
 	};
-
-	// Expire the latch if the frame listener has gone quiet. Only the callback
-	// can clear listener_face_valid, so without this the last tuple is latched
-	// valid FOREVER once the callback stops firing (#152 L-c) and the DP keeps
-	// weaving for an eye that left minutes ago. Invalidating drops us to the
-	// no-face path (this function returns false unless the core has a face),
-	// and the DP then uses the nominal viewer with is_tracking = false —
-	// which is the honest answer, not the stale one.
-	if (lst_ok) {
-		const int64_t last_ns = cnsdk->listener_frame_ns.load(std::memory_order_relaxed);
-		const int64_t age_ns = os_monotonic_get_ns() - last_ns;
-		if (last_ns == 0 || age_ns > kListenerFrameStaleNs) {
-			cnsdk->listener_face_valid.store(false, std::memory_order_release);
-			lst_ok = false;
-			// One-shot WARN so the first expiry is unmissable in a bug report;
-			// recurrences are throttled INFO (this is a per-frame call site, so
-			// a repeating WARN would flood the log). NOTE: aux INFO is dropped
-			// from the Android hot path, so treat the WARN as the signal and
-			// the INFO as a bonus on verbose builds.
-			static bool warned_once = false;
-			if (!warned_once) {
-				warned_once = true;
-				U_LOG_W("HW_FACE: frame listener stale (%lld ms, limit %lld ms) — "
-				        "invalidating latched face, falling back to the nominal viewer",
-				        (long long)(age_ns / 1000000), (long long)(kListenerFrameStaleNs / 1000000));
-			} else {
-				static int stale_dbg = 0;
-				if ((stale_dbg++ % 300) == 0) {
-					U_LOG_I("HW_FACE: frame listener stale again (%lld ms) — "
-					        "latched face invalidated",
-					        (long long)(age_ns / 1000000));
-				}
-			}
-		}
-	}
 
 	float pred_pos[3] = {0, 0, 0};
 	float np_pos[3] = {0, 0, 0};
@@ -3276,13 +3349,19 @@ primary_eyes_impl(
 		src = "held";
 	}
 
+	// The listener tiers below serve the listener's latch: expire it first, as
+	// the face fallback does (listener_latch_valid). Asked only when no core
+	// pair answered. debug.dxr.leia.listener_expiry=0: the raw flag, as before.
+	const bool lst_ok =
+	    src == NULL && (g_calib.listener_expiry ? listener_latch_valid(cnsdk)
+	                                            : cnsdk->listener_face_valid.load(std::memory_order_acquire));
+
 	// --- 3: the frame listener's deprojected eye points ------------------------
 	// Camera space -> display-center, the SAME lift the face fallback applies
 	// (flip the image-down Y, then translate by the camera's own offset). Kept
 	// bit-identical to that path on purpose: any divergence would show up as the
 	// eye pair and the face centre disagreeing, which is worse than either.
-	if (src == NULL && cnsdk->listener_face_valid.load(std::memory_order_acquire) &&
-	    cnsdk->listener_eyes_valid.load(std::memory_order_relaxed)) {
+	if (src == NULL && lst_ok && cnsdk->listener_eyes_valid.load(std::memory_order_relaxed)) {
 		l[0] = cnsdk->listener_eye_l_x_mm.load(std::memory_order_relaxed) +
 		       cnsdk->camera_center_x_m * 1000.0f;
 		l[1] = -cnsdk->listener_eye_l_y_mm.load(std::memory_order_relaxed) +
@@ -3320,8 +3399,7 @@ primary_eyes_impl(
 	// camera point, offset applied directly in display space.
 	float tier4_dx_mm = 0.0f, tier4_dy_mm = 0.0f;
 	bool tier4_display_offset = false;
-	if (src == NULL && cnsdk->listener_face_valid.load(std::memory_order_acquire) &&
-	    cnsdk->listener_roll_valid.load(std::memory_order_relaxed)) {
+	if (src == NULL && lst_ok && cnsdk->listener_roll_valid.load(std::memory_order_relaxed)) {
 		const float fx = cnsdk->listener_face_x_mm.load(std::memory_order_relaxed) +
 		                 cnsdk->camera_center_x_m * 1000.0f;
 		const float fy = -cnsdk->listener_face_y_mm.load(std::memory_order_relaxed) +
@@ -3426,6 +3504,7 @@ leia_cnsdk_get_primary_eyes(struct leia_cnsdk *cnsdk, float out_left[3], float o
 	    !cnsdk->face_tracking_started.load(std::memory_order_acquire)) {
 		return false;
 	}
+	ensure_calibration_loaded();
 	bool core_hit = false;
 	const bool ok = primary_eyes_impl(cnsdk, out_left, out_right, true, &core_hit);
 	count_core_poll(core_hit);

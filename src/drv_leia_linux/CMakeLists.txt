@@ -455,6 +455,15 @@ target_include_directories(test_roll_frame PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/.
 target_link_libraries(test_roll_frame PRIVATE m)
 add_test(NAME test_roll_frame COMMAND test_roll_frame)
 
+# --- Host unit test: Android viewer query, the frame listener's face expiry ---
+# The last detected face is served for a short bound after its detection, not
+# until the listener's miss counter runs out (~27 s with nobody in view).
+add_executable(test_listener_fresh
+    ../drv_leia_android/tests/test_listener_fresh.c
+    ../drv_leia_android/leia_listener_fresh.c)
+target_include_directories(test_listener_fresh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_listener_fresh COMMAND test_listener_fresh)
+
 # --- Host unit test: Android stereo camera, hold the open for camera access ---
 # While the runtime answers "not allowed yet" the open is held (bounded by
 # LEIA_CAG_BUDGET_NS), then the refusal retry loop takes over as before.
