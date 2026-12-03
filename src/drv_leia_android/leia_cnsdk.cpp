@@ -155,10 +155,10 @@ static const uint64_t kDropVerboseRuns = 32;
  * leia_shared_camera_sink_on_image_timed (experimental API, version 1): a fed
  * camera frame WITH its capture timing, so the predictor times the sample from
  * the frame's own exposure and rolling-shutter skew instead of its fallback
- * constants. Agreed with CNSDK and declared here until a released header
- * carries it: it is resolved BY NAME at run time (leia_get_experimental_api),
- * like leia_interlacer_set_predicted_scanout_ns, and a library without it
- * yields nullptr.
+ * constants. Released in CNSDK's sharedCameraSink.h since 0.10.101; declared
+ * here for an older SDK. It is resolved BY NAME at run time
+ * (leia_get_experimental_api), like leia_interlacer_set_predicted_scanout_ns,
+ * and a library without it yields nullptr.
  */
 #ifndef leia_shared_camera_sink_on_image_timed_VERSION
 typedef struct leia_capture_timing
@@ -174,13 +174,16 @@ typedef void (*leia_shared_camera_sink_on_image_timed)(struct leia_shared_camera
                                                        struct leia_timestamp,
                                                        struct leia_capture_timing const *);
 #define leia_shared_camera_sink_on_image_timed_VERSION (1)
-// Version 1's layout on arm64, as agreed: the library reads struct_size bytes of exactly this.
-static_assert(sizeof(leia_capture_timing) == 32, "leia_capture_timing: version 1 is 32 bytes");
-static_assert(offsetof(leia_capture_timing, struct_size) == 0 && offsetof(leia_capture_timing, exposure_ns) == 8 &&
-                  offsetof(leia_capture_timing, rolling_shutter_skew_ns) == 16 &&
-                  offsetof(leia_capture_timing, timestamp_at) == 24 && offsetof(leia_capture_timing, readout) == 28,
-              "leia_capture_timing: version 1 field offsets");
 #endif
+// Version 1's layout on arm64, as agreed: the library reads struct_size bytes of
+// exactly this. Checked against the SDK's own declaration too, when it has one.
+static_assert(sizeof(struct leia_capture_timing) == 32, "leia_capture_timing: version 1 is 32 bytes");
+static_assert(offsetof(struct leia_capture_timing, struct_size) == 0 &&
+                  offsetof(struct leia_capture_timing, exposure_ns) == 8 &&
+                  offsetof(struct leia_capture_timing, rolling_shutter_skew_ns) == 16 &&
+                  offsetof(struct leia_capture_timing, timestamp_at) == 24 &&
+                  offsetof(struct leia_capture_timing, readout) == 28,
+              "leia_capture_timing: version 1 field offsets");
 
 // Hardware-bring-up debug logging. Gated by XRT_DEBUG_ANDROID_VERBOSE
 // which is passed via cppFlags from the Android Debug build variant
