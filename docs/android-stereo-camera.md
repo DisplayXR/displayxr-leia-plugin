@@ -212,32 +212,75 @@ camera 1 = main.
 
 **Eye order.** In the PUBLISHED frame (after any turn), the lens whose
 centre lies at −x of the other, i.e. on the camera's own left, is the SBS left
-eye. On the tablets' front pair that is the sub lens (T = (+15, 0, 0) mm). The
-source hands the runtime `R_rl`/`T_rl` in its `x_right = R_rl · x_left + T_rl`
-convention.
+eye. Which lens that is depends on the module: on the 15 mm front pair of an
+Android 12 tablet it is the sub lens (block T = (+15, 0, 0) mm), on the 25 mm
+front pair of another tablet model the main lens (served record T =
+(−25, 0, 0) mm). The source hands the runtime `R_rl`/`T_rl` in its
+`x_right = R_rl · x_left + T_rl` convention.
 
 The block's convention is not the same on every module: a tablet's block is
 `x_sub = R · x_main + T`, a phone-class front module's is
 `x_main = R · x_sub + T` (its factory tool took the sub lens as stereoCalibrate's
 first camera). The block cannot tell the two apart, so the HAL's own lens
-poses decide when both lenses publish them (`ACAMERA_LENS_POSE_TRANSLATION`,
-Android sensor-coordinate axes: x right as the user sees the screen, y up). The
-device-frame offset sub − main goes to the upright camera image (x mirrored for
-a front lens, which faces the user; y flipped because image y points down), then
-by (turn − sensor orientation) clockwise into the published frame
-(`leia_scam_pose_sub_side`). When that puts the sub lens on the other side from
-the block, the block is re-read in the other convention (R ← Rᵀ, T ← −Rᵀ T,
-`leia_scam_factory_orient_by_pose`) before anything is derived from it, and one
-WARN says so. No poses, poses at the origin, a reference that cannot be
-compared (UNDEFINED / AUTOMOTIVE), or an offset more than 45° off the published
-x axis: the block decides alone, as before.
+poses may decide (`ACAMERA_LENS_POSE_TRANSLATION`: the lens's optical centre
+in the Android sensor coordinate axes, x right as the user sees the screen in
+the natural orientation, y up, z out of the screen; with reference
+`PRIMARY_CAMERA` relative to the largest lens of that facing, which sits at the
+origin). Only sub − main is used, so it does not matter which lens is the
+origin, and `LENS_POSE_ROTATION` is not needed (it orients the lens, the
+translation is already in device axes). The offset goes to the upright camera
+image (x mirrored for a front lens, which faces the user; y flipped because
+image y points down), then by (turn − sensor orientation) clockwise into the
+published frame (`leia_scam_pose_sub_side`). The published x axis decides.
 
-Measured on the phone-class device: lens 0 (sub) sits at (−15.3, −0.75) mm of
-lens 1 (main), i.e. on the user's left, the front camera's own right, so main
-is the left eye. The block read as `x_sub = R · x_main + T` said the opposite,
-and the depth was inverted. The scan log prints the EFFECTIVE order and what
-decided it (`SBS left = main lens 1 (HAL lens poses; block convention
-swapped)`). `debug.dxr.leia.scam_swap=0|1` still forces the order;
+**The poses decide only when they measure this pair**: |sub − main| must be
+within 15 % of the calibrated baseline (|T| of the block or record being
+oriented, `LEIA_SCAM_POSE_BASELINE_TOL`), the offset must be within 45° of the
+published x axis, and both lenses must share one comparable reference (not
+UNDEFINED / AUTOMOTIVE). When they decide and put the sub lens on the other
+side from the block, the block is re-read in the other convention (R ← Rᵀ,
+T ← −Rᵀ T, `leia_scam_factory_orient_by_pose`) before anything is derived from
+it. Otherwise the block decides alone.
+
+Every known device, with the values its HAL published (rows marked * are the
+ones where the poses decide):
+
+| Device, pair | Sensor orient., turn | HAL poses (mm) | Calibrated baseline | sub − main, published frame | Poses say | Block / record says | Measured correct |
+|---|---|---|---|---|---|---|---|
+| Android 12 tablet, front (lenses 1 + 3) | 270, 0 | main 1 (1.1, −10.0, 0), sub 3 (0, 0, 0) | 15.03 mm (pose 10.1 mm = 67 %) | (+10.0, +1.1): sub at +x | left = main (ignored: wrong length) | left = sub | **left = sub** |
+| same tablet, rear (lenses 0 + 2) | 90, 0 | "same pattern" (one lens ~10 mm off the other) | 30.03 mm | — | ignored: wrong length | its own order | agrees with the block |
+| portrait-natural phone, front (lenses 1 + 0) * | 270, 270 | main 1 (0, 0, 0), sub 0 (−15.3, −0.75, 0) | 14.90 mm (pose 15.3 mm = 103 %) | (+15.3, +0.75): sub at +x | left = main | left = sub (other convention) | **left = main** |
+| second tablet model, front (lenses 1 + 3) | 270, 0 | main 1 (−15.3, −0.75, 0), sub 3 (0, 0, 0) | 24.70 mm (served mirror record; pose 15.3 mm = 62 %) | (+0.75, −15.3): along y | nothing | left = main | **left = main** |
+| second tablet model, rear (lenses 0 + 2) | 90, 0 | main 0 (−15.3, −0.75, 0), sub 2 (0, 0, 0) | 45.15 mm (pose 15.3 mm = 34 %) | (−0.75, −15.3): along y | nothing | left = sub | **left = sub** |
+
+The Android 12 tablet's front poses are 10.1 mm for a 15.03 mm pair and, read
+as the Android definition says, put the main lens on the camera's own left;
+the field measured the opposite (`debug.dxr.leia.scam_swap=1`, left = sub, is
+the right depth). The second tablet model publishes the phone's exact numbers
+(−15.3, −0.75, 0) mm on its lenses 0 and 1, for 25 mm and 45 mm pairs, and the
+same `LENS_POSE_ROTATION` (a half turn about y) on front and rear lenses alike:
+these HALs fill the pose keys with template values, which only the phone's
+module happens to match. No single reading of the definition (negating the poses,
+reversing the turn, dropping the front mirror) makes both that tablet and the
+phone right: each one breaks the phone, whose poses are the right length and
+were measured right. A length check does, and states why: those poses are not
+a measurement of this pair. What the data cannot separate from it is "trust
+the poses only when the main lens is the pose origin" (the tablet's origin is
+its sub lens, the phone's its main lens), which has no basis in the Android
+definition. On a new device, read `dumpsys media.camera` (`lens.poseTranslation`,
+`lens.poseRotation`, `lens.poseReference`, `sensor.orientation` of both
+physical lenses), the plug-in's `pair eye order from the HAL's lens poses` line,
+and check the depth with both `debug.dxr.leia.scam_swap` values.
+
+The scan log prints the inputs and the verdict once per pair (`front pair eye
+order from the HAL's lens poses (reference PRIMARY_CAMERA): main 1 at (...) mm,
+sub 3 at (...) mm; sub - main in the published frame (front: x mirrored, y
+down, then turned 90 deg cw = turn 0 - sensor orientation 270) = (+10.0, +1.1)
+mm, axis x, |sub - main| 10.1 mm = 67 % of the calibrated baseline 15.0 mm
+(must be 85..115 %) -> poses put sub at (no decision), the block at - x; they
+decide NOTHING: ...`), then the EFFECTIVE order and what decided it (`SBS left
+= sub lens 3 (factory block; HAL lens poses ignored, their length is not the
+calibrated baseline)`). `debug.dxr.leia.scam_swap=0|1` still forces the order;
 `debug.dxr.leia.scam_pose=0` ignores the poses.
 
 **Main lens.** On the tablets the main lens is the one the vendor tracking

@@ -295,17 +295,18 @@ main(void)
 			const double p_main[3] = {0.0, 0.0, 0.0};
 			const double p_sub[3] = {-0.01530, -0.00075, 0.0};
 			const double p_none[3] = {0.0, 0.0, 0.0};
+			const double pb_mm = leia_scam_factory_baseline_mm(&pa); // 14.90 mm
 			CHECK(s270.left_is_sub); // the block alone
-			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 270, 270) == 1);
+			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 270, 270, pb_mm, NULL) == 1);
 			struct leia_scam_factory_calib po = pa;
-			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 270, 270) == 1);
+			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 270, 270, NULL, NULL) == 1);
 			struct leia_scam_stream_calib sp;
 			CHECK(leia_scam_stream_calib_from_factory(&po, 4576, 3168, 1280, 960, 1280, 720, 270, &sp));
 			CHECK(!sp.left_is_sub); // (a) left = main
 			CHECK(sp.T_rl_mm[0] < -14.0 && fabs(sp.T_rl_mm[1]) < 1.0);
 			NEAR(sp.k[0][0], s270.k[1][0], 1e-9); // the eyes trade places, intrinsics follow
 			// Agreeing again is a no-op; swapping twice is the identity.
-			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 270, 270) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 270, 270, NULL, NULL) == 0);
 			struct leia_scam_factory_calib twice = pa;
 			leia_scam_factory_swap_convention(&twice);
 			leia_scam_factory_swap_convention(&twice);
@@ -317,29 +318,29 @@ main(void)
 			}
 			// No poses (both at the origin, the usual "not published"): block unchanged.
 			po = pa;
-			CHECK(leia_scam_pose_sub_side(p_none, p_none, true, 270, 270) == 0);
-			CHECK(leia_scam_factory_orient_by_pose(&po, p_none, p_none, true, 270, 270) == -1);
+			CHECK(leia_scam_pose_sub_side(p_none, p_none, true, 270, 270, pb_mm, NULL) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&po, p_none, p_none, true, 270, 270, NULL, NULL) == -1);
 			CHECK(memcmp(&po, &pa, sizeof(po)) == 0);
 			// A pose along the published y axis decides nothing either.
 			const double p_y[3] = {0.0, 0.015, 0.0};
-			CHECK(leia_scam_pose_sub_side(p_main, p_y, true, 270, 270) == 0);
-			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 45, 270) == 0);
+			CHECK(leia_scam_pose_sub_side(p_main, p_y, true, 270, 270, pb_mm, NULL) == 0);
+			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 45, 270, pb_mm, NULL) == 0);
 
 			// (c) The same block on a front pair mounted the other way up (sensor
 			// orientation 90, turned 90): the block alone flips the order relative to
 			// 270, the poses decide it the same way for the same physical layout.
-			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 90, 90) == 1);
+			CHECK(leia_scam_pose_sub_side(p_main, p_sub, true, 90, 90, pb_mm, NULL) == 1);
 			po = pa;
-			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 90, 90) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub, true, 90, 90, NULL, NULL) == 0);
 			CHECK(leia_scam_stream_calib_from_factory(&po, 4576, 3168, 1280, 960, 1280, 720, 90, &sp));
 			CHECK(!sp.left_is_sub && sp.T_rl_mm[0] < 0.0);
 			const double p_sub_r[3] = {0.01530, 0.00075, 0.0}; // mirrored layout
 			po = pa;
-			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub_r, true, 90, 90) == 1);
+			CHECK(leia_scam_factory_orient_by_pose(&po, p_main, p_sub_r, true, 90, 90, NULL, NULL) == 1);
 			CHECK(leia_scam_stream_calib_from_factory(&po, 4576, 3168, 1280, 960, 1280, 720, 90, &sp));
 			CHECK(sp.left_is_sub && sp.T_rl_mm[0] < 0.0);
 			// A rear lens sees the device's +x on its own right: the same offset flips.
-			CHECK(leia_scam_pose_sub_side(p_main, p_sub, false, 270, 270) == -1);
+			CHECK(leia_scam_pose_sub_side(p_main, p_sub, false, 270, 270, pb_mm, NULL) == -1);
 		}
 
 		// (b) Tablets: horizontal pairs, never turned. Front (sensor 270): the block
@@ -351,8 +352,8 @@ main(void)
 			const double z[3] = {0.0, 0.0, 0.0};
 			const double below[3] = {0.0, -0.015, 0.0};
 			struct leia_scam_factory_calib to = tb;
-			CHECK(leia_scam_factory_orient_by_pose(&to, z, z, true, 270, 0) == -1);
-			CHECK(leia_scam_factory_orient_by_pose(&to, z, below, true, 270, 0) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&to, z, z, true, 270, 0, NULL, NULL) == -1);
+			CHECK(leia_scam_factory_orient_by_pose(&to, z, below, true, 270, 0, NULL, NULL) == 0);
 			CHECK(memcmp(&to, &tb, sizeof(to)) == 0);
 			CHECK(leia_scam_stream_calib_from_factory(&to, 3264, 2448, 0, 0, 1280, 720, 0, &st));
 			CHECK(st.left_is_sub);
@@ -361,10 +362,133 @@ main(void)
 			wd(bad, 329, -14.989);
 			CHECK(leia_scam_factory_calib_parse(bad, sizeof(bad), &tb));
 			to = tb;
-			CHECK(leia_scam_factory_orient_by_pose(&to, z, z, false, 90, 0) == -1);
-			CHECK(leia_scam_factory_orient_by_pose(&to, z, below, false, 90, 0) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&to, z, z, false, 90, 0, NULL, NULL) == -1);
+			CHECK(leia_scam_factory_orient_by_pose(&to, z, below, false, 90, 0, NULL, NULL) == 0);
 			CHECK(leia_scam_stream_calib_from_factory(&to, 3264, 2448, 0, 0, 1280, 720, 0, &st));
 			CHECK(!st.left_is_sub);
+		}
+
+		// (d) Every device whose eye order is known in the field, with the values
+		// its HAL published (ACAMERA_LENS_POSE_TRANSLATION, metres, reference
+		// PRIMARY_CAMERA) and the order measured on it (depth not inverted).
+		// The poses decide only when they reproduce the calibrated baseline.
+		{
+			struct leia_scam_pose_eval ev;
+			int bs = 0;
+			struct leia_scam_stream_calib st;
+			const double z[3] = {0.0, 0.0, 0.0};
+
+			// An Android 12 tablet, front pair (logical 5 = lenses 1 + 3, sensor
+			// 270, unturned): the block (x_sub = R x_main + T, T = (+15.03, 0, 0)
+			// mm) puts sub at -x, left = sub, which is CORRECT (forced
+			// scam_swap=1 shows the right depth). Its HAL publishes main 1 at
+			// (1.1, -10.0, 0) mm with sub 3 at the origin: 10.1 mm, 67 % of the
+			// calibrated 15.03 mm, and taken at face value on the wrong side
+			// (published offset (+10.0, +1.1) mm: sub at +x). Trusting them
+			// inverted the depth; they now decide nothing.
+			struct leia_scam_factory_calib lp;
+			CHECK(leia_scam_factory_calib_parse(blk, sizeof(blk), &lp));
+			lp.T[0] = 15.03;
+			const double lp_main[3] = {0.0011, -0.0100, 0.0}, lp_sub[3] = {0.0, 0.0, 0.0};
+			CHECK(leia_scam_pose_sub_side(lp_main, lp_sub, true, 270, 0, 15.03, &ev) == 0);
+			CHECK(ev.why == LEIA_SCAM_POSE_LENGTH);
+			CHECK(ev.turn_deg == 90);
+			NEAR(ev.offset_mm[0], 10.0, 1e-9);
+			NEAR(ev.offset_mm[1], 1.1, 1e-9);
+			NEAR(ev.length_mm, sqrt(1.1 * 1.1 + 10.0 * 10.0), 1e-9);
+			CHECK(ev.ratio > 0.66 && ev.ratio < 0.68);
+			struct leia_scam_factory_calib lo = lp;
+			CHECK(leia_scam_factory_orient_by_pose(&lo, lp_main, lp_sub, true, 270, 0, &ev, &bs) == -1);
+			CHECK(bs == -1);
+			CHECK(memcmp(&lo, &lp, sizeof(lo)) == 0);
+			CHECK(leia_scam_stream_calib_from_factory(&lo, 3264, 2448, 1280, 960, 1280, 720, 0, &st));
+			CHECK(st.left_is_sub); // left = sub lens 3
+
+			// The same tablet, rear pair (logical 4 = lenses 0 + 2, sensor 90,
+			// baseline 30.03 mm): the report says its poses follow the same
+			// pattern (one lens at the origin, the other ~10 mm off it) and agree
+			// with its block. Whichever lens sits at the origin and whichever side
+			// the block puts sub on, 10 mm is a third of 30 mm: the block decides,
+			// so the rear's order cannot move with this rule.
+			for (int origin_is_sub = 0; origin_is_sub < 2; origin_is_sub++) {
+				for (int sign = -1; sign <= 1; sign += 2) {
+					struct leia_scam_factory_calib r = lp, ro;
+					r.T[0] = 30.03 * sign;
+					ro = r;
+					const double *m = origin_is_sub ? lp_main : z, *sb = origin_is_sub ? z : lp_main;
+					CHECK(leia_scam_factory_orient_by_pose(&ro, m, sb, false, 90, 0, &ev, &bs) == -1);
+					CHECK(ev.why == LEIA_SCAM_POSE_LENGTH);
+					CHECK(memcmp(&ro, &r, sizeof(ro)) == 0);
+				}
+			}
+
+			// A portrait-natural phone, front pair (logical 2 = lenses 1 + 0,
+			// sensor 270, turned 270): main 1 at the origin, sub 0 at
+			// (-15.3, -0.75, 0) mm = 15.32 mm, 103 % of the block's 14.90 mm. The
+			// poses decide: sub at +x (published offset (+15.3, +0.75) mm), left =
+			// main, which is CORRECT (positive disparity, face upright); the block
+			// read as x_sub = R x_main + T alone says left = sub.
+			const double ph_main[3] = {0.0, 0.0, 0.0}, ph_sub[3] = {-0.0153, -0.00075, 0.0};
+			struct leia_scam_factory_calib po = pa;
+			CHECK(leia_scam_factory_orient_by_pose(&po, ph_main, ph_sub, true, 270, 270, &ev, &bs) == 1);
+			CHECK(ev.why == LEIA_SCAM_POSE_DECIDES && ev.side == 1 && bs == -1 && ev.turn_deg == 0);
+			NEAR(ev.offset_mm[0], 15.3, 1e-9);
+			NEAR(ev.offset_mm[1], 0.75, 1e-9);
+			CHECK(ev.ratio > 1.02 && ev.ratio < 1.04);
+			CHECK(leia_scam_stream_calib_from_factory(&po, 4576, 3168, 1280, 960, 1280, 720, 270, &st));
+			CHECK(!st.left_is_sub); // left = main lens 1
+
+			// A second tablet model, front (logical 5 = lenses 1 + 3, sensor 270):
+			// its served mirror record (x_sub = R x_main + T, T = (-25.02, 0.01,
+			// 0.00) mm, 24.70 mm) decides: left = main lens 1, CORRECT. Its HAL
+			// publishes the phone's very numbers on lens 1 (and on rear lens 0):
+			// (-15.3, -0.75, 0) mm, the others at the origin: 62 % of 24.70 mm
+			// (and along the published y axis): they decide nothing.
+			struct leia_scam_factory_calib np = lp, no;
+			np.T[0] = -25.015269088222244;
+			np.T[1] = 0.013857612014705938;
+			np.T[2] = -0.002862206078678098;
+			no = np;
+			CHECK(leia_scam_factory_orient_by_pose(&no, ph_sub, z, true, 270, 0, &ev, &bs) == -1);
+			CHECK(ev.why == LEIA_SCAM_POSE_LENGTH && bs == 1);
+			CHECK(ev.ratio > 0.61 && ev.ratio < 0.63);
+			NEAR(ev.offset_mm[0], 0.75, 1e-9); // along y: off-axis as well
+			NEAR(ev.offset_mm[1], -15.3, 1e-9);
+			CHECK(memcmp(&no, &np, sizeof(no)) == 0);
+			CHECK(leia_scam_factory_orient_by_pose(&no, z, z, true, 270, 0, &ev, &bs) == -1);
+			CHECK(ev.why == LEIA_SCAM_POSE_NOT_PUBLISHED);
+			CHECK(leia_scam_stream_calib_from_factory(&no, 3264, 2448, 1280, 960, 1280, 960, 0, &st));
+			CHECK(!st.left_is_sub);
+			// Rear (logical 4 = lenses 0 + 2, sensor 90, 45.15 mm): the block puts
+			// sub at -x: left = sub lens 2, CORRECT; main 0 at (-15.3, -0.75, 0)
+			// mm, sub 2 at the origin = 34 %: nothing.
+			np.T[0] = 45.15;
+			np.T[1] = np.T[2] = 0.0;
+			no = np;
+			CHECK(leia_scam_factory_orient_by_pose(&no, ph_sub, z, false, 90, 0, &ev, &bs) == -1);
+			CHECK(ev.why == LEIA_SCAM_POSE_LENGTH && bs == -1);
+			CHECK(leia_scam_stream_calib_from_factory(&no, 4208, 3120, 1280, 960, 1280, 720, 0, &st));
+			CHECK(st.left_is_sub);
+
+			// The bounds of the length check: 85.1 % and 114.9 % decide, just outside
+			// does not; no calibrated baseline decides nothing.
+			const double at85[3] = {0.0, -0.851 * 0.01503, 0.0}, at115[3] = {0.0, -1.149 * 0.01503, 0.0};
+			const double at84[3] = {0.0, -0.84 * 0.01503, 0.0}, at116[3] = {0.0, -1.16 * 0.01503, 0.0};
+			CHECK(leia_scam_pose_sub_side(z, at85, true, 270, 0, 15.03, NULL) == -1);
+			CHECK(leia_scam_pose_sub_side(z, at115, true, 270, 0, 15.03, NULL) == -1);
+			CHECK(leia_scam_pose_sub_side(z, at84, true, 270, 0, 15.03, &ev) == 0 && ev.why == LEIA_SCAM_POSE_LENGTH);
+			CHECK(leia_scam_pose_sub_side(z, at116, true, 270, 0, 15.03, &ev) == 0 && ev.why == LEIA_SCAM_POSE_LENGTH);
+			CHECK(leia_scam_pose_sub_side(z, at85, true, 270, 0, 0.0, &ev) == 0 && ev.why == LEIA_SCAM_POSE_BAD_INPUT);
+			// Poses of the tablet's real length on the side the field measured
+			// (sub below main, i.e. main at +10 / +15 mm) agree with the block.
+			const double lp_main_ok[3] = {-0.0011, 0.01503, 0.0};
+			lo = lp;
+			CHECK(leia_scam_factory_orient_by_pose(&lo, lp_main_ok, lp_sub, true, 270, 0, &ev, &bs) == 0);
+			// ... and on the other side they would still swap it: a consistent pose
+			// keeps its authority.
+			const double lp_main_far[3] = {0.0011, -0.01503, 0.0};
+			lo = lp;
+			CHECK(leia_scam_factory_orient_by_pose(&lo, lp_main_far, lp_sub, true, 270, 0, &ev, &bs) == 1);
 		}
 
 		// The tablets' blocks centre on their array: the array is kept.

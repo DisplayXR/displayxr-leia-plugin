@@ -150,18 +150,54 @@ leia_scam_factory_swap_convention(struct leia_scam_factory_calib *f);
  * sensor image turned by @p rot_cw, and the sensor image is the upright image
  * turned back by @p sensor_orientation.
  *
+ * The poses decide only when they MEASURE this pair: the length of sub - main
+ * must be within LEIA_SCAM_POSE_BASELINE_TOL of @p baseline_mm, the
+ * calibrated baseline (|T| of the block or record being oriented). A HAL can
+ * publish poses that are not this pair's geometry (an Android 12 tablet's
+ * front pair: lens 1 at (1.1, -10.0, 0) mm of lens 3, 10.1 mm against a
+ * calibrated 15.0 mm, and on the wrong side: trusting them inverted the
+ * depth). Such poses decide nothing and the block keeps its own order.
+ *
  * Returns +1 when the sub lens is at +x (main is then the camera's own left,
  * the SBS left eye), -1 when it is at -x, and 0 when the poses decide nothing:
  * a sensor orientation that is not a multiple of 90, a baseline outside
- * 1..200 mm (both lenses at the origin is the usual "not published"), or an
- * offset less than ~45 degrees from the published x axis.
+ * 1..200 mm (both lenses at the origin is the usual "not published"), no
+ * calibrated baseline, a length that does not match it, or an offset less
+ * than ~45 degrees from the published x axis. @p ev (may be NULL) receives
+ * the inputs and the reason, for the log.
  */
+#define LEIA_SCAM_POSE_BASELINE_TOL 0.15
+
+enum leia_scam_pose_why
+{
+	LEIA_SCAM_POSE_DECIDES = 0,
+	LEIA_SCAM_POSE_BAD_INPUT,     //!< no poses / orientation / baseline to work with
+	LEIA_SCAM_POSE_NOT_PUBLISHED, //!< |sub - main| outside 1..200 mm (both at the origin)
+	LEIA_SCAM_POSE_LENGTH,        //!< |sub - main| is not the calibrated baseline
+	LEIA_SCAM_POSE_OFF_AXIS,      //!< more than 45 deg from the published x axis
+};
+
+struct leia_scam_pose_eval
+{
+	//! sub - main in the published frame (x right, y down), mm.
+	double offset_mm[2];
+	//! |sub - main| in 3D, mm, and as a fraction of the calibrated baseline.
+	double length_mm, ratio;
+	//! Clockwise turn applied after the upright-image step: rot_cw - sensor_orientation, 0..270.
+	int32_t turn_deg;
+	//! +1 / -1 / 0 as returned.
+	int side;
+	enum leia_scam_pose_why why;
+};
+
 int
 leia_scam_pose_sub_side(const double main_t[3],
                         const double sub_t[3],
                         bool front,
                         int32_t sensor_orientation,
-                        uint32_t rot_cw);
+                        uint32_t rot_cw,
+                        double baseline_mm,
+                        struct leia_scam_pose_eval *ev);
 
 //! One sensor readout mode: its output size and its frame rate.
 struct leia_scam_sensor_mode
@@ -241,8 +277,11 @@ leia_scam_track_intrinsics_from_config(double fx,
  * leia_scam_pose_sub_side() decides and the block, read in this file's
  * convention and turned by @p rot_cw, puts the sub lens on the other side,
  * swap the block's convention (leia_scam_factory_swap_convention) in place.
+ * The calibrated baseline the poses must reproduce is the block's |T|.
  * Returns 1 when it swapped, 0 when the poses agree, -1 when the poses decide
- * nothing (the block is then left as it is).
+ * nothing (the block is then left as it is). @p ev (may be NULL) receives the
+ * pose evaluation; @p block_side (may be NULL) the side the block alone puts
+ * the sub lens on along the published x axis (+1 / -1).
  */
 int
 leia_scam_factory_orient_by_pose(struct leia_scam_factory_calib *f,
@@ -250,7 +289,9 @@ leia_scam_factory_orient_by_pose(struct leia_scam_factory_calib *f,
                                  const double sub_t[3],
                                  bool front,
                                  int32_t sensor_orientation,
-                                 uint32_t rot_cw);
+                                 uint32_t rot_cw,
+                                 struct leia_scam_pose_eval *ev,
+                                 int *block_side);
 
 /*!
  * The size the factory block's intrinsics are expressed at. Usually the
