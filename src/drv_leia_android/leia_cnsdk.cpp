@@ -10,6 +10,7 @@
 
 #include "leia_cnsdk.h"
 #include "leia_noface_hold.h"
+#include "leia_roll_frame.h"
 #include "leia_stereo_camera_android.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_user_calib.h"
@@ -439,6 +440,10 @@ struct leia_cnsdk
 	float eyes_held_l[3]{0, 0, 0};
 	float eyes_held_r[3]{0, 0, 0};
 	int64_t eyes_held_ns{0};
+	// The head-roll fallback's quarter turn, measured against served eye pairs
+	// per display orientation (leia_roll_frame.h). Same threading as the unit
+	// latch above (the viewer query's callers).
+	struct leia_roll_frame roll_frame{-1, 0, false, 0, 0};
 
 	// End of the "nobody is there" hold of leia_cnsdk_get_viewer (monotonic ns,
 	// 0 = none; leia_noface_hold.h). Atomic: the query comes from whichever
@@ -2763,8 +2768,9 @@ leia_cnsdk_get_jni(void **out_vm, void **out_ctx)
  * @param[in,out] pos    xyz in meters, rewritten in place.
  * @param[out]    steps  Optional: the 90° step count applied, for logging.
  */
-static void
-orient_display_point(struct leia_cnsdk *cnsdk, float pos[3], int *out_steps)
+//! The quarter turns orient_display_point applies now (0..3).
+static int
+display_orientation_steps(struct leia_cnsdk *cnsdk)
 {
 	const int natural = cnsdk->natural_orientation.load(std::memory_order_relaxed);
 	const enum leia_orientation cur = leia_core_get_orientation(cnsdk->core);
@@ -2772,6 +2778,13 @@ orient_display_point(struct leia_cnsdk *cnsdk, float pos[3], int *out_steps)
 	if (natural >= 0 && (int)cur >= 0) {
 		steps = (((natural - (int)cur) % 4) + 4) % 4; // inverse: (natural - current), × 90°
 	}
+	return steps;
+}
+
+static void
+orient_display_point(struct leia_cnsdk *cnsdk, float pos[3], int *out_steps)
+{
+	const int steps = display_orientation_steps(cnsdk);
 	switch (steps) {
 	case 1: { float t = pos[0]; pos[0] = -pos[1]; pos[1] = t; break; }  //  90°: (-y,  x)
 	case 2: { pos[0] = -pos[0]; pos[1] = -pos[1]; break; }              // 180°: (-x, -y)
@@ -3316,7 +3329,15 @@ primary_eyes_impl(
 		const float fz = cnsdk->listener_face_z_mm.load(std::memory_order_relaxed) +
 		                 cnsdk->camera_center_z_m * 1000.0f;
 		const float sign = prop_override("debug.dxr.leia.roll_sign", false) ? 1.0f : -1.0f;
-		const float roll = sign * cnsdk->listener_roll_rad.load(std::memory_order_relaxed);
+		const float detector_roll = sign * cnsdk->listener_roll_rad.load(std::memory_order_relaxed);
+		// The detector roll is display-relative on some devices only: add the
+		// quarter turn measured against served eye pairs in this orientation
+		// (leia_roll_frame.h). setprop debug.dxr.leia.roll_snap 0 = the old
+		// behaviour (detector roll as is).
+		const float roll = prop_override("debug.dxr.leia.roll_snap", true)
+		                       ? leia_roll_frame_apply(&cnsdk->roll_frame, detector_roll,
+		                                               display_orientation_steps(cnsdk))
+		                       : detector_roll;
 		const float half_ipd_mm = 32.5f;
 		tier4_dx_mm = half_ipd_mm * cosf(roll);
 		tier4_dy_mm = half_ipd_mm * sinf(roll);
@@ -3351,6 +3372,20 @@ primary_eyes_impl(
 			const float t = out_left[i];
 			out_left[i] = out_right[i];
 			out_right[i] = t;
+		}
+	}
+	// A MEASURED pair (every tier but the roll fallback): teach the fallback
+	// which quarter turn its detector roll is off by in this orientation.
+	if (!tier4_display_offset && cnsdk->listener_roll_valid.load(std::memory_order_relaxed)) {
+		const float sign = prop_override("debug.dxr.leia.roll_sign", false) ? 1.0f : -1.0f;
+		const float measured = atan2f(out_right[1] - out_left[1], out_right[0] - out_left[0]);
+		const float detector = sign * cnsdk->listener_roll_rad.load(std::memory_order_relaxed);
+		const int steps = display_orientation_steps(cnsdk);
+		if (leia_roll_frame_observe(&cnsdk->roll_frame, measured, detector, steps)) {
+			// One line per latch (an orientation change or a different offset).
+			U_LOG_W("HW_EYES: roll fallback offset latched: %d x 90 deg in orientation step %d "
+			        "(measured pair %.1f deg, detector roll %.1f deg)",
+			        cnsdk->roll_frame.quarter, steps, measured * 57.2958f, detector * 57.2958f);
 		}
 	}
 	if (tier4_display_offset) {

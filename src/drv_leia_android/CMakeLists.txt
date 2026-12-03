@@ -124,6 +124,10 @@ set(DRV_LEIA_ANDROID_SOURCES
     # host-tested (tests/test_noface_hold.c, Linux CI).
     leia_noface_hold.c
     leia_noface_hold.h
+    # The head-roll fallback's quarter turn, measured per orientation. Pure C,
+    # host-tested (tests/test_roll_frame.c, Linux CI).
+    leia_roll_frame.c
+    leia_roll_frame.h
     # Hold the stereo camera's open while the runtime says the platform would
     # refuse it. Pure C, host-tested (tests/test_camera_access_gate.c, Linux CI).
     leia_camera_access_gate.c
