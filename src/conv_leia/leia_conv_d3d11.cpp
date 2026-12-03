@@ -19,6 +19,7 @@
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -191,9 +192,63 @@ struct leia_conv_d3d11
 	D3D11_TEXTURE2D_DESC in_desc = {};
 	ID3D11Texture2D *staging = nullptr; //!< CPU-target readback
 	D3D11_TEXTURE2D_DESC staging_desc = {};
+
+	//! DXR_LEIA_LIFT_STAGE_LOG: what this module costs per convert, outside the
+	//! lift's own breakdown. 7/8 EMA in ns, 0 = none yet. import = acquire +
+	//! copy to in_tex, write = the resample draw + copy into each target summed
+	//! over the convert's layers, finish = the release signals + flush/drain.
+	//! No locking: [S] slots are serialised (see the file header).
+	uint64_t ema_import_ns = 0;
+	uint64_t ema_write_ns = 0;
+	uint64_t ema_finish_ns = 0;
+	uint64_t write_acc_ns = 0; //!< writes of the convert in progress
+	uint64_t converts = 0;
 };
 
 namespace {
+
+/*!
+ * DXR_LEIA_LIFT_STAGE_LOG=<n>: see leia_lift_neurd.cpp's stage_log_every, whose
+ * line this one completes. Same variable, so one setting times both halves.
+ */
+uint64_t
+stage_log_every()
+{
+	static const uint64_t n = []() -> uint64_t {
+		const char *e = getenv("DXR_LEIA_LIFT_STAGE_LOG");
+		if (e == nullptr || *e == '\0') {
+			return 0;
+		}
+		char *end = nullptr;
+		const unsigned long long v = strtoull(e, &end, 10);
+		return (end != e && v > 0 && v <= 100000ull) ? (uint64_t)v : 0;
+	}();
+	return n;
+}
+
+//! QPC in ns; 0 when the stage log is off, so callers can skip the maths.
+uint64_t
+stage_now_ns()
+{
+	if (stage_log_every() == 0) {
+		return 0;
+	}
+	static const double to_ns = []() {
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		return 1e9 / (double)f.QuadPart;
+	}();
+	LARGE_INTEGER t;
+	QueryPerformanceCounter(&t);
+	return (uint64_t)((double)t.QuadPart * to_ns);
+}
+
+//! 7/8 EMA, seeded by the first sample.
+void
+stage_ema(uint64_t &slot, uint64_t sample)
+{
+	slot = slot == 0 ? sample : (slot * 7 + sample) / 8;
+}
 
 void
 check_lost(leia_conv_d3d11 *d)
@@ -697,6 +752,7 @@ leia_conv_d3d11_import_input(
 		return false;
 	}
 	*out_tex = nullptr;
+	const uint64_t t_import = stage_now_ns();
 	age_cache(d);
 	const uint32_t w = img->width, h = img->height;
 	if (w == 0 || h == 0 || w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
@@ -755,6 +811,10 @@ leia_conv_d3d11_import_input(
 		U_LOG_W("Leia conversion: input memory kind 0x%x not importable", img->memory_kind);
 		return false;
 	}
+	if (t_import != 0) {
+		stage_ema(d->ema_import_ns, stage_now_ns() - t_import);
+		d->write_acc_ns = 0; // a fresh convert: the writes below are its own
+	}
 	*out_tex = d->in_tex;
 	*out_w = w;
 	*out_h = h;
@@ -773,6 +833,7 @@ leia_conv_d3d11_write(struct leia_conv_d3d11 *d,
 	if (d == nullptr || img == nullptr || src == nullptr || d->lost || img->width == 0 || img->height == 0) {
 		return false;
 	}
+	const uint64_t t_write = stage_now_ns();
 	age_cache(d);
 	auto *src_tex = static_cast<ID3D11Texture2D *>(src);
 	const uint32_t w = img->width, h = img->height;
@@ -802,6 +863,9 @@ leia_conv_d3d11_write(struct leia_conv_d3d11 *d,
 			       static_cast<const uint8_t *>(map.pData) + (size_t)y * map.RowPitch, (size_t)w * bpp);
 		}
 		d->ctx->Unmap(d->staging, 0);
+		if (t_write != 0) {
+			d->write_acc_ns += stage_now_ns() - t_write;
+		}
 		return true;
 	}
 
@@ -829,6 +893,9 @@ leia_conv_d3d11_write(struct leia_conv_d3d11 *d,
 	D3D11_BOX box = {0, 0, 0, cw, ch, 1};
 	d->ctx->CopySubresourceRegion(t->tex, D3D11CalcSubresource(0, layer, td.MipLevels), 0, 0, 0, rt->tex, 0, &box);
 	queue_release(d, img, t);
+	if (t_write != 0) {
+		d->write_acc_ns += stage_now_ns() - t_write;
+	}
 	return true;
 }
 
@@ -838,12 +905,25 @@ leia_conv_d3d11_finish(struct leia_conv_d3d11 *d)
 	if (d == nullptr || d->ctx == nullptr) {
 		return false;
 	}
+	const uint64_t t_finish = stage_now_ns();
 	bool ok = signal_pending(d);
 	if (d->drain_needed) {
 		d->drain_needed = false;
 		ok = drain(d) && ok;
 	} else {
 		d->ctx->Flush();
+	}
+	if (t_finish != 0) {
+		stage_ema(d->ema_finish_ns, stage_now_ns() - t_finish);
+		stage_ema(d->ema_write_ns, d->write_acc_ns);
+		d->write_acc_ns = 0;
+		if (++d->converts % stage_log_every() == 0) {
+			U_LOG_W("Leia conversion: provider d3d11 %.2f ms = import %.2f + write %.2f + finish %.2f "
+			        "(EMA, %llu converts; the lift's own line covers what sits between them)",
+			        (double)(d->ema_import_ns + d->ema_write_ns + d->ema_finish_ns) / 1e6,
+			        (double)d->ema_import_ns / 1e6, (double)d->ema_write_ns / 1e6,
+			        (double)d->ema_finish_ns / 1e6, (unsigned long long)d->converts);
+		}
 	}
 	// Keyless imports were for this call only.
 	for (size_t i = 0; i < d->textures.size();) {
