@@ -85,7 +85,7 @@ constexpr float kEyeViewerDistM = 0.5f;
 
 /*
  * Frames in flight (runtime#2905). The runtime's XR_DXR_weave engine keeps up to
- * `debug.dxr.weave_frames` (default 2) weaves in flight; this DP rings everything
+ * `debug.dxr.weave_frames` (default 1) weaves in flight; this DP rings everything
  * one weave writes or re-signals the same way, so a weave only ever waits for its
  * OWN slot's previous use, `frame_count` weaves ago, instead of the weave before
  * it. Shared objects (pipelines, render passes, samplers, framebuffer caches) are
@@ -344,17 +344,19 @@ cur_frame(struct leia_dp_cnsdk *impl)
 }
 
 /*
- * Ring depth, read once per process: `debug.dxr.weave_frames` (1..3, default 2),
+ * Ring depth, read once per process: `debug.dxr.weave_frames` (1..3, default 1),
  * the SAME property the runtime's XR_DXR_weave engine sizes its own frame ring
  * by (runtime#2905), so one knob moves both ends together. 1 is the pre-ring
- * behaviour, every weave waiting for the one before it: the A/B baseline.
+ * behaviour, every weave waiting for the one before it. 2 is opt-in: it removes
+ * the submit wait on the direct weave path but adds a frame of content latency,
+ * and gains nothing when the app is GPU-bound.
  */
 static uint32_t
 weave_frames_wanted()
 {
 	static uint32_t cached = 0;
 	if (cached == 0) {
-		uint32_t n = 2;
+		uint32_t n = 1;
 #ifdef XRT_OS_ANDROID
 		char buf[PROP_VALUE_MAX] = {0};
 		if (__system_property_get("debug.dxr.weave_frames", buf) > 0) {
