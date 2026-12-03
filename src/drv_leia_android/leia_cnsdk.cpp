@@ -1746,6 +1746,25 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 	leia_core_init_configuration_set_face_tracking_runtime(
 	    config, LEIA_FACE_TRACKING_RUNTIME_IN_SERVICE);
 
+#ifdef XRT_OS_ANDROID
+	// debug.dxr.leia.tracking_fps=<n> — EXPERIMENT, off by default (unset / 0 =
+	// no request: the tracking service picks its own capture rate). It asks the
+	// service for a preferred tracking rate for this client; whether and how
+	// the service honours it is the service's business. For measuring how much
+	// of a busy device's load is the tracker's camera at its full rate (the
+	// rear stereo pair + the tracker's own lens are three sensors streaming).
+	{
+		char buf[PROP_VALUE_MAX] = {0};
+		const int fps = __system_property_get("debug.dxr.leia.tracking_fps", buf) > 0 ? atoi(buf) : 0;
+		if (fps > 0 && fps <= 240) {
+			leia_core_init_configuration_set_face_tracking_preferred_fps(config, fps);
+			U_LOG_W("HW_DBG_CNSDK: debug.dxr.leia.tracking_fps=%d — preferred tracking rate requested "
+			        "from the tracking service (experiment; unset = the service's own rate)",
+			        fps);
+		}
+	}
+#endif
+
 	// NOTE: tried config-time auto enable/start + check_permission(false) to
 	// "start in 3D", but it regressed the device's 3D activation (lost the
 	// system Present3D / mode3D=true engagement that the worker-driven path
