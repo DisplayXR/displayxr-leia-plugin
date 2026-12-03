@@ -302,6 +302,15 @@ leia_scam_pick_fast_rate(const int32_t *table,
 }
 
 int
+leia_scam_rear_default_rate(int fast_rate)
+{
+	if (fast_rate <= 30) {
+		return 30;
+	}
+	return fast_rate < LEIA_SCAM_REAR_DEFAULT_FPS ? fast_rate : LEIA_SCAM_REAR_DEFAULT_FPS;
+}
+
+int
 leia_scam_find_still_mode(const struct leia_scam_mode *modes, size_t n, uint32_t w, uint32_t h)
 {
 	int best = -1;
