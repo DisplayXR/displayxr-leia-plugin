@@ -904,10 +904,38 @@ test_fast_rate(void)
 	CHECK(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 0, 0, NULL) == 0);
 }
 
+/*
+ * The rear stream's default rate (leia_scam_rear_default_rate): 45 while the
+ * binned mode is listed faster, never above the listed rate, and the full
+ * array's 30 without a faster whole-field mode.
+ */
+static void
+test_rear_default_rate(void)
+{
+	const int32_t rear[] = {4, 3, 4208, 3120, 30, 2104, 1560, 59, 1280, 720, 90, 1280, 720, 120};
+	const size_t n = sizeof(rear) / sizeof(rear[0]);
+	CHECK(LEIA_SCAM_REAR_DEFAULT_FPS == 45);
+	// The tablet: the binned mode is listed at 59, the stream asks for 45.
+	CHECK(leia_scam_rear_default_rate(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 1920, 1440, NULL)) == 45);
+	CHECK(leia_scam_rear_default_rate(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 1280, 960, NULL)) == 45);
+	// A capture the binned mode does not cover: the full array.
+	CHECK(leia_scam_rear_default_rate(leia_scam_pick_fast_rate(rear, n, 4208, 3120, 2560, 1920, NULL)) == 30);
+	// Never above the listed rate (a slower binned mode is asked at its own rate).
+	CHECK(leia_scam_rear_default_rate(40) == 40);
+	CHECK(leia_scam_rear_default_rate(45) == 45);
+	CHECK(leia_scam_rear_default_rate(60) == 45);
+	CHECK(leia_scam_rear_default_rate(120) == 45);
+	// No faster mode, or the lenses disagree (the caller passes 0): 30.
+	CHECK(leia_scam_rear_default_rate(0) == 30);
+	CHECK(leia_scam_rear_default_rate(30) == 30);
+	CHECK(leia_scam_rear_default_rate(-1) == 30);
+}
+
 int
 main(void)
 {
 	test_fast_rate();
+	test_rear_default_rate();
 	test_phase_lock();
 	test_pairing();
 	test_regions();

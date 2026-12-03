@@ -198,7 +198,8 @@ leia_scam_build_modes(uint32_t array_w,
  * not upscaled), and runs faster than the full-array mode. The highest such
  * rate wins and is returned EXACTLY as listed: the HAL picks the sensor mode
  * by the requested rate, and a rate just above (60 for a 59 fps mode) selects
- * a cropped high-speed mode instead (measured: 42 irregular fps).
+ * a cropped high-speed mode instead (measured: 42 irregular fps). A rate
+ * below it keeps the mode (leia_scam_rear_default_rate asks for less).
  *
  * @p out_full_fps (may be NULL) gets the rate of the full-array mode (0 when
  * not listed): a still request carrying that rate is read out from the full
@@ -214,6 +215,37 @@ leia_scam_pick_fast_rate(const int32_t *table,
                          uint32_t cap_w,
                          uint32_t cap_h,
                          int *out_full_fps);
+
+/*!
+ * The rear pair's default stream rate when its sensors' binned whole-field
+ * mode covers the capture. Not the mode's listed rate (59 on the tablet): the
+ * HAL keeps the binned mode for any request from 36 up to that rate and only
+ * stretches the frame duration to 1/n (measured: 36..59 all read out in
+ * 16.38 ms from the whole array).
+ *
+ * Why 45: on an Android 13 tablet whose head tracker streams its own lens at
+ * 90 fps, the three sensors sustain about 180 frames/s in total. Measured with
+ * a simulated viewer (DXR Camera, 1920x1440 per lens, 26 s windows):
+ *  - rear asked at 59: it delivers ~49, the tracker is starved to ~73 (200-270
+ *    HAL frame drops per 5 s, all on the tracker's lens) and the app renders
+ *    35-37 fps;
+ *  - rear asked at 45: it delivers 45.0, the tracker keeps 87-90 (no drops once
+ *    settled) and the app renders 52-58 fps;
+ *  - 48 and above start dropping tracker frames again (48: 87 fps, drops in
+ *    the settled windows; 50: 79-87; 54: 84).
+ * debug.dxr.leia.scam_rear_fps=<n> still asks for any rate.
+ */
+#define LEIA_SCAM_REAR_DEFAULT_FPS 45
+
+/*!
+ * The rate a rear stream asks for by default, from @p fast_rate (what
+ * leia_scam_pick_fast_rate returned for the capture on both lenses, 0 when
+ * they differ or no mode qualifies): LEIA_SCAM_REAR_DEFAULT_FPS, or the
+ * binned mode's own rate when that is lower; 30 (the full array) when there
+ * is no faster whole-field mode.
+ */
+int
+leia_scam_rear_default_rate(int fast_rate);
 
 /*!
  * Find the listed mode that a still request of @p w x @p h per eye names: an

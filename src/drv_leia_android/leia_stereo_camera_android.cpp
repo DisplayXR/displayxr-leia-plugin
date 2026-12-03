@@ -2927,12 +2927,15 @@ struct xrt_plugin_stereo_camera
 	 * binned mode of the whole array (the tablet: 2104x1560 at 59 fps beside
 	 * 4208x3120 at 30): half the read-out time (16.4 ms against 32.5 ms), and
 	 * a frame reaches us ~50-65 ms after its stamp instead of 70-130 ms. The
-	 * HAL chooses the sensor mode from the requested rate alone, so the stream
-	 * asks for exactly the binned mode's rate whenever that mode covers the
-	 * capture, and a still from the JPEG outputs asks for the full array's
-	 * rate (full_fps) so that its pixels are real (build_session_locked).
-	 * The fast_fps_* fallback rules above apply to it unchanged.
-	 * debug.dxr.leia.scam_rear_fps=auto|30|<n> overrides it (30 = as before).
+	 * HAL chooses the sensor mode from the requested rate alone (any rate from
+	 * 36 up to the binned mode's listed rate keeps the binned mode), so the
+	 * stream asks for 45 fps (LEIA_SCAM_REAR_DEFAULT_FPS, not the listed 59:
+	 * at 59 the tablet's three sensors starve the head tracker's lens) whenever
+	 * that mode covers the capture, and a still from the JPEG outputs asks for
+	 * the full array's rate (full_fps) so that its pixels are real
+	 * (build_session_locked). The fast_fps_* fallback rules above apply to it
+	 * unchanged. debug.dxr.leia.scam_rear_fps=auto|30|<n> overrides it (30 = the
+	 * full array, 59 = the binned mode's listed rate).
 	 */
 	std::vector<int32_t> sensor_modes[2]; //!< the HAL's sensor mode table of the main / sub lens (rear)
 	int full_fps{0};                      //!< the full-array mode's rate by those tables (0 = not listed)
@@ -3624,8 +3627,9 @@ pick_rear_fps(xrt_plugin_stereo_camera *c)
 	           c->fast_fps_listed ? "list a faster whole-field mode" : "list no faster whole-field mode both share",
 	           c->full_fps, c->fast_fps_forced ? "; rate forced by debug.dxr.leia.scam_rear_fps" : "");
 	if (c->fast_fps_listed) {
-		SCAM_LOG_W("leia stereo camera (android): rear pair rate: %d fps at the default capture %ux%u", a, d.cap_w,
-		           d.cap_h);
+		SCAM_LOG_W("leia stereo camera (android): rear pair rate: binned mode listed at %d fps at the default capture "
+		           "%ux%u; the stream asks for %d (LEIA_SCAM_REAR_DEFAULT_FPS: the head tracker's lens keeps its rate)",
+		           a, d.cap_w, d.cap_h, leia_scam_rear_default_rate(a));
 	}
 }
 
@@ -3641,7 +3645,14 @@ rear_fps_for(const xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h)
 	                                       cap_w, cap_h, nullptr);
 	const int b = leia_scam_pick_fast_rate(c->sensor_modes[1].data(), c->sensor_modes[1].size(), d.array_w, d.array_h,
 	                                       cap_w, cap_h, nullptr);
-	return a > 30 && a == b ? a : 30;
+	// Not the binned mode's listed rate (59 on the tablet) but 45: on an Android
+	// 13 tablet with the head tracker's own lens streaming at 90 fps, the three
+	// sensors sustain about 180 frames/s in total. Rear asked at 59 delivers ~49,
+	// with the tracker starved to ~73 and the app rendering 35-37 fps; rear at 45
+	// delivers 45 with the tracker at 87-90 and render 52-58
+	// (LEIA_SCAM_REAR_DEFAULT_FPS, leia_stereo_camera_android_modes.h). Any rate
+	// from 36 up to the listed one keeps the binned whole-field mode.
+	return leia_scam_rear_default_rate(a == b ? a : 0);
 }
 
 bool
@@ -5411,7 +5422,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 				           fps[1], cap_w, cap_h,
 				           fallback               ? fps_why_str(c->fast_fps_why)
 				           : c->fast_fps_forced   ? "forced"
-				           : fast > 30            ? "the sensors' binned whole-field mode"
+				           : fast > 30            ? "the sensors' binned whole-field mode at the default rate"
 				           : c->fast_fps_listed   ? "the binned mode is smaller than this capture: full array"
 				                                  : "the HAL lists no faster whole-field sensor mode: full array",
 				           fast > 30 && sm != nullptr ? "; stills are asked at the full array's rate" : "");
