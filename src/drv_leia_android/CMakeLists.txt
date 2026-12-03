@@ -128,6 +128,10 @@ set(DRV_LEIA_ANDROID_SOURCES
     # host-tested (tests/test_roll_frame.c, Linux CI).
     leia_roll_frame.c
     leia_roll_frame.h
+    # How long the frame listener's last face is served after its detection.
+    # Pure C, host-tested (tests/test_listener_fresh.c, Linux CI).
+    leia_listener_fresh.c
+    leia_listener_fresh.h
     # Hold the stereo camera's open while the runtime says the platform would
     # refuse it. Pure C, host-tested (tests/test_camera_access_gate.c, Linux CI).
     leia_camera_access_gate.c
