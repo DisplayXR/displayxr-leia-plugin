@@ -935,6 +935,9 @@ struct pair_desc
 	int pose_orient{-1};
 	double pose_main[3]{}, pose_sub[3]{}; //!< ACAMERA_LENS_POSE_TRANSLATION, metres
 	bool have_pose{false};
+	uint8_t pose_ref{0}; //!< ACAMERA_LENS_POSE_REFERENCE of both lenses
+	//! The poses' evaluation against the block (why they decided or not), for the log.
+	leia_scam_pose_eval pose_eval{};
 	float measured_rate{0.0f};
 	//! Spec v8 §5.5: the listed modes (mode 0 = the default eye), built once
 	//! the pair is described (describe_v8_locked). Every one keeps the
@@ -1132,7 +1135,7 @@ apply_served_locked(pair_desc &p, std::string &why, std::string &state)
 		if (p.have_pose && p.have_sensor_orientation && prop_bool("debug.dxr.leia.scam_pose", true)) {
 			leia_scam_factory_calib probe = conv;
 			if (leia_scam_factory_orient_by_pose(&probe, p.pose_main, p.pose_sub, p.front, p.sensor_orientation,
-			                                     p.rot) == 1) {
+			                                     p.rot, nullptr, nullptr) == 1) {
 				why = "its eye order contradicts the HAL's lens poses";
 				return false;
 			}
@@ -2093,25 +2096,44 @@ describe_pair_locked(ACameraManager *m, pair_desc &p)
 	// 3. Eye order: the HAL's own lens poses say which lens is on the camera's
 	// left. A block written in the other convention (x_main = R x_sub + T, as
 	// on a phone-class front module) disagrees with them and is swapped here,
-	// before anything is derived from it. No poses: the block decides alone.
+	// before anything is derived from it. Poses that do not reproduce the
+	// block's baseline are not this pair's geometry and decide nothing (an
+	// Android 12 tablet publishes 10.1 mm, on the wrong side, for a 15.0 mm
+	// pair). No usable poses: the block decides alone.
 	{
 		uint8_t ref_m = 0, ref_s = 0;
 		p.have_pose = read_lens_pose(p.main_id, p.pose_main, &ref_m) &&
 		              read_lens_pose(p.sub_id, p.pose_sub, &ref_s) && ref_m == ref_s;
+		p.pose_ref = ref_m;
 	}
 	if (p.ref_w != 0 && p.have_pose && p.have_sensor_orientation &&
 	    prop_bool("debug.dxr.leia.scam_pose", true)) {
 		leia_scam_factory_calib probe = p.factory;
+		int block_side = 0;
 		p.pose_orient = leia_scam_factory_orient_by_pose(&probe, p.pose_main, p.pose_sub, p.front,
-		                                                 p.sensor_orientation, p.rot);
-		if (p.pose_orient == 1) {
-			SCAM_LOG_W("leia stereo camera (android): %s pair: the HAL's lens poses (main %s at "
-			           "(%.1f, %.1f, %.1f) mm, sub %s at (%.1f, %.1f, %.1f) mm) disagree with the factory "
-			           "block's eye order; reading the block as x_main = R x_sub + T",
-			           p.front ? "front" : "rear", p.main_id, p.pose_main[0] * 1e3, p.pose_main[1] * 1e3,
-			           p.pose_main[2] * 1e3, p.sub_id, p.pose_sub[0] * 1e3, p.pose_sub[1] * 1e3,
-			           p.pose_sub[2] * 1e3);
-		}
+		                                                 p.sensor_orientation, p.rot, &p.pose_eval, &block_side);
+		const leia_scam_pose_eval &e = p.pose_eval;
+		const char *verdict = p.pose_orient == 1   ? "they disagree with the block: reading it as x_main = R x_sub + T"
+		                      : p.pose_orient == 0 ? "they agree with the block"
+		                      : e.why == LEIA_SCAM_POSE_LENGTH
+		                          ? "they decide NOTHING: not this pair's geometry (length off the calibrated baseline)"
+		                      : e.why == LEIA_SCAM_POSE_OFF_AXIS   ? "they decide NOTHING: offset not along the published x axis"
+		                      : e.why == LEIA_SCAM_POSE_NOT_PUBLISHED ? "they decide NOTHING: not published"
+		                                                              : "they decide NOTHING";
+		SCAM_LOG_W("leia stereo camera (android): %s pair eye order from the HAL's lens poses (reference %s): "
+		           "main %s at (%.1f, %.1f, %.1f) mm, sub %s at (%.1f, %.1f, %.1f) mm; sub - main in the published "
+		           "frame (%s, then turned %d deg cw = turn %u - sensor orientation %d) = (%+.1f, %+.1f) mm, axis "
+		           "x, |sub - main| %.1f mm = %.0f %% of the calibrated baseline %.1f mm (must be %.0f..%.0f %%) "
+		           "-> poses put sub at %s, the block at %s x; %s",
+		           p.front ? "front" : "rear", p.pose_ref == ACAMERA_LENS_POSE_REFERENCE_GYROSCOPE ? "GYROSCOPE"
+		                                                                                         : "PRIMARY_CAMERA",
+		           p.main_id, p.pose_main[0] * 1e3, p.pose_main[1] * 1e3, p.pose_main[2] * 1e3, p.sub_id,
+		           p.pose_sub[0] * 1e3, p.pose_sub[1] * 1e3, p.pose_sub[2] * 1e3,
+		           p.front ? "front: x mirrored, y down" : "rear: y down", e.turn_deg, p.rot, p.sensor_orientation,
+		           e.offset_mm[0], e.offset_mm[1], e.length_mm, e.ratio * 100.0,
+		           leia_scam_factory_baseline_mm(&p.factory), (1.0 - LEIA_SCAM_POSE_BASELINE_TOL) * 100.0,
+		           (1.0 + LEIA_SCAM_POSE_BASELINE_TOL) * 100.0,
+		           e.side > 0 ? "+x" : e.side < 0 ? "-x" : "(no decision)", block_side > 0 ? "+" : "-", verdict);
 	}
 	if (p.ref_w != 0) {
 		const leia_scam_factory_calib of = oriented_factory(p);
@@ -2132,7 +2154,9 @@ describe_pair_locked(ACameraManager *m, pair_desc &p)
 	                        : !p.calibrated  ? "assumed, no calibration"
 	                        : p.pose_orient == 1 ? "HAL lens poses; block convention swapped"
 	                        : p.pose_orient == 0 ? "HAL lens poses agree with the block"
-	                                             : "factory block; no usable lens poses";
+	                        : p.have_pose && p.pose_eval.why == LEIA_SCAM_POSE_LENGTH
+	                            ? "factory block; HAL lens poses ignored, their length is not the calibrated baseline"
+	                            : "factory block; no usable lens poses";
 	SCAM_LOG_W(
 	    "leia stereo camera (android): %s pair = logical %s, main lens %s, sub lens %s, array %ux%u, eye "
 	    "%ux%u (captured %ux%u, cropped %ux%u, turned %u deg cw, sensor orientation %d), factory block %s "

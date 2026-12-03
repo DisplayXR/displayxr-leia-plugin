@@ -345,30 +345,62 @@ vec2_rot_cw(double v[2], int32_t deg)
 	}
 }
 
+static void
+pose_eval(const double main_t[3],
+          const double sub_t[3],
+          bool front,
+          int32_t sensor_orientation,
+          uint32_t rot_cw,
+          double baseline_mm,
+          struct leia_scam_pose_eval *e)
+{
+	memset(e, 0, sizeof(*e));
+	e->why = LEIA_SCAM_POSE_BAD_INPUT;
+	if (main_t == NULL || sub_t == NULL || sensor_orientation < 0 || sensor_orientation % 90 != 0 ||
+	    rot_cw % 90 != 0 || !isfinite(baseline_mm) || baseline_mm <= 0.0) {
+		return;
+	}
+	const double dx = sub_t[0] - main_t[0], dy = sub_t[1] - main_t[1], dz = sub_t[2] - main_t[2];
+	if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz)) {
+		return;
+	}
+	// Upright camera image (y down); a front lens sees the scene mirrored left/right
+	// relative to the user facing the screen.
+	double v[2] = {front ? -dx : dx, -dy};
+	e->turn_deg = ((((int32_t)rot_cw - sensor_orientation) % 360) + 360) % 360;
+	vec2_rot_cw(v, e->turn_deg);
+	e->offset_mm[0] = 1000.0 * v[0];
+	e->offset_mm[1] = 1000.0 * v[1];
+	e->length_mm = 1000.0 * sqrt(dx * dx + dy * dy + dz * dz);
+	e->ratio = e->length_mm / baseline_mm;
+	if (!(e->length_mm >= 1.0 && e->length_mm <= 200.0)) {
+		e->why = LEIA_SCAM_POSE_NOT_PUBLISHED;
+	} else if (fabs(e->ratio - 1.0) > LEIA_SCAM_POSE_BASELINE_TOL) {
+		// Not this pair's geometry: the poses must reproduce the calibrated baseline.
+		e->why = LEIA_SCAM_POSE_LENGTH;
+	} else if (fabs(v[0]) < fabs(v[1])) {
+		e->why = LEIA_SCAM_POSE_OFF_AXIS;
+	} else {
+		e->why = LEIA_SCAM_POSE_DECIDES;
+		e->side = v[0] > 0.0 ? 1 : -1;
+	}
+}
+
 int
 leia_scam_pose_sub_side(const double main_t[3],
                         const double sub_t[3],
                         bool front,
                         int32_t sensor_orientation,
-                        uint32_t rot_cw)
+                        uint32_t rot_cw,
+                        double baseline_mm,
+                        struct leia_scam_pose_eval *ev)
 {
-	if (main_t == NULL || sub_t == NULL || sensor_orientation < 0 || sensor_orientation % 90 != 0 ||
-	    rot_cw % 90 != 0) {
-		return 0;
+	struct leia_scam_pose_eval e;
+	pose_eval(main_t, sub_t, front, sensor_orientation, rot_cw, baseline_mm, &e);
+	if (ev != NULL) {
+		*ev = e;
 	}
-	const double dx = sub_t[0] - main_t[0], dy = sub_t[1] - main_t[1];
-	if (!isfinite(dx) || !isfinite(dy)) {
-		return 0;
-	}
-	// Upright camera image (y down); a front lens sees the scene mirrored left/right
-	// relative to the user facing the screen.
-	double v[2] = {front ? -dx : dx, -dy};
-	vec2_rot_cw(v, (int32_t)rot_cw - sensor_orientation);
-	const double len_mm = 1000.0 * sqrt(v[0] * v[0] + v[1] * v[1]);
-	if (!(len_mm >= 1.0 && len_mm <= 200.0) || fabs(v[0]) < fabs(v[1])) {
-		return 0;
-	}
-	return v[0] > 0.0 ? 1 : -1;
+	return e.side;
 }
 
 int
@@ -377,10 +409,13 @@ leia_scam_factory_orient_by_pose(struct leia_scam_factory_calib *f,
                                  const double sub_t[3],
                                  bool front,
                                  int32_t sensor_orientation,
-                                 uint32_t rot_cw)
+                                 uint32_t rot_cw,
+                                 struct leia_scam_pose_eval *ev,
+                                 int *block_side)
 {
-	const int pose = leia_scam_pose_sub_side(main_t, sub_t, front, sensor_orientation, rot_cw);
-	if (f == NULL || pose == 0) {
+	const double baseline = f != NULL ? leia_scam_factory_baseline_mm(f) : 0.0;
+	const int pose = leia_scam_pose_sub_side(main_t, sub_t, front, sensor_orientation, rot_cw, baseline, ev);
+	if (f == NULL) {
 		return -1;
 	}
 	// The block's sub centre in the main frame, c = -R^T T, turned with the image.
@@ -392,6 +427,12 @@ leia_scam_factory_orient_by_pose(struct leia_scam_factory_calib *f,
 	}
 	vec2_rot_cw(c, (int32_t)rot_cw);
 	const int block = c[0] > 0.0 ? 1 : -1;
+	if (block_side != NULL) {
+		*block_side = block;
+	}
+	if (pose == 0) {
+		return -1;
+	}
 	if (block == pose) {
 		return 0;
 	}
