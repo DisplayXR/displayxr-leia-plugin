@@ -37,6 +37,46 @@ queued but not yet executed**. It therefore only has anything to patch when fram
 in flight — if the compositor waits on its submit fence before returning, nothing is queued and
 the latch is a no-op regardless of how well it works.
 
+The SDK says so in its own header: `srWeaverIsLateLatchingEnabled` *"reports the configured state,
+not whether late-latching is actually taking effect … when fewer than two frames are in flight,
+this can report `SR_TRUE` while no late-latching occurs"* (`sr_weaver.h`).
+
+### Armed but inert at depth 1 — every DisplayXR host today
+
+The latch needs **≥2 frames in flight**. No DisplayXR host gives it that:
+
+- **Windows in-process Vulkan** (`vk_native`, the only host of the `drv_leia` VK DP — IPC VK clients
+  go through the D3D11 service DP): the compositor calls our `weave_submitted` hook and then
+  **host-waits the weave fence immediately** (`comp_vk_native_compositor.c`, the comment above the
+  `xrt_display_processor_vk_weave_submitted` call says so). The ADR-055 no-host-wait semaphore chain
+  only applies to *self-submitting* DPs, and this one is not. Depth 1.
+- **Linux service weave engine**: waits the previous frame's fence before each submit. Depth ≤1.
+- **`DXR_DEFER_PRESENT`** (runtime #837), which would have parked one frame, was measured null twice
+  and **removed** from the runtime.
+
+The plug-in cannot learn the host's queue depth — no DP slot carries it, and adding one for an
+inert feature is not worth an ABI slot. So we keep the latch **enabled** on VK (harmless, and correct
+the moment a host queues deeper) but **log it as armed, not effective**:
+
+```
+SR Vulkan late latching: armed (submit hook wired; engages only with >=2 frames in flight - DisplayXR hosts run depth 1, so it is inert)
+```
+
+The D3D11 / GL arms likewise log `enabled (configured; engages only with >=2 frames in flight)`:
+the effective-flag readback proves the backend did not decline, not that the latch runs. Nothing in
+the plug-in may report late latching as *effective*.
+
+**The latency win comes from the runtime, not from this latch.** Late weave paces the weave to just
+before the present deadline with a freshly predicted eye pose, and repaint re-weaves at display rate
+— so the woven pose is already at most about one refresh old, which is the staleness late latching
+exists to remove. See the runtime's `docs/reference/motion-to-photon-levers.md` § *The central
+trade* (approach B, which we ship, versus letting frames queue, approach A).
+
+The Linux plug-in (`src/drv_leia_linux`) neither enables late latching nor calls
+`srWeaverWeaveSubmittedVulkan`. The SDK defaults the flag on, so there it is configured on and
+silently inert by the SDK's own rule (*"without that call the Vulkan weaver silently performs no
+late-latching"*). Nothing logs it, so nothing claims it.
+
 ## Per backend — from SR source, not inferred from testing
 
 Testing cannot distinguish these, because an automatic backend and a silently-dead one both look
@@ -188,14 +228,16 @@ mid-session, so the last four runs straddled a module swap.
 ## Our wiring
 
 `leiasr_enable_late_latching` **refuses** to enable on VK without the submit hook, so the dangerous
-combination — enabled but never marked in flight — is unreachable. D3D12 is deliberately not
+combination — enabled but never marked in flight — is unreachable. That closes only half of the
+SDK's warning: with the hook wired, the latch is still inert at depth 1 (see *Armed but inert at
+depth 1* above), and the log says so rather than claiming it is effective. D3D12 is deliberately not
 enabled, with the reason in the code. Standing decision (David, 2026-08-12): **keep the wiring; it
-reports healthy and costs nothing.** The bar it must keep clearing is: no crash, no regression.
+costs nothing.** The bar it must keep clearing is: no crash, no regression.
 
 The feature remains unproven in either direction on every backend — the one positive result was
 withdrawn (see Status above), and every null to date is explained by instrument or platform
-problems rather than by the latch. The wiring stays because it is cheap and reports healthy, not
-because it is known to do anything.
+problems rather than by the latch. The wiring stays because it is cheap, not because it is known
+to do anything — and on Vulkan, at depth 1, it is known to do nothing.
 
 Note also that the runtime's repaint may make late latching redundant *by construction* — it
 re-weaves at display rate with a fresh eye pose, so the staleness late latching exists to remove is

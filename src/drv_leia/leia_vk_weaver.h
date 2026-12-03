@@ -111,6 +111,9 @@ struct leia_vk_weaver_ops
 	 * return a hardcoded false — so reading it back is the only way to know
 	 * whether the enable took. Returns false if unsupported or if it did not
 	 * take. NULL on the v1 backends.
+	 *
+	 * "Took" is the configured state only: even when true, the latch engages
+	 * only with >=2 frames in flight (sr_weaver.h, srWeaverIsLateLatchingEnabled).
 	 */
 	bool (*enable_late_latching)(void *raw, bool enable);
 

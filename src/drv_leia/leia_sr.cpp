@@ -154,10 +154,12 @@ struct leiasr
 	// (WeaverBaseImpl: lateLatchingEnabled = !GetLateLatchingForceOff()),
 	// contradicting sr_weaver.h's "disabled by default" doc. It requires
 	// weaveSubmitted() after every weave — which this plug-in wires and the
-	// runtime calls — but its benefit is currently dormant because the
-	// runtime fence-waits synchronously (<=1 frame ever in flight; runtime
-	// #837 deferred present is what would arm it). The horizon estimate
-	// below therefore still carries the whole prediction today.
+	// runtime calls — but it only engages with >=2 frames in flight, and the
+	// runtime's vk_native compositor host-waits this DP's weave fence right
+	// after the submit (depth 1: this DP is not self-submitting, so the
+	// ADR-055 no-host-wait chain never applies; runtime #837 deferred present
+	// was measured null and removed). The latch is therefore armed but inert,
+	// and the horizon estimate below carries the whole prediction.
 	//
 	// Motion-to-photon is structurally ADDITIVE, not a single multiplier:
 	//     horizon = N_buffered * frame_interval  +  T_display
@@ -623,10 +625,20 @@ create_v2(double max_time,
 
 	// Late latching on Vulkan REQUIRES the submit hook, because the compositor
 	// owns the vkQueueSubmit and the weaver cannot mark the frame in flight
-	// itself. leiasr_enable_late_latching refuses to enable without it, so this
-	// cannot silently become a latch that never runs — but note that whether it
-	// does anything ALSO depends on frames actually being queued: a compositor
-	// that waits on the submit fence immediately leaves nothing to patch.
+	// itself. leiasr_enable_late_latching refuses to enable without it.
+	//
+	// The hook is necessary, not sufficient: the latch patches frames that are
+	// queued but not yet executed, so it only engages with >=2 frames in
+	// flight. The runtime's vk_native compositor waits on the weave fence
+	// immediately after submitting (depth 1), so on today's hosts the latch is
+	// ARMED BUT INERT. We keep it enabled anyway — it is harmless, and correct
+	// the moment a host queues deeper — but must not log it as effective: the
+	// SDK's own header (sr_vk.h / sr_weaver.h) warns that an "enabled" latch
+	// that never runs is the state that lets a latency predictor stand down.
+	// The plug-in has no way to learn the host's queue depth (no DP slot
+	// carries it), so the log states the condition instead of asserting it.
+	// DisplayXR's late weave already gives the latency win this latch targets
+	// (docs/late-latching.md).
 	sr.weaver = (void *)weaver;
 	sr.weaver_ops = leia_vk_weaver_ops_v2();
 	if (pin_viewer) {
@@ -635,7 +647,8 @@ create_v2(double max_time,
 		// time, which on a non-active display is "no face" = the 2D pair.
 		(void)leiasr_enable_late_latching(&sr, false);
 	} else if (leiasr_enable_late_latching(&sr, true)) {
-		U_LOG_W("SR Vulkan late latching: ENABLED (effective) - submit hook wired");
+		U_LOG_W("SR Vulkan late latching: armed (submit hook wired; engages only with >=2 frames in "
+		        "flight - DisplayXR hosts run depth 1, so it is inert)");
 	} else {
 		U_LOG_W("SR Vulkan late latching: not enabled (unsupported, or the enable did not take)");
 	}
