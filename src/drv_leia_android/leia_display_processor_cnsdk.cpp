@@ -83,6 +83,100 @@ constexpr uint32_t kDefaultDisplayPixelH = 1600;
 constexpr float kIpdHalfM       = 0.0325f;
 constexpr float kEyeViewerDistM = 0.5f;
 
+/*
+ * Frames in flight (runtime#2905). The runtime's XR_DXR_weave engine keeps up to
+ * `debug.dxr.weave_frames` (default 1) weaves in flight; this DP rings everything
+ * one weave writes or re-signals the same way, so a weave only ever waits for its
+ * OWN slot's previous use, `frame_count` weaves ago, instead of the weave before
+ * it. Shared objects (pipelines, render passes, samplers, framebuffer caches) are
+ * not per frame: they are read-only once built, and any rebuild reclaims every
+ * slot first. CNSDK rings its own per-frame state by the same slot index, handed
+ * to it through leia_cnsdk_weave().
+ */
+#define LEIA_DP_MAX_FRAMES LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT
+
+struct leia_dp_frame
+{
+	// --- Alpha gate (#568), this frame's copy ---------------------------
+	VkDescriptorSet ag_set;
+	// Intermediate copy of the woven target, sampled as the "backbuffer"
+	// (binding 0) — you can't sample and render to the same image.
+	VkImage ag_strip_img;
+	VkDeviceMemory ag_strip_mem;
+	VkImageView ag_strip_view;
+	uint32_t ag_strip_w, ag_strip_h;
+
+	// --- Compose-under-bg (runtime#1073 T0), this frame's copy -----------
+	VkImage cmp_fill_img;    //!< Atlas-sized opaque intermediate CNSDK weaves from.
+	VkDeviceMemory cmp_fill_mem;
+	VkImageView cmp_fill_view;
+	VkFramebuffer cmp_fill_fb;
+	uint32_t cmp_fill_w, cmp_fill_h;
+	VkDescriptorSet cmp_set;
+	//! Reusable completion fence for the compose submit. Deliberately NOT
+	//! vkQueueWaitIdle: that drains the WHOLE queue, which on Android is the
+	//! same queue the compositor submits its own frame work to — so it charges
+	//! the compose pass for every unrelated submission in flight. Waiting on
+	//! our own fence measured ~2 ms/frame cheaper on the NP02J.
+	//!
+	//! runtime#1073 L11: on the fast path the fence is no longer waited in the
+	//! frame that arms it — the compose→weave dependency moved onto the GPU (see
+	//! `cmp_done_sem`). It survives as the RECLAIM guard: the next compose on
+	//! this slot waits it before it may legally reuse the slot's one-shot command
+	//! buffer and descriptor set, and teardown waits it before destroying them.
+	VkFence cmp_fence;
+	//! True while `cmp_fence` is armed (submitted, not yet waited).
+	bool cmp_fence_armed;
+	//! The compose submit's one-shot command buffer, freed at the NEXT compose
+	//! (after `cmp_fence`) rather than inline — it may still be executing.
+	VkCommandBuffer cmp_cmd;
+	//! runtime#1073 L11 — compose → weave. Signalled by the compose submit,
+	//! consumed by CNSDK's self-submitting interlacer as its
+	//! `imageAvailableSemaphore`, so the weave's first pass cannot sample the
+	//! intermediate before the compose has written it. Replaces a CPU
+	//! `vkWaitForFences` that cost 2.9 ms/frame (IPC) / ~1.5 ms (in-process).
+	VkSemaphore cmp_done_sem;
+	//! runtime#1073 L11 — weave → alpha gate. CNSDK's `renderFinishedSemaphore`;
+	//! the post-weave gate waits it before reading the target. With the compose
+	//! wait gone the weave is genuinely in flight when the gate is recorded, so
+	//! this ordering has to be expressed rather than inferred from submit order.
+	VkSemaphore cmp_weave_sem;
+
+	// --- Runtime weave sync relays (XR_DXR_weave v20), this frame's copy --
+	//! DP-owned binary semaphore CNSDK signals as its renderFinishedSemaphore
+	//! when the weave is NOT chained into the compose pair (opaque apps, or a
+	//! transparent app with no backdrop bound). A DP submit then waits it and
+	//! signals the runtime's `sync_signal_sem`. Indirect on purpose: CNSDK#734's
+	//! drop verdict cannot tell a FAILED submit (nothing signalled) from a fence
+	//! TIMEOUT (submitted, will signal late), so handing CNSDK the runtime's
+	//! semaphore directly would make the self-signal the contract requires on a
+	//! drop a possible DOUBLE signal. This one is ours, so a drop just replaces
+	//! it (#1394 machinery) and the runtime's semaphore is signalled exactly once.
+	VkSemaphore op_weave_sem;
+	//! DP-owned binary semaphore CNSDK waits as its imageAvailableSemaphore on
+	//! the opaque path, signalled by an empty in-relay submit that waits the
+	//! runtime's `sync_wait_sem` at ALL_COMMANDS. Indirect because CNSDK
+	//! (0.10.75) attaches that wait at COLOR_ATTACHMENT_OUTPUT only, so its
+	//! first pass's FRAGMENT shader — the one sampling the atlas — is not held
+	//! back by it (CNSDK#748). A binary-semaphore signal completes only after
+	//! all prior work of the signalling batch, and the in-relay's ALL_COMMANDS
+	//! wait makes that include the runtime's writes; so no stage of CNSDK's pass
+	//! can start before them. It also makes the runtime wait deterministic on a
+	//! drop: our own submit consumed it, and only this semaphore is retired.
+	VkSemaphore op_in_sem;
+	//! Fence on the LAST DP submit of a runtime-synced frame (the alpha gate, or
+	//! the out-relay). Replaces the gate's vkQueueWaitIdle as the reclaim guard:
+	//! the next process_atlas on this slot waits it (bounded) before it may reuse
+	//! the slot's gate descriptor set / strip image / command buffer, its compose
+	//! intermediate, or re-signal its DP-owned semaphores. With more than one
+	//! frame in flight that is `frame_count` weaves later, normally long signalled.
+	VkFence tail_fence;
+	bool tail_fence_armed;
+	//! The gate's one-shot command buffer when its free was deferred to the
+	//! next tail_reclaim (it may still be executing). NULL for a relay.
+	VkCommandBuffer tail_cmd;
+};
+
 struct leia_dp_cnsdk
 {
 	// #568: the VK/Android DP variant (embeds the generic base at offset 0 and
@@ -145,15 +239,8 @@ struct leia_dp_cnsdk
 	VkDescriptorSetLayout ag_desc_layout;
 	VkPipelineLayout ag_pipeline_layout;
 	VkDescriptorPool ag_desc_pool;
-	VkDescriptorSet ag_set;
 	VkRenderPass ag_rp;                //!< Single color attachment; finalLayout = COLOR_ATTACHMENT_OPTIMAL.
 	VkPipeline ag_pipeline;            //!< blendEnable=FALSE, colorWriteMask=RGBA (the footgun).
-	// Intermediate copy of the woven target, sampled as the "backbuffer"
-	// (binding 0) — you can't sample and render to the same image.
-	VkImage ag_strip_img;
-	VkDeviceMemory ag_strip_mem;
-	VkImageView ag_strip_view;
-	uint32_t ag_strip_w, ag_strip_h;
 	// Output framebuffer cache keyed by the compositor's color view (reuse
 	// pending_target_view — never mint our own swapchain-image view; Adreno
 	// faults on that, same rationale as weave_fb_cache). Also keyed on (w,h):
@@ -195,45 +282,11 @@ struct leia_dp_cnsdk
 	bool cmp_inited;
 	VkFormat cmp_fmt;        //!< Atlas format the pass was built for.
 	VkRenderPass cmp_rp;
-	VkImage cmp_fill_img;    //!< Atlas-sized opaque intermediate CNSDK weaves from.
-	VkDeviceMemory cmp_fill_mem;
-	VkImageView cmp_fill_view;
-	VkFramebuffer cmp_fill_fb;
-	uint32_t cmp_fill_w, cmp_fill_h;
 	VkSampler cmp_sampler;
 	VkDescriptorSetLayout cmp_desc_layout;
 	VkDescriptorPool cmp_desc_pool;
-	VkDescriptorSet cmp_set;
 	VkPipelineLayout cmp_pipeline_layout;
 	VkPipeline cmp_pipeline;
-	//! Reusable completion fence for the compose submit. Deliberately NOT
-	//! vkQueueWaitIdle: that drains the WHOLE queue, which on Android is the
-	//! same queue the compositor submits its own frame work to — so it charges
-	//! the compose pass for every unrelated submission in flight. Waiting on
-	//! our own fence measured ~2 ms/frame cheaper on the NP02J.
-	//!
-	//! runtime#1073 L11: on the fast path the fence is no longer waited in the
-	//! frame that arms it — the compose→weave dependency moved onto the GPU (see
-	//! `cmp_done_sem`). It survives as the RECLAIM guard: the next compose waits
-	//! it before it may legally reuse this frame's one-shot command buffer and
-	//! the single descriptor set, and teardown waits it before destroying them.
-	VkFence cmp_fence;
-	//! True while `cmp_fence` is armed (submitted, not yet waited).
-	bool cmp_fence_armed;
-	//! The compose submit's one-shot command buffer, freed at the NEXT compose
-	//! (after `cmp_fence`) rather than inline — it may still be executing.
-	VkCommandBuffer cmp_cmd;
-	//! runtime#1073 L11 — compose → weave. Signalled by the compose submit,
-	//! consumed by CNSDK's self-submitting interlacer as its
-	//! `imageAvailableSemaphore`, so the weave's first pass cannot sample the
-	//! intermediate before the compose has written it. Replaces a CPU
-	//! `vkWaitForFences` that cost 2.9 ms/frame (IPC) / ~1.5 ms (in-process).
-	VkSemaphore cmp_done_sem;
-	//! runtime#1073 L11 — weave → alpha gate. CNSDK's `renderFinishedSemaphore`;
-	//! the post-weave gate waits it before reading the target. With the compose
-	//! wait gone the weave is genuinely in flight when the gate is recorded, so
-	//! this ordering has to be expressed rather than inferred from submit order.
-	VkSemaphore cmp_weave_sem;
 	//! runtime#1394: semaphores retired by reset_weave_semaphores, awaiting a
 	//! safe moment to destroy. Only vkDestroySemaphore carries the
 	//! "must not be in use by the device" VU — creating a replacement and
@@ -263,38 +316,6 @@ struct leia_dp_cnsdk
 	// a stale pair can never leak into a later frame.
 	VkSemaphore sync_wait_sem;
 	VkSemaphore sync_signal_sem;
-	//! DP-owned binary semaphore CNSDK signals as its renderFinishedSemaphore
-	//! when the weave is NOT chained into the compose pair (opaque apps, or a
-	//! transparent app with no backdrop bound). A DP submit then waits it and
-	//! signals the runtime's `sync_signal_sem`. Indirect on purpose: CNSDK#734's
-	//! drop verdict cannot tell a FAILED submit (nothing signalled) from a fence
-	//! TIMEOUT (submitted, will signal late), so handing CNSDK the runtime's
-	//! semaphore directly would make the self-signal the contract requires on a
-	//! drop a possible DOUBLE signal. This one is ours, so a drop just replaces
-	//! it (#1394 machinery) and the runtime's semaphore is signalled exactly once.
-	VkSemaphore op_weave_sem;
-	//! DP-owned binary semaphore CNSDK waits as its imageAvailableSemaphore on
-	//! the opaque path, signalled by an empty in-relay submit that waits the
-	//! runtime's `sync_wait_sem` at ALL_COMMANDS. Indirect because CNSDK
-	//! (0.10.75) attaches that wait at COLOR_ATTACHMENT_OUTPUT only, so its
-	//! first pass's FRAGMENT shader — the one sampling the atlas — is not held
-	//! back by it (CNSDK#748). A binary-semaphore signal completes only after
-	//! all prior work of the signalling batch, and the in-relay's ALL_COMMANDS
-	//! wait makes that include the runtime's writes; so no stage of CNSDK's pass
-	//! can start before them. It also makes the runtime wait deterministic on a
-	//! drop: our own submit consumed it, and only this semaphore is retired.
-	VkSemaphore op_in_sem;
-	//! Fence on the LAST DP submit of a runtime-synced frame (the alpha gate, or
-	//! the out-relay). Replaces the gate's vkQueueWaitIdle as the reclaim guard:
-	//! the next process_atlas waits it (bounded) before it may reuse the gate's
-	//! descriptor set / strip image / command buffer, the compose intermediate,
-	//! or re-signal the DP-owned semaphores. In the steady state it is long
-	//! signalled by then.
-	VkFence tail_fence;
-	bool tail_fence_armed;
-	//! The gate's one-shot command buffer when its free was deferred to the
-	//! next tail_reclaim (it may still be executing). NULL for a relay.
-	VkCommandBuffer tail_cmd;
 	//! The runtime's weave queue, captured at FACTORY time — the in-process
 	//! runtime swaps `vk->main_queue->queue` only around the factory call, and
 	//! the interlacer is created lazily on the first weave, so reading it live
@@ -304,7 +325,55 @@ struct leia_dp_cnsdk
 	//! on (relays, compose, gate, mono blit, uploads) — runtime#2095.
 	VkQueue weave_queue;
 	uint32_t weave_queue_family; //!< UINT32_MAX = unknown.
+
+	// --- Frames in flight (runtime#2905) ---------------------------------
+	struct leia_dp_frame frames[LEIA_DP_MAX_FRAMES];
+	//! Ring depth, 1..LEIA_DP_MAX_FRAMES, fixed at factory time (weave_frames_wanted).
+	uint32_t frame_count;
+	//! The slot the current process_atlas uses (set at its top).
+	uint32_t frame_slot;
+	//! process_atlas calls so far; frame_slot = frame_seq % frame_count.
+	uint64_t frame_seq;
 };
+
+//! The current process_atlas's per-frame slot.
+static inline struct leia_dp_frame *
+cur_frame(struct leia_dp_cnsdk *impl)
+{
+	return &impl->frames[impl->frame_slot];
+}
+
+/*
+ * Ring depth, read once per process: `debug.dxr.weave_frames` (1..3, default 1),
+ * the SAME property the runtime's XR_DXR_weave engine sizes its own frame ring
+ * by (runtime#2905), so one knob moves both ends together. 1 is the pre-ring
+ * behaviour, every weave waiting for the one before it. 2 is opt-in: it removes
+ * the submit wait on the direct weave path but adds a frame of content latency,
+ * and gains nothing when the app is GPU-bound.
+ */
+static uint32_t
+weave_frames_wanted()
+{
+	static uint32_t cached = 0;
+	if (cached == 0) {
+		uint32_t n = 1;
+#ifdef XRT_OS_ANDROID
+		char buf[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.dxr.weave_frames", buf) > 0) {
+			const int v = atoi(buf);
+			if (v >= 1) {
+				n = (uint32_t)v;
+			}
+		}
+#endif
+		if (n > LEIA_DP_MAX_FRAMES) {
+			n = LEIA_DP_MAX_FRAMES;
+		}
+		cached = n;
+		U_LOG_W("Leia CNSDK DP: %u frame(s) in flight (debug.dxr.weave_frames)", n);
+	}
+	return cached;
+}
 
 inline leia_dp_cnsdk *
 as_impl(struct xrt_display_processor *xdp)
@@ -317,32 +386,50 @@ as_impl(struct xrt_display_processor *xdp)
 static const uint64_t kTailReclaimTimeoutNs = 1000000000ULL; // 1 s
 
 /*
- * Reclaim the previous runtime-synced frame's tail submit (see `tail_fence`).
- * Called at the top of every process_atlas and before anything that destroys
- * or rewrites the objects that submit used. A no-op unless the last frame ran
+ * Reclaim a slot's previous runtime-synced tail submit (see `tail_fence`).
+ * Called for the current slot at the top of every process_atlas, and for every
+ * slot before anything that destroys or rebuilds the objects those submits used. A no-op unless the last frame ran
  * with the runtime's semaphores AND its tail did not CPU-wait — i.e. every
  * pre-v20 runtime, and every frame the runtime did not sync, costs nothing.
  */
 static bool
-tail_reclaim(leia_dp_cnsdk *impl)
+tail_reclaim_frame(leia_dp_cnsdk *impl, struct leia_dp_frame *fr)
 {
 	struct vk_bundle *vk = impl->vk;
 	if (vk == nullptr) {
 		return false;
 	}
 	bool ok = true;
-	if (impl->tail_fence_armed && impl->tail_fence != VK_NULL_HANDLE) {
-		VkResult res = vk->vkWaitForFences(vk->device, 1, &impl->tail_fence, VK_TRUE, kTailReclaimTimeoutNs);
+	if (fr->tail_fence_armed && fr->tail_fence != VK_NULL_HANDLE) {
+		VkResult res = vk->vkWaitForFences(vk->device, 1, &fr->tail_fence, VK_TRUE, kTailReclaimTimeoutNs);
 		if (res != VK_SUCCESS) {
 			// Lifecycle event, not per-frame.
 			U_LOG_W("weave-sync: tail reclaim wait failed (%d)", res);
 			ok = false;
 		}
-		impl->tail_fence_armed = false;
+		fr->tail_fence_armed = false;
 	}
-	if (impl->tail_cmd != VK_NULL_HANDLE && impl->cmd_pool != VK_NULL_HANDLE) {
-		vk->vkFreeCommandBuffers(vk->device, impl->cmd_pool, 1, &impl->tail_cmd);
-		impl->tail_cmd = VK_NULL_HANDLE;
+	if (fr->tail_cmd != VK_NULL_HANDLE && impl->cmd_pool != VK_NULL_HANDLE) {
+		vk->vkFreeCommandBuffers(vk->device, impl->cmd_pool, 1, &fr->tail_cmd);
+		fr->tail_cmd = VK_NULL_HANDLE;
+	}
+	return ok;
+}
+
+// The current slot only: what this process_atlas is about to reuse.
+static bool
+tail_reclaim(leia_dp_cnsdk *impl)
+{
+	return tail_reclaim_frame(impl, cur_frame(impl));
+}
+
+// Every slot: before destroying or rebuilding anything a slot's tail used.
+static bool
+tail_reclaim_all(leia_dp_cnsdk *impl)
+{
+	bool ok = true;
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+		ok = tail_reclaim_frame(impl, &impl->frames[i]) && ok;
 	}
 	return ok;
 }
@@ -353,17 +440,18 @@ static VkFence
 tail_fence_get(leia_dp_cnsdk *impl)
 {
 	struct vk_bundle *vk = impl->vk;
-	if (impl->tail_fence == VK_NULL_HANDLE) {
+	struct leia_dp_frame *fr = cur_frame(impl);
+	if (fr->tail_fence == VK_NULL_HANDLE) {
 		VkFenceCreateInfo fci = {};
 		fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-		if (vk->vkCreateFence(vk->device, &fci, nullptr, &impl->tail_fence) != VK_SUCCESS) {
-			impl->tail_fence = VK_NULL_HANDLE;
+		if (vk->vkCreateFence(vk->device, &fci, nullptr, &fr->tail_fence) != VK_SUCCESS) {
+			fr->tail_fence = VK_NULL_HANDLE;
 			return VK_NULL_HANDLE;
 		}
 	} else {
-		vk->vkResetFences(vk->device, 1, &impl->tail_fence);
+		vk->vkResetFences(vk->device, 1, &fr->tail_fence);
 	}
-	return impl->tail_fence;
+	return fr->tail_fence;
 }
 
 /*
@@ -474,9 +562,9 @@ sync_relay_submit(leia_dp_cnsdk *impl, VkSemaphore wait, VkSemaphore signal, enu
 	}
 	VkFence fence = VK_NULL_HANDLE;
 	if (mode == RELAY_TAIL && signal != VK_NULL_HANDLE) {
-		// Only one tail per frame: the previous one was reclaimed at the top of
-		// process_atlas, and nothing else arms it within a frame before this.
-		if (!impl->tail_fence_armed) {
+		// Only one tail per frame: this slot's previous one was reclaimed at the
+		// top of process_atlas, and nothing else arms it within a frame before this.
+		if (!cur_frame(impl)->tail_fence_armed) {
 			fence = tail_fence_get(impl);
 		}
 	}
@@ -487,7 +575,7 @@ sync_relay_submit(leia_dp_cnsdk *impl, VkSemaphore wait, VkSemaphore signal, enu
 		return false;
 	}
 	if (fence != VK_NULL_HANDLE) {
-		impl->tail_fence_armed = true;
+		cur_frame(impl)->tail_fence_armed = true;
 	} else if (idle || (mode == RELAY_TAIL && signal != VK_NULL_HANDLE)) {
 		// No fence to park on (idle requested, or fence create failed): fall back
 		// to the pre-v20 queue drain so reuse stays safe.
@@ -735,7 +823,9 @@ ensure_weave_rp_and_depth(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat 
 	    impl->weave_h == h && impl->weave_color_fmt == color_fmt) {
 		return true;
 	}
-	// Params changed (e.g. orientation swap) — rebuild from scratch.
+	// Params changed (e.g. orientation swap) — rebuild from scratch, once no
+	// in-flight slot can still be using the old render pass / framebuffers.
+	tail_reclaim_all(impl);
 	destroy_weave_target(impl);
 
 	VkAttachmentDescription color = {};
@@ -845,6 +935,7 @@ get_or_create_weave_fb(leia_dp_cnsdk *impl)
 		// are not in flight. (Previously this skipped the weave forever →
 		// black panel after the second picker round-trip.)
 		U_LOG_W("get_or_create_weave_fb: view set churned (swapchain recreate) — flushing fb cache");
+		tail_reclaim_all(impl); // and no other in-flight slot still uses one
 		for (uint32_t i = 0; i < impl->weave_fb_count; i++) {
 			if (impl->weave_fb_cache[i].fb != VK_NULL_HANDLE) {
 				vk->vkDestroyFramebuffer(vk->device, impl->weave_fb_cache[i].fb, nullptr);
@@ -973,9 +1064,9 @@ destroy_alpha_gate(leia_dp_cnsdk *impl)
 	if (vk == nullptr) {
 		return;
 	}
-	// The last gate may still be executing (v20 deferred its drain to the tail
-	// fence); everything below is in-flight-sensitive.
-	tail_reclaim(impl);
+	// The last gates may still be executing (v20 deferred their drain to the
+	// slots' tail fences); everything below is in-flight-sensitive.
+	tail_reclaim_all(impl);
 	for (uint32_t i = 0; i < impl->ag_fb_count; i++) {
 		if (impl->ag_fb_cache[i].fb != VK_NULL_HANDLE) {
 			vk->vkDestroyFramebuffer(vk->device, impl->ag_fb_cache[i].fb, nullptr);
@@ -984,20 +1075,23 @@ destroy_alpha_gate(leia_dp_cnsdk *impl)
 		impl->ag_fb_cache[i] = {};
 	}
 	impl->ag_fb_count = 0;
-	if (impl->ag_strip_view != VK_NULL_HANDLE) {
-		vk->vkDestroyImageView(vk->device, impl->ag_strip_view, nullptr);
-		impl->ag_strip_view = VK_NULL_HANDLE;
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+		struct leia_dp_frame *fr = &impl->frames[i];
+		if (fr->ag_strip_view != VK_NULL_HANDLE) {
+			vk->vkDestroyImageView(vk->device, fr->ag_strip_view, nullptr);
+			fr->ag_strip_view = VK_NULL_HANDLE;
+		}
+		if (fr->ag_strip_img != VK_NULL_HANDLE) {
+			vk->vkDestroyImage(vk->device, fr->ag_strip_img, nullptr);
+			fr->ag_strip_img = VK_NULL_HANDLE;
+		}
+		if (fr->ag_strip_mem != VK_NULL_HANDLE) {
+			vk->vkFreeMemory(vk->device, fr->ag_strip_mem, nullptr);
+			fr->ag_strip_mem = VK_NULL_HANDLE;
+		}
+		fr->ag_strip_w = 0;
+		fr->ag_strip_h = 0;
 	}
-	if (impl->ag_strip_img != VK_NULL_HANDLE) {
-		vk->vkDestroyImage(vk->device, impl->ag_strip_img, nullptr);
-		impl->ag_strip_img = VK_NULL_HANDLE;
-	}
-	if (impl->ag_strip_mem != VK_NULL_HANDLE) {
-		vk->vkFreeMemory(vk->device, impl->ag_strip_mem, nullptr);
-		impl->ag_strip_mem = VK_NULL_HANDLE;
-	}
-	impl->ag_strip_w = 0;
-	impl->ag_strip_h = 0;
 	if (impl->ag_pipeline != VK_NULL_HANDLE) {
 		vk->vkDestroyPipeline(vk->device, impl->ag_pipeline, nullptr);
 		impl->ag_pipeline = VK_NULL_HANDLE;
@@ -1005,7 +1099,9 @@ destroy_alpha_gate(leia_dp_cnsdk *impl)
 	if (impl->ag_desc_pool != VK_NULL_HANDLE) {
 		vk->vkDestroyDescriptorPool(vk->device, impl->ag_desc_pool, nullptr);
 		impl->ag_desc_pool = VK_NULL_HANDLE;
-		impl->ag_set = VK_NULL_HANDLE; // freed with the pool
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+			impl->frames[i].ag_set = VK_NULL_HANDLE; // freed with the pool
+		}
 	}
 	if (impl->ag_pipeline_layout != VK_NULL_HANDLE) {
 		vk->vkDestroyPipelineLayout(vk->device, impl->ag_pipeline_layout, nullptr);
@@ -1107,14 +1203,14 @@ alpha_gate_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat target_format)
 		}
 	}
 
-	// Descriptor pool + 1 set.
+	// Descriptor pool + one set per in-flight slot.
 	{
 		VkDescriptorPoolSize size = {};
 		size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		size.descriptorCount = 3;
+		size.descriptorCount = 3 * LEIA_DP_MAX_FRAMES;
 		VkDescriptorPoolCreateInfo dpi = {};
 		dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		dpi.maxSets = 1;
+		dpi.maxSets = LEIA_DP_MAX_FRAMES;
 		dpi.poolSizeCount = 1;
 		dpi.pPoolSizes = &size;
 		res = vk->vkCreateDescriptorPool(vk->device, &dpi, nullptr, &impl->ag_desc_pool);
@@ -1123,16 +1219,18 @@ alpha_gate_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat target_format)
 			destroy_alpha_gate(impl);
 			return false;
 		}
-		VkDescriptorSetAllocateInfo ai = {};
-		ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		ai.descriptorPool = impl->ag_desc_pool;
-		ai.descriptorSetCount = 1;
-		ai.pSetLayouts = &impl->ag_desc_layout;
-		res = vk->vkAllocateDescriptorSets(vk->device, &ai, &impl->ag_set);
-		if (res != VK_SUCCESS) {
-			U_LOG_W("alpha-gate: desc set alloc failed: %d", res);
-			destroy_alpha_gate(impl);
-			return false;
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+			VkDescriptorSetAllocateInfo ai = {};
+			ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			ai.descriptorPool = impl->ag_desc_pool;
+			ai.descriptorSetCount = 1;
+			ai.pSetLayouts = &impl->ag_desc_layout;
+			res = vk->vkAllocateDescriptorSets(vk->device, &ai, &impl->frames[i].ag_set);
+			if (res != VK_SUCCESS) {
+				U_LOG_W("alpha-gate: desc set alloc failed: %d", res);
+				destroy_alpha_gate(impl);
+				return false;
+			}
 		}
 	}
 
@@ -1266,35 +1364,38 @@ alpha_gate_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat target_format)
 bool
 alpha_gate_ensure_strip(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat fmt)
 {
+	// The current slot's strip only: its previous use was reclaimed at the top of
+	// process_atlas, and no other slot's in-flight gate reads it.
 	struct vk_bundle *vk = impl->vk;
-	if (impl->ag_strip_img != VK_NULL_HANDLE && impl->ag_strip_w == w && impl->ag_strip_h == h) {
+	struct leia_dp_frame *fr = cur_frame(impl);
+	if (fr->ag_strip_img != VK_NULL_HANDLE && fr->ag_strip_w == w && fr->ag_strip_h == h) {
 		return true;
 	}
-	if (impl->ag_strip_view != VK_NULL_HANDLE) {
-		vk->vkDestroyImageView(vk->device, impl->ag_strip_view, nullptr);
-		impl->ag_strip_view = VK_NULL_HANDLE;
+	if (fr->ag_strip_view != VK_NULL_HANDLE) {
+		vk->vkDestroyImageView(vk->device, fr->ag_strip_view, nullptr);
+		fr->ag_strip_view = VK_NULL_HANDLE;
 	}
-	if (impl->ag_strip_img != VK_NULL_HANDLE) {
-		vk->vkDestroyImage(vk->device, impl->ag_strip_img, nullptr);
-		impl->ag_strip_img = VK_NULL_HANDLE;
+	if (fr->ag_strip_img != VK_NULL_HANDLE) {
+		vk->vkDestroyImage(vk->device, fr->ag_strip_img, nullptr);
+		fr->ag_strip_img = VK_NULL_HANDLE;
 	}
-	if (impl->ag_strip_mem != VK_NULL_HANDLE) {
-		vk->vkFreeMemory(vk->device, impl->ag_strip_mem, nullptr);
-		impl->ag_strip_mem = VK_NULL_HANDLE;
+	if (fr->ag_strip_mem != VK_NULL_HANDLE) {
+		vk->vkFreeMemory(vk->device, fr->ag_strip_mem, nullptr);
+		fr->ag_strip_mem = VK_NULL_HANDLE;
 	}
 	VkExtent2D ext = {w, h};
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	if (vk_create_image_simple(vk, ext, fmt, usage, &impl->ag_strip_mem, &impl->ag_strip_img) != VK_SUCCESS) {
+	if (vk_create_image_simple(vk, ext, fmt, usage, &fr->ag_strip_mem, &fr->ag_strip_img) != VK_SUCCESS) {
 		U_LOG_W("alpha-gate: strip image create failed");
 		return false;
 	}
 	VkImageSubresourceRange sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-	if (vk_create_view(vk, impl->ag_strip_img, VK_IMAGE_VIEW_TYPE_2D, fmt, sub, &impl->ag_strip_view) != VK_SUCCESS) {
+	if (vk_create_view(vk, fr->ag_strip_img, VK_IMAGE_VIEW_TYPE_2D, fmt, sub, &fr->ag_strip_view) != VK_SUCCESS) {
 		U_LOG_W("alpha-gate: strip view create failed");
 		return false;
 	}
-	impl->ag_strip_w = w;
-	impl->ag_strip_h = h;
+	fr->ag_strip_w = w;
+	fr->ag_strip_h = h;
 	return true;
 }
 
@@ -1319,7 +1420,8 @@ alpha_gate_get_fb(leia_dp_cnsdk *impl, uint32_t w, uint32_t h)
 			// destroyed view across a rotation (portrait⇄landscape). The
 			// cached fb is the OLD orientation's size; rendering into it
 			// shears the image (#568 landscape bug). Rebuild this entry at
-			// the new dims.
+			// the new dims, once no in-flight slot's gate can still use it.
+			tail_reclaim_all(impl);
 			if (impl->ag_fb_cache[i].fb != VK_NULL_HANDLE) {
 				vk->vkDestroyFramebuffer(vk->device, impl->ag_fb_cache[i].fb, nullptr);
 				impl->ag_fb_cache[i].fb = VK_NULL_HANDLE;
@@ -1348,6 +1450,7 @@ alpha_gate_get_fb(leia_dp_cnsdk *impl, uint32_t w, uint32_t h)
 		// Swapchain recreate churned the compositor's view set — flush and
 		// rebuild on demand (the recreate idled the device, so old FBs aren't
 		// in flight). Same rationale as get_or_create_weave_fb.
+		tail_reclaim_all(impl);
 		for (uint32_t i = 0; i < impl->ag_fb_count; i++) {
 			if (impl->ag_fb_cache[i].fb != VK_NULL_HANDLE) {
 				vk->vkDestroyFramebuffer(vk->device, impl->ag_fb_cache[i].fb, nullptr);
@@ -1523,6 +1626,8 @@ retire_semaphore(leia_dp_cnsdk *impl, VkSemaphore sem)
 
 static void
 destroy_compose(leia_dp_cnsdk *impl);
+static void
+compose_destroy_fill(leia_dp_cnsdk *impl, struct leia_dp_frame *fr);
 
 static void
 reset_weave_semaphores(leia_dp_cnsdk *impl)
@@ -1551,10 +1656,11 @@ reset_weave_semaphores(leia_dp_cnsdk *impl)
 		        res);
 		return;
 	}
-	retire_semaphore(impl, impl->cmp_done_sem);
-	retire_semaphore(impl, impl->cmp_weave_sem);
-	impl->cmp_done_sem = fresh_done;
-	impl->cmp_weave_sem = fresh_weave;
+	struct leia_dp_frame *fr = cur_frame(impl);
+	retire_semaphore(impl, fr->cmp_done_sem);
+	retire_semaphore(impl, fr->cmp_weave_sem);
+	fr->cmp_done_sem = fresh_done;
+	fr->cmp_weave_sem = fresh_weave;
 	impl->clean_weaves = 0;
 }
 
@@ -1587,29 +1693,36 @@ reset_op_sem(leia_dp_cnsdk *impl, VkSemaphore *slot)
 }
 
 static bool
-compose_reclaim(leia_dp_cnsdk *impl)
+compose_reclaim_frame(leia_dp_cnsdk *impl, struct leia_dp_frame *fr)
 {
 	struct vk_bundle *vk = impl->vk;
 	if (vk == nullptr) {
 		return false;
 	}
 	bool ok = true;
-	if (impl->cmp_fence_armed && impl->cmp_fence != VK_NULL_HANDLE) {
+	if (fr->cmp_fence_armed && fr->cmp_fence != VK_NULL_HANDLE) {
 		VkResult res =
-		    vk->vkWaitForFences(vk->device, 1, &impl->cmp_fence, VK_TRUE, kComposeReclaimTimeoutNs);
+		    vk->vkWaitForFences(vk->device, 1, &fr->cmp_fence, VK_TRUE, kComposeReclaimTimeoutNs);
 		if (res != VK_SUCCESS) {
 			// Lifecycle event, not per-frame: a compose that never completed
 			// means the whole pass is untrustworthy this frame.
 			U_LOG_W("compose-under: reclaim wait failed (%d) — skipping compose", res);
 			ok = false;
 		}
-		impl->cmp_fence_armed = false;
+		fr->cmp_fence_armed = false;
 	}
-	if (impl->cmp_cmd != VK_NULL_HANDLE && impl->cmd_pool != VK_NULL_HANDLE) {
-		vk->vkFreeCommandBuffers(vk->device, impl->cmd_pool, 1, &impl->cmp_cmd);
-		impl->cmp_cmd = VK_NULL_HANDLE;
+	if (fr->cmp_cmd != VK_NULL_HANDLE && impl->cmd_pool != VK_NULL_HANDLE) {
+		vk->vkFreeCommandBuffers(vk->device, impl->cmd_pool, 1, &fr->cmp_cmd);
+		fr->cmp_cmd = VK_NULL_HANDLE;
 	}
 	return ok;
+}
+
+// The current slot: what this frame's compose is about to reuse.
+static bool
+compose_reclaim(leia_dp_cnsdk *impl)
+{
+	return compose_reclaim_frame(impl, cur_frame(impl));
 }
 
 static void
@@ -1619,8 +1732,10 @@ destroy_compose(leia_dp_cnsdk *impl)
 	if (vk == nullptr) {
 		return;
 	}
-	// Everything below is in-flight-sensitive; drain first (L11).
-	compose_reclaim(impl);
+	// Everything below is in-flight-sensitive; drain every slot first (L11).
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+		compose_reclaim_frame(impl, &impl->frames[i]);
+	}
 	if (impl->cmp_pipeline != VK_NULL_HANDLE) {
 		vk->vkDestroyPipeline(vk->device, impl->cmp_pipeline, nullptr);
 		impl->cmp_pipeline = VK_NULL_HANDLE;
@@ -1632,7 +1747,9 @@ destroy_compose(leia_dp_cnsdk *impl)
 	if (impl->cmp_desc_pool != VK_NULL_HANDLE) {
 		vk->vkDestroyDescriptorPool(vk->device, impl->cmp_desc_pool, nullptr);
 		impl->cmp_desc_pool = VK_NULL_HANDLE;
-		impl->cmp_set = VK_NULL_HANDLE; // freed with the pool
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+			impl->frames[i].cmp_set = VK_NULL_HANDLE; // freed with the pool
+		}
 	}
 	if (impl->cmp_desc_layout != VK_NULL_HANDLE) {
 		vk->vkDestroyDescriptorSetLayout(vk->device, impl->cmp_desc_layout, nullptr);
@@ -1642,75 +1759,75 @@ destroy_compose(leia_dp_cnsdk *impl)
 		vk->vkDestroySampler(vk->device, impl->cmp_sampler, nullptr);
 		impl->cmp_sampler = VK_NULL_HANDLE;
 	}
-	if (impl->cmp_fill_fb != VK_NULL_HANDLE) {
-		vk->vkDestroyFramebuffer(vk->device, impl->cmp_fill_fb, nullptr);
-		impl->cmp_fill_fb = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_view != VK_NULL_HANDLE) {
-		vk->vkDestroyImageView(vk->device, impl->cmp_fill_view, nullptr);
-		impl->cmp_fill_view = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_img != VK_NULL_HANDLE) {
-		vk->vkDestroyImage(vk->device, impl->cmp_fill_img, nullptr);
-		impl->cmp_fill_img = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_mem != VK_NULL_HANDLE) {
-		vk->vkFreeMemory(vk->device, impl->cmp_fill_mem, nullptr);
-		impl->cmp_fill_mem = VK_NULL_HANDLE;
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+		compose_destroy_fill(impl, &impl->frames[i]);
 	}
 	if (impl->cmp_rp != VK_NULL_HANDLE) {
 		vk->vkDestroyRenderPass(vk->device, impl->cmp_rp, nullptr);
 		impl->cmp_rp = VK_NULL_HANDLE;
 	}
-	if (impl->cmp_fence != VK_NULL_HANDLE) {
-		vk->vkDestroyFence(vk->device, impl->cmp_fence, nullptr);
-		impl->cmp_fence = VK_NULL_HANDLE;
-	}
 	// runtime#1394: the deferred destroys. Every caller of destroy_compose
-	// already destroys the LIVE pair right below, and the retired ones are
+	// already destroys the LIVE pairs right below, and the retired ones are
 	// strictly older, so this is safe wherever that is.
 	retire_drain(impl);
-	if (impl->cmp_done_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, impl->cmp_done_sem, nullptr);
-		impl->cmp_done_sem = VK_NULL_HANDLE;
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+		struct leia_dp_frame *fr = &impl->frames[i];
+		if (fr->cmp_fence != VK_NULL_HANDLE) {
+			vk->vkDestroyFence(vk->device, fr->cmp_fence, nullptr);
+			fr->cmp_fence = VK_NULL_HANDLE;
+		}
+		if (fr->cmp_done_sem != VK_NULL_HANDLE) {
+			vk->vkDestroySemaphore(vk->device, fr->cmp_done_sem, nullptr);
+			fr->cmp_done_sem = VK_NULL_HANDLE;
+		}
+		if (fr->cmp_weave_sem != VK_NULL_HANDLE) {
+			vk->vkDestroySemaphore(vk->device, fr->cmp_weave_sem, nullptr);
+			fr->cmp_weave_sem = VK_NULL_HANDLE;
+		}
+		fr->cmp_fence_armed = false;
 	}
-	if (impl->cmp_weave_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, impl->cmp_weave_sem, nullptr);
-		impl->cmp_weave_sem = VK_NULL_HANDLE;
-	}
-	impl->cmp_fence_armed = false;
 	impl->clean_weaves = 0;
-	impl->cmp_fill_w = 0;
-	impl->cmp_fill_h = 0;
 	impl->cmp_fmt = VK_FORMAT_UNDEFINED;
 	impl->cmp_inited = false;
 }
 
+// Destroy one slot's compose intermediate. The caller has reclaimed the slot.
+static void
+compose_destroy_fill(leia_dp_cnsdk *impl, struct leia_dp_frame *fr)
+{
+	struct vk_bundle *vk = impl->vk;
+	if (fr->cmp_fill_fb != VK_NULL_HANDLE) {
+		vk->vkDestroyFramebuffer(vk->device, fr->cmp_fill_fb, nullptr);
+		fr->cmp_fill_fb = VK_NULL_HANDLE;
+	}
+	if (fr->cmp_fill_view != VK_NULL_HANDLE) {
+		vk->vkDestroyImageView(vk->device, fr->cmp_fill_view, nullptr);
+		fr->cmp_fill_view = VK_NULL_HANDLE;
+	}
+	if (fr->cmp_fill_img != VK_NULL_HANDLE) {
+		vk->vkDestroyImage(vk->device, fr->cmp_fill_img, nullptr);
+		fr->cmp_fill_img = VK_NULL_HANDLE;
+	}
+	if (fr->cmp_fill_mem != VK_NULL_HANDLE) {
+		vk->vkFreeMemory(vk->device, fr->cmp_fill_mem, nullptr);
+		fr->cmp_fill_mem = VK_NULL_HANDLE;
+	}
+	fr->cmp_fill_w = 0;
+	fr->cmp_fill_h = 0;
+}
+
 // Atlas-sized opaque intermediate the compose pass renders into and CNSDK then
-// interlaces from. Recreated on a size change (mode switch / rotation).
+// interlaces from, one per in-flight slot. Recreated on a size change (mode
+// switch / rotation); only the current slot's, which was reclaimed already.
 static bool
 compose_ensure_fill(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat fmt)
 {
 	struct vk_bundle *vk = impl->vk;
-	if (impl->cmp_fill_img != VK_NULL_HANDLE && impl->cmp_fill_w == w && impl->cmp_fill_h == h) {
+	struct leia_dp_frame *fr = cur_frame(impl);
+	if (fr->cmp_fill_img != VK_NULL_HANDLE && fr->cmp_fill_w == w && fr->cmp_fill_h == h) {
 		return true;
 	}
-	if (impl->cmp_fill_fb != VK_NULL_HANDLE) {
-		vk->vkDestroyFramebuffer(vk->device, impl->cmp_fill_fb, nullptr);
-		impl->cmp_fill_fb = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_view != VK_NULL_HANDLE) {
-		vk->vkDestroyImageView(vk->device, impl->cmp_fill_view, nullptr);
-		impl->cmp_fill_view = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_img != VK_NULL_HANDLE) {
-		vk->vkDestroyImage(vk->device, impl->cmp_fill_img, nullptr);
-		impl->cmp_fill_img = VK_NULL_HANDLE;
-	}
-	if (impl->cmp_fill_mem != VK_NULL_HANDLE) {
-		vk->vkFreeMemory(vk->device, impl->cmp_fill_mem, nullptr);
-		impl->cmp_fill_mem = VK_NULL_HANDLE;
-	}
+	compose_destroy_fill(impl, fr);
 
 	VkImageCreateInfo ici = {};
 	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1723,12 +1840,12 @@ compose_ensure_fill(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat fmt)
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	if (vk->vkCreateImage(vk->device, &ici, nullptr, &impl->cmp_fill_img) != VK_SUCCESS) {
+	if (vk->vkCreateImage(vk->device, &ici, nullptr, &fr->cmp_fill_img) != VK_SUCCESS) {
 		U_LOG_W("compose-under: fill image create failed");
 		return false;
 	}
 	VkMemoryRequirements reqs;
-	vk->vkGetImageMemoryRequirements(vk->device, impl->cmp_fill_img, &reqs);
+	vk->vkGetImageMemoryRequirements(vk->device, fr->cmp_fill_img, &reqs);
 	VkMemoryAllocateInfo mai = {};
 	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	mai.allocationSize = reqs.size;
@@ -1736,19 +1853,19 @@ compose_ensure_fill(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat fmt)
 		U_LOG_W("compose-under: no device-local memory type");
 		return false;
 	}
-	if (vk->vkAllocateMemory(vk->device, &mai, nullptr, &impl->cmp_fill_mem) != VK_SUCCESS) {
+	if (vk->vkAllocateMemory(vk->device, &mai, nullptr, &fr->cmp_fill_mem) != VK_SUCCESS) {
 		U_LOG_W("compose-under: fill memory alloc failed");
 		return false;
 	}
-	vk->vkBindImageMemory(vk->device, impl->cmp_fill_img, impl->cmp_fill_mem, 0);
+	vk->vkBindImageMemory(vk->device, fr->cmp_fill_img, fr->cmp_fill_mem, 0);
 
 	VkImageViewCreateInfo ivci = {};
 	ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	ivci.image = impl->cmp_fill_img;
+	ivci.image = fr->cmp_fill_img;
 	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	ivci.format = fmt;
 	ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-	if (vk->vkCreateImageView(vk->device, &ivci, nullptr, &impl->cmp_fill_view) != VK_SUCCESS) {
+	if (vk->vkCreateImageView(vk->device, &ivci, nullptr, &fr->cmp_fill_view) != VK_SUCCESS) {
 		U_LOG_W("compose-under: fill view create failed");
 		return false;
 	}
@@ -1757,16 +1874,16 @@ compose_ensure_fill(leia_dp_cnsdk *impl, uint32_t w, uint32_t h, VkFormat fmt)
 	fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 	fbci.renderPass = impl->cmp_rp;
 	fbci.attachmentCount = 1;
-	fbci.pAttachments = &impl->cmp_fill_view;
+	fbci.pAttachments = &fr->cmp_fill_view;
 	fbci.width = w;
 	fbci.height = h;
 	fbci.layers = 1;
-	if (vk->vkCreateFramebuffer(vk->device, &fbci, nullptr, &impl->cmp_fill_fb) != VK_SUCCESS) {
+	if (vk->vkCreateFramebuffer(vk->device, &fbci, nullptr, &fr->cmp_fill_fb) != VK_SUCCESS) {
 		U_LOG_W("compose-under: fill framebuffer create failed");
 		return false;
 	}
-	impl->cmp_fill_w = w;
-	impl->cmp_fill_h = h;
+	fr->cmp_fill_w = w;
+	fr->cmp_fill_h = h;
 	return true;
 }
 
@@ -1879,10 +1996,10 @@ compose_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat fmt)
 	}
 
 	{
-		VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+		VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * LEIA_DP_MAX_FRAMES};
 		VkDescriptorPoolCreateInfo dpi = {};
 		dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		dpi.maxSets = 1;
+		dpi.maxSets = LEIA_DP_MAX_FRAMES;
 		dpi.poolSizeCount = 1;
 		dpi.pPoolSizes = &size;
 		res = vk->vkCreateDescriptorPool(vk->device, &dpi, nullptr, &impl->cmp_desc_pool);
@@ -1891,16 +2008,18 @@ compose_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat fmt)
 			destroy_compose(impl);
 			return false;
 		}
-		VkDescriptorSetAllocateInfo ai = {};
-		ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		ai.descriptorPool = impl->cmp_desc_pool;
-		ai.descriptorSetCount = 1;
-		ai.pSetLayouts = &impl->cmp_desc_layout;
-		res = vk->vkAllocateDescriptorSets(vk->device, &ai, &impl->cmp_set);
-		if (res != VK_SUCCESS) {
-			U_LOG_W("compose-under: desc set alloc failed: %d", res);
-			destroy_compose(impl);
-			return false;
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+			VkDescriptorSetAllocateInfo ai = {};
+			ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			ai.descriptorPool = impl->cmp_desc_pool;
+			ai.descriptorSetCount = 1;
+			ai.pSetLayouts = &impl->cmp_desc_layout;
+			res = vk->vkAllocateDescriptorSets(vk->device, &ai, &impl->frames[i].cmp_set);
+			if (res != VK_SUCCESS) {
+				U_LOG_W("compose-under: desc set alloc failed: %d", res);
+				destroy_compose(impl);
+				return false;
+			}
 		}
 	}
 
@@ -1989,29 +2108,33 @@ compose_ensure_pipeline(leia_dp_cnsdk *impl, VkFormat fmt)
 		}
 	}
 
-	{
+	for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
 		VkFenceCreateInfo fci = {};
 		fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-		res = vk->vkCreateFence(vk->device, &fci, nullptr, &impl->cmp_fence);
+		res = vk->vkCreateFence(vk->device, &fci, nullptr, &impl->frames[i].cmp_fence);
 		if (res != VK_SUCCESS) {
 			U_LOG_W("compose-under: fence create failed: %d", res);
 			destroy_compose(impl);
 			return false;
 		}
-		impl->cmp_fence_armed = false;
+		impl->frames[i].cmp_fence_armed = false;
 	}
 
 	{
 		// runtime#1073 L11: the two links of the on-GPU chain
-		// compose -> weave -> alpha gate. Binary (one-shot) semaphores are
-		// safe with a single in-flight compose because the gate drains the
-		// queue at the end of every composed frame; the fast path is gated on
-		// exactly that (see compose_pre_weave's `frame_drains`).
+		// compose -> weave -> alpha gate, one pair per in-flight slot. A slot's
+		// binary (one-shot) pair is re-signalled only after that slot's tail
+		// fence was reclaimed, i.e. after its previous chain completed; the
+		// fast path is gated on the gate running (see compose_pre_weave's
+		// `frame_drains`).
 		VkSemaphoreCreateInfo sci = {};
 		sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-		res = vk->vkCreateSemaphore(vk->device, &sci, nullptr, &impl->cmp_done_sem);
-		if (res == VK_SUCCESS) {
-			res = vk->vkCreateSemaphore(vk->device, &sci, nullptr, &impl->cmp_weave_sem);
+		res = VK_SUCCESS;
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES && res == VK_SUCCESS; i++) {
+			res = vk->vkCreateSemaphore(vk->device, &sci, nullptr, &impl->frames[i].cmp_done_sem);
+			if (res == VK_SUCCESS) {
+				res = vk->vkCreateSemaphore(vk->device, &sci, nullptr, &impl->frames[i].cmp_weave_sem);
+			}
 		}
 		if (res != VK_SUCCESS) {
 			U_LOG_W("compose-under: semaphore create failed: %d", res);
@@ -2072,7 +2195,7 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	if (vk == nullptr || vk->main_queue == nullptr || impl->cmd_pool == VK_NULL_HANDLE) {
 		return VK_NULL_HANDLE;
 	}
-	// Release last frame's command buffer and make the single descriptor set
+	// Release this slot's previous command buffer and make its descriptor set
 	// writable again. In the steady state the fence is long signalled, so this
 	// costs nothing — it is the cost the CPU used to pay INSIDE the frame. It
 	// runs BEFORE the ensure_* calls because a format/size change tears the
@@ -2083,6 +2206,7 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	if (!compose_ensure_pipeline(impl, atlas_fmt) || !compose_ensure_fill(impl, atlas_w, atlas_h, atlas_fmt)) {
 		return VK_NULL_HANDLE;
 	}
+	struct leia_dp_frame *fr = cur_frame(impl);
 
 	// atlas (0) = the app's premultiplied per-view content; bg (1) = the
 	// runtime backdrop; backdrop (2) = the same image again, unused
@@ -2098,7 +2222,7 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	VkWriteDescriptorSet writes[3] = {};
 	for (uint32_t i = 0; i < 3; i++) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[i].dstSet = impl->cmp_set;
+		writes[i].dstSet = fr->cmp_set;
 		writes[i].dstBinding = i;
 		writes[i].descriptorCount = 1;
 		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -2125,13 +2249,13 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	VkRenderPassBeginInfo rpbi = {};
 	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	rpbi.renderPass = impl->cmp_rp;
-	rpbi.framebuffer = impl->cmp_fill_fb;
+	rpbi.framebuffer = fr->cmp_fill_fb;
 	rpbi.renderArea.offset = {0, 0};
 	rpbi.renderArea.extent = {atlas_w, atlas_h};
 	vk->vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 	vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impl->cmp_pipeline);
 	vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impl->cmp_pipeline_layout, 0, 1,
-	                            &impl->cmp_set, 0, nullptr);
+	                            &fr->cmp_set, 0, nullptr);
 
 	struct
 	{
@@ -2177,14 +2301,14 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	// The fence is still armed, but nobody waits it this frame: it is the
 	// reclaim guard for the NEXT compose (see compose_reclaim).
 	//
-	// FALLBACK: the fast path needs the queue to be drained once per composed
-	// frame, because a single intermediate image + a single descriptor set are
-	// reused every frame and only the drain keeps frame N+1's compose from
-	// overwriting what frame N's weave is still reading. The post-weave alpha
-	// gate provides exactly that drain — so when it will NOT run (bg-debug, or a
+	// FALLBACK: the fast path needs this slot's chain to end in a reclaimable
+	// submit, because the slot's intermediate image + descriptor set are reused
+	// `frame_count` frames later and only that reclaim keeps the slot's next
+	// compose from overwriting what this frame's weave is still reading. The
+	// post-weave alpha gate provides exactly that (its tail fence) — so when it will NOT run (bg-debug, or a
 	// tile layout the gate doesn't handle) we keep the pre-L11 synchronous wait
 	// rather than trade a measured stall for an unproven race.
-	const bool gpu_sync = frame_drains && impl->cmp_done_sem != VK_NULL_HANDLE;
+	const bool gpu_sync = frame_drains && fr->cmp_done_sem != VK_NULL_HANDLE;
 
 	VkSubmitInfo si = {};
 	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -2192,7 +2316,7 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 	si.pCommandBuffers = &cmd;
 	if (gpu_sync) {
 		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores = &impl->cmp_done_sem;
+		si.pSignalSemaphores = &fr->cmp_done_sem;
 	}
 	// set_weave_sync (v20): the compose is the FIRST reader of the runtime's
 	// images (the atlas and the backdrop), so it is the submit that waits the
@@ -2204,19 +2328,19 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 		si.pWaitSemaphores = io_runtime_wait;
 		si.pWaitDstStageMask = &rt_wait_stage;
 	}
-	vk->vkResetFences(vk->device, 1, &impl->cmp_fence);
-	VkResult res = vk->vkQueueSubmit(dp_submit_queue(impl), 1, &si, impl->cmp_fence);
+	vk->vkResetFences(vk->device, 1, &fr->cmp_fence);
+	VkResult res = vk->vkQueueSubmit(dp_submit_queue(impl), 1, &si, fr->cmp_fence);
 	if (res == VK_SUCCESS) {
 		*io_runtime_wait = VK_NULL_HANDLE; // consumed by this batch
-		impl->cmp_fence_armed = true;
-		impl->cmp_cmd = cmd; // freed at the next reclaim, never while in flight
+		fr->cmp_fence_armed = true;
+		fr->cmp_cmd = cmd; // freed at the next reclaim, never while in flight
 		if (gpu_sync) {
-			*out_wait_sem = impl->cmp_done_sem;
+			*out_wait_sem = fr->cmp_done_sem;
 		} else {
 			// Pre-L11 behaviour. Wait on OUR fence, not the queue:
 			// vkQueueWaitIdle would also drain the compositor's unrelated
 			// frame submissions on the same queue.
-			vk->vkWaitForFences(vk->device, 1, &impl->cmp_fence, VK_TRUE,
+			vk->vkWaitForFences(vk->device, 1, &fr->cmp_fence, VK_TRUE,
 			                    kComposeReclaimTimeoutNs);
 		}
 	} else {
@@ -2254,7 +2378,7 @@ compose_pre_weave(leia_dp_cnsdk *impl, VkImageView atlas_view, uint32_t atlas_w,
 			frames = 0;
 		}
 	}
-	return impl->cmp_fill_view;
+	return fr->cmp_fill_view;
 }
 
 // Base DP vtable slot 16. The runtime owns the image; we borrow the view for
@@ -2397,7 +2521,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	if (vk->main_queue == nullptr) {
 		return false;
 	}
-	// The previous gate may still be executing (v20 tail). It must be done
+	// This slot's previous gate may still be executing (v20 tail). It must be done
 	// before the ensure_* calls (which can tear down the strip / pipeline) and
 	// before the descriptor-set update below. No-op on the pre-v20 path, where
 	// the previous gate drained the queue itself.
@@ -2414,6 +2538,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	if (fb == VK_NULL_HANDLE) {
 		return false;
 	}
+	struct leia_dp_frame *fr = cur_frame(impl);
 
 	// Always-on diagnostic, re-logged whenever the geometry changes (e.g. on a
 	// portrait⇄landscape rotation, #568) so a device log shows exactly what the
@@ -2450,18 +2575,18 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	// (compositor invariant; CNSDK only sampled it).
 	VkDescriptorImageInfo infos[3] = {};
 	infos[0].sampler = impl->ag_sampler;
-	infos[0].imageView = impl->ag_strip_view;
+	infos[0].imageView = fr->ag_strip_view;
 	infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	infos[1].sampler = impl->ag_sampler;
 	infos[1].imageView = atlas_view;
 	infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	infos[2].sampler = impl->ag_sampler;
-	infos[2].imageView = impl->ag_strip_view; // dummy
+	infos[2].imageView = fr->ag_strip_view; // dummy
 	infos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	VkWriteDescriptorSet writes[3] = {};
 	for (uint32_t i = 0; i < 3; i++) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[i].dstSet = impl->ag_set;
+		writes[i].dstSet = fr->ag_set;
 		writes[i].dstBinding = i;
 		writes[i].descriptorCount = 1;
 		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -2503,7 +2628,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	pre[1].image = impl->ag_strip_img;
+	pre[1].image = fr->ag_strip_img;
 	pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 	    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
@@ -2513,7 +2638,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	region.extent = {w, h, 1};
 	vk->vkCmdCopyImage(cmd, target_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-	    impl->ag_strip_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	    fr->ag_strip_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
 	// target TRANSFER_SRC → COLOR_ATTACHMENT (gate draws into it);
 	// strip TRANSFER_DST → SHADER_READ (sampled as backbuffer).
@@ -2534,7 +2659,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 	mid[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	mid[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	mid[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	mid[1].image = impl->ag_strip_img;
+	mid[1].image = fr->ag_strip_img;
 	mid[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 	    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -2550,7 +2675,7 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 
 	vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impl->ag_pipeline);
 	vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impl->ag_pipeline_layout, 0, 1,
-	    &impl->ag_set, 0, nullptr);
+	    &fr->ag_set, 0, nullptr);
 
 	struct {
 		uint32_t tile_count[2];
@@ -2632,8 +2757,8 @@ alpha_gate_run(leia_dp_cnsdk *impl,
 		*io_runtime_signal = VK_NULL_HANDLE; // signalled by this batch
 	}
 	if (submitted && fence != VK_NULL_HANDLE) {
-		impl->tail_fence_armed = true;
-		impl->tail_cmd = cmd; // freed at the next tail_reclaim, never while in flight
+		fr->tail_fence_armed = true;
+		fr->tail_cmd = cmd; // freed at the next tail_reclaim, never while in flight
 		DXR_HW_DBG_ONCE("alpha_gate_run: first v20 chained gate (no queue drain)");
 	} else {
 		if (submitted) {
@@ -2823,6 +2948,13 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	// us the weave did not reach the GPU.
 	impl->last_frame_dropped = false;
 
+	// runtime#2905: this frame's in-flight slot. Chosen before anything below can
+	// arm or reuse a per-frame object (the guard's relay included), and every
+	// call advances it, so consecutive weaves never share a slot when
+	// frame_count > 1.
+	impl->frame_slot = (uint32_t)(impl->frame_seq++ % impl->frame_count);
+	struct leia_dp_frame *fr = cur_frame(impl);
+
 	// set_weave_sync (v20): take this frame's runtime semaphores (NULL/NULL when
 	// the runtime did not sync this frame — every pre-v20 runtime). Declared
 	// BEFORE any early return so the guard's destructor covers all of them.
@@ -2830,8 +2962,10 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	impl->sync_wait_sem = VK_NULL_HANDLE;
 	impl->sync_signal_sem = VK_NULL_HANDLE;
 
-	// Reclaim the previous synced frame's tail (gate / relay) before anything
-	// below can reuse what it used. No-op unless that frame deferred its drain.
+	// Reclaim this slot's previous synced frame's tail (gate / relay) before
+	// anything below can reuse what it used: `frame_count` weaves ago, so with
+	// more than one frame in flight it is normally long signalled. No-op unless
+	// that frame deferred its drain.
 	tail_reclaim(impl);
 
 	// 2D under the lens: take this frame's layer (if the runtime offered one) and
@@ -2966,13 +3100,13 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	const bool did_compose = composed != VK_NULL_HANDLE;
 	if (did_compose) {
 		weave_atlas_view = composed;
-		weave_atlas_image = impl->cmp_fill_img;
+		weave_atlas_image = fr->cmp_fill_img;
 	}
 	// Only chain the weave→gate link when the weave itself is chained; the two
 	// stand or fall together, and a signalled-but-never-waited binary semaphore
 	// would poison the next frame.
 	VkSemaphore weave_done_sem =
-	    (compose_done_sem != VK_NULL_HANDLE) ? impl->cmp_weave_sem : VK_NULL_HANDLE;
+	    (compose_done_sem != VK_NULL_HANDLE) ? fr->cmp_weave_sem : VK_NULL_HANDLE;
 
 	// set_weave_sync (v20), the weave's own edges when the compose did not
 	// provide them:
@@ -2991,7 +3125,7 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	VkSemaphore weave_wait_sem = compose_done_sem;
 	bool weave_uses_in_sem = false;
 	if (weave_wait_sem == VK_NULL_HANDLE && rt.wait != VK_NULL_HANDLE) {
-		VkSemaphore in_sem = op_sem_get(impl, &impl->op_in_sem);
+		VkSemaphore in_sem = op_sem_get(impl, &fr->op_in_sem);
 		if (in_sem == VK_NULL_HANDLE || !sync_relay_submit(impl, rt.wait, in_sem, RELAY_FWD)) {
 			// Cannot order the weave after the runtime's writes on the GPU, and
 			// weaving unordered is a read-before-write. Skip the weave: the guard
@@ -3005,7 +3139,7 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	}
 	bool weave_uses_op_sem = false;
 	if (weave_done_sem == VK_NULL_HANDLE && rt.signal != VK_NULL_HANDLE) {
-		weave_done_sem = op_sem_get(impl, &impl->op_weave_sem);
+		weave_done_sem = op_sem_get(impl, &fr->op_weave_sem);
 		weave_uses_op_sem = weave_done_sem != VK_NULL_HANDLE;
 		// On a create failure weave_done_sem stays NULL: CNSDK signals nothing,
 		// the gate (if any) device-idles as pre-v20, and the guard signals the
@@ -3046,7 +3180,8 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 	                                   canvas_subrect ? canvas_width    : 0u,
 	                                   canvas_subrect ? canvas_height   : 0u,
 	                                   weave_wait_sem,
-	                                   weave_done_sem);
+	                                   weave_done_sem,
+	                                   impl->frame_slot);
 	if (!wove) {
 		// Can't normally happen — the interlacer was checked ready above — but a
 		// binary semaphore that was signalled and never waited is unrecoverable
@@ -3055,7 +3190,7 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 		// too.)
 		drain_semaphore(impl, compose_done_sem);
 		if (weave_uses_in_sem) {
-			drain_semaphore(impl, impl->op_in_sem);
+			drain_semaphore(impl, fr->op_in_sem);
 		}
 		weave_done_sem = VK_NULL_HANDLE;
 		weave_uses_op_sem = false;
@@ -3090,13 +3225,13 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 			reset_weave_semaphores(impl);
 		}
 		if (weave_uses_op_sem) {
-			reset_op_sem(impl, &impl->op_weave_sem);
+			reset_op_sem(impl, &fr->op_weave_sem);
 		}
 		if (weave_uses_in_sem) {
 			// Consumed by a timed-out weave, still signalled after a failed one:
 			// unknowable, so retire it. The runtime's wait was already consumed
 			// by our in-relay, so nothing of the runtime's is left indeterminate.
-			reset_op_sem(impl, &impl->op_in_sem);
+			reset_op_sem(impl, &fr->op_in_sem);
 		}
 		// set_weave_sync: the runtime's signal is still owed (it was never handed
 		// to CNSDK — see op_weave_sem), so the guard signals it on return with an
@@ -3144,7 +3279,7 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 			if (weave_done_sem != VK_NULL_HANDLE || rt.signal != VK_NULL_HANDLE) {
 				if (!sync_relay_submit(impl, weave_done_sem, rt.signal, RELAY_IDLE)) {
 					if (weave_uses_op_sem) {
-						reset_op_sem(impl, &impl->op_weave_sem);
+						reset_op_sem(impl, &fr->op_weave_sem);
 					}
 					impl->last_frame_dropped = impl->last_frame_dropped || rt.signal != VK_NULL_HANDLE;
 				}
@@ -3158,7 +3293,7 @@ process_atlas_weave(struct xrt_display_processor *xdp,
 		if (!sync_relay_submit(impl, weave_done_sem, rt.signal, RELAY_TAIL)) {
 			// Nothing touched: the op semaphore is still signalled-or-pending
 			// and the runtime's is unsignalled. Retire ours, report the drop.
-			reset_op_sem(impl, &impl->op_weave_sem);
+			reset_op_sem(impl, &fr->op_weave_sem);
 			impl->last_frame_dropped = true;
 		}
 		rt.signal = VK_NULL_HANDLE;
@@ -3466,18 +3601,21 @@ destroy_impl(struct xrt_display_processor *xdp)
 		leia_cnsdk_destroy(&impl->cnsdk);
 	}
 	destroy_weave_target(impl);
-	destroy_alpha_gate(impl); // #568 (reclaims the v20 tail first)
-	tail_reclaim(impl);       // a relay tail, if the last frame was opaque
+	destroy_alpha_gate(impl); // #568 (reclaims every slot's v20 tail first)
+	tail_reclaim_all(impl);   // relay tails, if the last frames were opaque
 	destroy_compose(impl);    // runtime#1073 T0 (also drains retired semaphores)
 	if (impl->vk != nullptr) {
-		if (impl->op_weave_sem != VK_NULL_HANDLE) {
-			impl->vk->vkDestroySemaphore(impl->vk->device, impl->op_weave_sem, nullptr);
-		}
-		if (impl->op_in_sem != VK_NULL_HANDLE) {
-			impl->vk->vkDestroySemaphore(impl->vk->device, impl->op_in_sem, nullptr);
-		}
-		if (impl->tail_fence != VK_NULL_HANDLE) {
-			impl->vk->vkDestroyFence(impl->vk->device, impl->tail_fence, nullptr);
+		for (uint32_t i = 0; i < LEIA_DP_MAX_FRAMES; i++) {
+			struct leia_dp_frame *fr = &impl->frames[i];
+			if (fr->op_weave_sem != VK_NULL_HANDLE) {
+				impl->vk->vkDestroySemaphore(impl->vk->device, fr->op_weave_sem, nullptr);
+			}
+			if (fr->op_in_sem != VK_NULL_HANDLE) {
+				impl->vk->vkDestroySemaphore(impl->vk->device, fr->op_in_sem, nullptr);
+			}
+			if (fr->tail_fence != VK_NULL_HANDLE) {
+				impl->vk->vkDestroyFence(impl->vk->device, fr->tail_fence, nullptr);
+			}
 		}
 	}
 	// sync_wait_sem / sync_signal_sem are runtime-owned: never destroyed here.
@@ -3510,6 +3648,7 @@ leia_dp_factory_cnsdk(void *vk_bundle,
 
 	impl->cnsdk = cnsdk;
 	impl->vk = static_cast<struct vk_bundle *>(vk_bundle);
+	impl->frame_count = weave_frames_wanted();
 	impl->cmd_pool = (VkCommandPool)(uintptr_t)vk_cmd_pool;
 	// Capture the weave queue NOW (see `weave_queue`): this is the one moment
 	// main_queue holds the queue the runtime means this DP to weave on.

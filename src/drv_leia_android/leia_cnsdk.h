@@ -345,6 +345,12 @@ bool
 leia_cnsdk_use_lookaround_eyes(void);
 
 /*!
+ * The in-flight frame count the Vulkan interlacer is created with, i.e. the
+ * number of distinct `frame_slot` values leia_cnsdk_weave() accepts.
+ */
+#define LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT 3
+
+/*!
  * Perform CNSDK Vulkan interlacing on an SBS atlas.
  *
  * Atlas mode: pass the runtime's pre-composited SBS atlas image+view
@@ -387,6 +393,12 @@ leia_cnsdk_use_lookaround_eyes(void);
  * @param signal_sem Optional binary semaphore the interlacer signals when the
  *                   weave has finished writing the target. VK_NULL_HANDLE if
  *                   the caller does not chain anything after it.
+ * * @param frame_slot In-flight slot of this weave, 0..LEIA_CNSDK_MAX_FRAMES_IN_FLIGHT-1
+ *                   (runtime#2905). CNSDK rings its per-weave state (uniform
+ *                   buffers, descriptor set, command buffers, fence) by it and
+ *                   waits only for the slot's previous use, so consecutive
+ *                   weaves must use different slots to overlap on the GPU. A
+ *                   caller that always passes 0 gets one weave in flight.
  *
  * @return true if the weave was submitted — i.e. `wait_sem` was consumed and
  *         `signal_sem` will be signalled. false means neither happened, and a
@@ -411,7 +423,8 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
                  uint32_t vp_w,
                  uint32_t vp_h,
                  VkSemaphore wait_sem,
-                 VkSemaphore signal_sem);
+                 VkSemaphore signal_sem,
+                 uint32_t frame_slot);
 
 /*!
  * Report this window's rectangle on the panel (runtime#1033 / #150, ADR-036 D6).
