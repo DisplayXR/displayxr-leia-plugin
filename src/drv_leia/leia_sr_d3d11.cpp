@@ -836,7 +836,8 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 		SrBool32 ll = SR_FALSE;
 		if (SR_SUCCEEDED(srWeaverIsLateLatchingEnabled(sr.weaver_v2, &ll))) {
 			U_LOG_W("SR %s late latching: %s", "D3D11",
-			        ll == SR_TRUE ? "ENABLED (effective)" : "declined by the backend");
+			        ll == SR_TRUE ? "enabled (configured; engages only with >=2 frames in flight)"
+			                      : "declined by the backend");
 		}
 	}
 

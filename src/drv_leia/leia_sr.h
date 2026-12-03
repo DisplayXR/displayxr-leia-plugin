@@ -168,9 +168,14 @@ void
 leiasr_weave_submitted(struct leiasr *leiasr, void *queue);
 
 /*!
- * Turn late latching on, returning whether it is EFFECTIVELY on afterwards
+ * Turn late latching on, returning whether the weaver's flag is on afterwards
  * (read back, not the enable's return — see leia_vk_weaver.h). False on the v1
  * path and on any backend whose implementation is a stub.
+ *
+ * True means ARMED, not engaged: the latch only patches frames that are queued
+ * but not yet executed, so it does nothing unless the host keeps >=2 frames in
+ * flight. DisplayXR's vk_native host waits each weave fence right after the
+ * submit (depth 1), so today it is inert. Never log true as "effective".
  */
 bool
 leiasr_enable_late_latching(struct leiasr *leiasr, bool enable);
