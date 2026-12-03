@@ -72,13 +72,33 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
-#include <unistd.h>
 #include <new>
 #include <vector>
+
+// getpid() for the log lines. POSIX puts it in <unistd.h>, which does not exist
+// on Windows; MSVC spells it _getpid() in <process.h>. The unguarded <unistd.h>
+// this replaces broke the Windows build outright (added with the Linux vk
+// interop in c37c426, where only the Linux arm was compiled).
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifndef DXR_PLUGIN_GIT_DESC
 #define DXR_PLUGIN_GIT_DESC "dev"
 #endif
+
+//! The current process id, spelled the way this platform spells it.
+static inline int
+leia_conv_pid(void)
+{
+#ifdef _WIN32
+	return _getpid();
+#else
+	return (int)getpid();
+#endif
+}
 
 #define LEIA_CONV_ID "leia-conversion"
 
@@ -1107,7 +1127,7 @@ timing_record(leia_conv *d,
 			        "%s pid %d stream %llu %.1f fps (%u ok, %u failed in %.1f s) in %ux%u fmt %u -> %ux%u | per "
 			        "frame ms: pack %.2f, neurd %.2f (max %.2f), write %.2f, provider %.2f | outside provider "
 			        "%.2f (max %.2f)\n",
-			        ts, (int)getpid(), (unsigned long long)stream, (double)t.frames / ((double)span * 1e-9),
+			        ts, leia_conv_pid(), (unsigned long long)stream, (double)t.frames / ((double)span * 1e-9),
 			        t.frames, t.failed, (double)span * 1e-9, t.in_w, t.in_h, t.in_fmt, t.out_w, t.out_h,
 			        (double)t.pack_ns * ms / n, (double)t.neurd_ns * ms / n, (double)t.neurd_max_ns * ms,
 			        (double)t.write_ns * ms / n, (double)t.total_ns * ms / n,
@@ -1661,7 +1681,7 @@ log_file_init()
 	g_log_file = fopen(path, "a");
 	if (g_log_file != nullptr) {
 		u_log_set_sink(file_sink, nullptr);
-		U_LOG_W("Leia conversion: provider log mirrored to %s (pid %d)", path, (int)getpid());
+		U_LOG_W("Leia conversion: provider log mirrored to %s (pid %d)", path, leia_conv_pid());
 	}
 }
 } // namespace

@@ -368,7 +368,18 @@ if(WIN32)
     add_subdirectory(src/drv_leia)
     # Conversion provider (ADR-053): a separate DLL, no SR SDK dependency.
     add_subdirectory(src/conv_leia)
-    add_subdirectory(installer)
+
+    # The installer refuses to configure without the full SR SDK payload (the
+    # VK weaver DLLs scripts/build-windows.bat fetches from the private
+    # sr-sdk-v* releases) -- deliberately, so a half-populated SDK can never
+    # ship. A dev who only wants the DLLs, with an SR SDK extracted by hand,
+    # can turn it off; releases and CI leave it ON and keep those checks.
+    option(DXR_LEIA_BUILD_INSTALLER "Build the NSIS installer (needs the full SR SDK payload)" ON)
+    if(DXR_LEIA_BUILD_INSTALLER)
+        add_subdirectory(installer)
+    else()
+        message(WARNING "DXR_LEIA_BUILD_INSTALLER=OFF: DLLs only, no installer. Not a shippable build.")
+    endif()
 elseif(ANDROID)
     # --- CNSDK (Android / Leia CNSDK plug-in) --------------------------
     # CNSDK setup (find_package(CNSDK CONFIG)) lives inside
