@@ -231,7 +231,23 @@ env:
   # fetch, zero-pose guard). CNSDK#774 - per-panel 2D strength (Lume phone 1.0, others
   # 0.6). Service/impl side only; no loader API or INTRODUCED_IN change. (v0.10.96 and
   # v0.10.97 = version bumps without a release.)
-  CNSDK_TAG: v0.10.98
+  #
+  # 0.10.104 (cnsdk-android-0.10.104+223.6cfab43): the motion sensors (gyroscope,
+  # accelerometer) keep running after an app returns from the background; before, one
+  # round trip (a file picker, the home screen) could stop them for the rest of the
+  # session and tracking went on from the camera alone. Also carries 0.10.101-0.10.103:
+  # the gyro-assisted weave predictor (default on Android), panel timing from the display
+  # config chosen by the display's own refresh rate, raster correction, and the
+  # debug.cnsdk.sim_viewer simulated viewer. API: 0.10.101 publishes
+  # leia_shared_camera_sink_on_image_timed + struct leia_capture_timing in the released
+  # headers (the local fallback declaration in leia_cnsdk.cpp now compiles out; same
+  # 32-byte layout, still asserted), and adds experimental leia_core_get_weave_eyes,
+  # leia_core_set_eye_injection / inject_eyes, set_tracking_camera_intrinsics and
+  # leia_interlacer_set_vertical_bars, none used here. leia_calibration_pattern values
+  # after GAMMA_BOX move up by one; this plug-in uses none of them. No loader API or
+  # INTRODUCED_IN change for anything this plug-in calls. CNSDK states DisplayXR runtime
+  # v2.70.14 or newer; RUNTIME_REF_ANDROID is v2.71.1. (v0.10.99 / v0.10.100 = no release.)
+  CNSDK_TAG: v0.10.104
 
 jobs:
   Android:
