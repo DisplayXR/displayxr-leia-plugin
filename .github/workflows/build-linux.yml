@@ -242,6 +242,10 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_noface_hold
 
+      - name: Unit test — Android eye pair, the head-roll fallback's quarter turn
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ./build/src/drv_leia_linux/test_roll_frame
+
       - name: Unit test — Android stereo camera, hold the open for camera access
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_camera_access_gate

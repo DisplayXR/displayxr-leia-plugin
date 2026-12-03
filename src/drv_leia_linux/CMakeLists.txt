@@ -445,6 +445,16 @@ add_executable(test_noface_hold
 target_include_directories(test_noface_hold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_noface_hold COMMAND test_noface_hold)
 
+# --- Host unit test: Android eye pair, the head-roll fallback's quarter turn ---
+# Measured against served eye pairs per display orientation, latched after a
+# few agreeing samples, applied only in the orientation it was measured in.
+add_executable(test_roll_frame
+    ../drv_leia_android/tests/test_roll_frame.c
+    ../drv_leia_android/leia_roll_frame.c)
+target_include_directories(test_roll_frame PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+target_link_libraries(test_roll_frame PRIVATE m)
+add_test(NAME test_roll_frame COMMAND test_roll_frame)
+
 # --- Host unit test: Android stereo camera, hold the open for camera access ---
 # While the runtime answers "not allowed yet" the open is held (bounded by
 # LEIA_CAG_BUDGET_NS), then the refusal retry loop takes over as before.
