@@ -792,6 +792,16 @@ On either, the source:
 3. Reports `SUSPENDED` from `wait_frame` meanwhile.
 4. Reports `ERROR` after 15 s.
 
+One refusal does not go through that back-off: `openCamera` returning
+`ACAMERA_ERROR_MAX_CAMERA_IN_USE` (−10011) while this process still holds
+another camera device open. That is an app switching pairs (front ↔ rear):
+the runtime closes one pair and opens the other on two threads, and the open
+comes first by 100–150 ms. The open waits for that close (at most 1.5 s) and
+tries again at once, logging `openCamera(N) was refused while the other pair
+was still open … tried again X ms later`. With no device of its own open,
+the cameras in use are another process's and the refusal is handled as
+above.
+
 ## Knobs (system properties, read by the process that loads the plug-in)
 
 | Property | Effect |
