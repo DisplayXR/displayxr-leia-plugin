@@ -75,9 +75,11 @@ leia_scam_decim_init(struct leia_scam_decim *d, uint32_t n);
 /*!
  * Does the pair stamped @p ts go to the app stream? By sensor time, not by
  * count, so a lost pair does not stretch the gap: taken when at least
- * n * period - period / 2 passed since the last one taken (@p period_ns = the
- * measured sensor frame period). Without a period (<= 0) every n-th pair.
- * A stamp that goes back (a new session) is taken and restarts the gate.
+ * n * period - period / 2 passed since the last one taken. @p period_ns must
+ * be a STABLE sensor period (leia_scam_rate_check_period_ns), never the last
+ * interval between two frames: one dropped frame doubles that and would widen
+ * the next gap. Without a period (<= 0) every n-th pair. A stamp that goes
+ * back (a new session) is taken and restarts the gate.
  */
 bool
 leia_scam_decim_take(struct leia_scam_decim *d, int64_t ts, int64_t period_ns);
@@ -95,10 +97,25 @@ enum leia_scam_rate_state
 #define LEIA_SCAM_RATE_SKIP 3
 //! The stamp span the verdict needs.
 #define LEIA_SCAM_RATE_WINDOW_NS (1000LL * 1000 * 1000)
+//! The intervals the verdict needs at least (a stall can fill the span with few of them).
+#define LEIA_SCAM_RATE_MIN_INTERVALS 20
+//! The intervals kept (fixed size); the verdict is taken when it is full, whatever the span.
+#define LEIA_SCAM_RATE_MAX_INTERVALS 192
 //! Honoured = measured >= this fraction of the asked rate.
 #define LEIA_SCAM_RATE_HONOUR_FRAC 0.9
+//! A "long" interval (a stall or a dropped frame) is longer than this many medians.
+#define LEIA_SCAM_RATE_LONG_FRAC 1.5
 
-//! Measures one lens's delivered rate from its sensor stamps, once per session.
+/*!
+ * Measures one lens's sensor rate from its stamps, once per session.
+ *
+ * The verdict comes from the MEDIAN interval between consecutive stamps, not
+ * from count / span: frames dropped on the way to us, or a delivery stall,
+ * make a few long intervals and leave the median at the sensor's period,
+ * while a camera that ignored the request runs every interval at its normal
+ * period. The delivered rate (count / span), the largest interval and how
+ * many intervals were long are kept for the log, so a stall stays visible.
+ */
 struct leia_scam_rate_check
 {
 	int asked; //!< 0 = off
@@ -106,7 +123,14 @@ struct leia_scam_rate_check
 	uint32_t skipped;
 	uint32_t n; //!< stamps in the window
 	int64_t first_ts, last_ts;
-	double rate; //!< the measured rate once decided
+	uint32_t n_iv;                                  //!< intervals in iv
+	int64_t iv[LEIA_SCAM_RATE_MAX_INTERVALS];       //!< consecutive stamp intervals, in order
+	// Once decided:
+	double rate;         //!< the sensor rate, 1e9 / median_ns
+	double delivered;    //!< stamps per second over the window (count / span), for the log
+	int64_t median_ns;   //!< the median interval
+	int64_t max_gap_ns;  //!< the largest interval
+	uint32_t long_gaps;  //!< intervals longer than LEIA_SCAM_RATE_LONG_FRAC x the median
 };
 
 //! Arm for a session that asked @p asked_fps (0 = off: the state stays OFF).
@@ -117,10 +141,22 @@ leia_scam_rate_check_init(struct leia_scam_rate_check *rc, int asked_fps);
  * One sensor stamp of the measured lens. Returns the state AFTER it; the
  * verdict (HONOURED / NOT_HONOURED) is returned exactly once, by the stamp
  * that decided it, and the state stays there (later calls return it but
- * @p out_decided says false). A stamp that goes back restarts the window.
+ * @p out_decided says false). The verdict needs a span of at least
+ * LEIA_SCAM_RATE_WINDOW_NS and LEIA_SCAM_RATE_MIN_INTERVALS intervals (or a
+ * full interval buffer). A stamp that goes back (or repeats) restarts the
+ * window.
  */
 enum leia_scam_rate_state
 leia_scam_rate_check_push(struct leia_scam_rate_check *rc, int64_t ts, bool *out_decided);
+
+/*!
+ * A stable sensor period for the app stream's decimation gate
+ * (leia_scam_decim_take): the verified median interval once HONOURED, the
+ * asked period (1e9 / asked) before the verdict or when not honoured, 0 when
+ * off. Never a single interval.
+ */
+int64_t
+leia_scam_rate_check_period_ns(const struct leia_scam_rate_check *rc);
 
 #ifdef __cplusplus
 }

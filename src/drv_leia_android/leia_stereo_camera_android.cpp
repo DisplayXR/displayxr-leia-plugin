@@ -3504,9 +3504,10 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		// not a frame of the running stream mode.
 		return;
 	}
-	if (!leia_scam_decim_take(&c->decim, ts_boot, c->frame_period_ns)) {
+	if (!leia_scam_decim_take(&c->decim, ts_boot, leia_scam_rate_check_period_ns(&c->fm_check))) {
 		// Fast sensor mode: the tracking feed had this frame; the app stream
-		// keeps the normal rate.
+		// keeps the normal rate. The gate's period is the asked / verified one,
+		// not frame_period_ns (the last interval: one dropped frame doubles it).
 		c->decim_skipped++;
 		return;
 	}
@@ -3622,7 +3623,7 @@ publish_gpu_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, int lf, AImage *
 		drop_image(r, rf);
 		return;
 	}
-	if (!leia_scam_decim_take(&c->decim, ts_l, c->frame_period_ns)) {
+	if (!leia_scam_decim_take(&c->decim, ts_l, leia_scam_rate_check_period_ns(&c->fm_check))) {
 		c->decim_skipped++; // fast sensor mode: the app stream keeps the normal rate (as pack_pair_locked)
 		drop_image(l, lf);
 		drop_image(r, rf);
@@ -3669,20 +3670,28 @@ fast_mode_check_locked(xrt_plugin_stereo_camera *c, int64_t ts)
 	if (!decided) {
 		return;
 	}
-	const double span_ms = (double)(c->fm_check.last_ts - c->fm_check.first_ts) / 1e6;
+	const leia_scam_rate_check &k = c->fm_check;
+	const double span_ms = (double)(k.last_ts - k.first_ts) / 1e6;
+	// The verdict is the median sensor interval; the delivered rate, the
+	// largest interval and the long ones say whether delivery stalled.
 	if (st == LEIA_SCAM_RATE_HONOURED) {
 		if (!c->fm_honoured_logged) {
 			c->fm_honoured_logged = true;
-			SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE verified: asked %d fps, measured %.2f fps "
-			           "from %u sensor stamps over %.0f ms; tracking gets every frame, the app stream 1 in %u "
-			           "(<= %d fps)",
-			           c->fm_check.asked, c->fm_check.rate, c->fm_check.n, span_ms, c->decim.n, c->fast_fps);
+			SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE verified: asked %d fps, sensor %.2f fps "
+			           "(median interval %.2f ms over %u intervals); delivered %u stamps in %.0f ms (%.2f/s), "
+			           "largest interval %.1f ms, %u longer than %.1fx the median; tracking gets every frame, "
+			           "the app stream 1 in %u (<= %d fps)",
+			           k.asked, k.rate, (double)k.median_ns / 1e6, k.n_iv, k.n, span_ms, k.delivered,
+			           (double)k.max_gap_ns / 1e6, k.long_gaps, LEIA_SCAM_RATE_LONG_FRAC, c->decim.n, c->fast_fps);
 		}
 		return;
 	}
-	SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE NOT honoured: asked %d fps, measured %.2f fps from %u "
-	           "sensor stamps over %.0f ms; reconfiguring the front pair at the normal rate (%d fps) for this open",
-	           c->fm_check.asked, c->fm_check.rate, c->fm_check.n, span_ms, c->fast_fps);
+	SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE NOT honoured: asked %d fps, sensor %.2f fps (median "
+	           "interval %.2f ms over %u intervals); delivered %u stamps in %.0f ms (%.2f/s), largest interval "
+	           "%.1f ms, %u longer than %.1fx the median; reconfiguring the front pair at the normal rate (%d fps) "
+	           "for this open",
+	           k.asked, k.rate, (double)k.median_ns / 1e6, k.n_iv, k.n, span_ms, k.delivered,
+	           (double)k.max_gap_ns / 1e6, k.long_gaps, LEIA_SCAM_RATE_LONG_FRAC, c->fast_fps);
 	c->fm_fallback_due.store(true);
 	c->cv.notify_all();
 }
