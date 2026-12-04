@@ -923,7 +923,7 @@ reads the left image's pixels on the CPU), so its caps offer nothing: no
 stage 4.
 
 **Buffers.** Each lens gets a GPU-delivery image reader of
-`debug.dxr.leia.scam_gpu_images` images (default 10), of one of two kinds
+`debug.dxr.leia.scam_gpu_images` images (default 12), of one of two kinds
 (`debug.dxr.leia.scam_gpu_kind`):
 
 | kind | format + usage | caps / frame flag |
@@ -939,8 +939,14 @@ the process that loads the plug-in.
 **Budget (`max_frames_out`).** What the plug-in itself holds per lens, never
 counting a frame the runtime took: 2 images waiting for their partner, 1 just
 acquired, 1 in the published pair nobody fetched, 1 in the pair `wait_frame`
-handed out = 5. The runtime may hold the rest: `images - 5` (5 at the
-default; 0 = too few images, no GPU delivery offered). Should the runtime hold
+handed out = 5. The runtime may hold the rest: `images - 5` (7 at the
+default; 0 = too few images, no GPU delivery offered). 7 is what one grant
+needs under the runtime's spec v9 §5.10.3 as revised on 2026-12-04: 2 held,
+2 released behind release fences that have not signalled yet, 1 pending, 1
+on the runtime's camera thread, and 1 for the runtime's refinement read of a
+CPU-mappable frame (6 with the `gpu` kind). The first device run used 10
+images (5 for the runtime), which the revised rule no longer fits; at 10
+the runtime would not offer the transport. Should the runtime hold
 that many anyway, `take_gpu_frame` refuses the next one: the pair goes back to
 the source at once and counts as a drop (latest-wins). Capture callbacks never
 block.
@@ -1100,4 +1106,4 @@ above.
 | `debug.dxr.leia.scam_front_controls=1` | v8: metering point + exposure compensation on the front (tracking) pair |
 | `debug.dxr.leia.scam_gpu=0` | v9: offer no GPU frames (the caps advertise none); never forces GPU delivery |
 | `debug.dxr.leia.scam_gpu_kind=cpu_gpu\|gpu` | v9: GPU-delivery buffers: CPU-mappable YUV (default) or GPU-only PRIVATE |
-| `debug.dxr.leia.scam_gpu_images=<n>` | v9: images per lens reader in GPU delivery (default 10, at most 32); the runtime may hold n - 5 frames |
+| `debug.dxr.leia.scam_gpu_images=<n>` | v9: images per lens reader in GPU delivery (default 12, at most 32); the runtime may hold n - 5 frames (one grant needs 7 with CPU-mappable buffers, 6 GPU-only) |

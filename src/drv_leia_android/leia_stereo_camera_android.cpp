@@ -203,12 +203,15 @@ constexpr int kJpegMaxImages = 2;
  * GPU delivery (spec v9 §9c): images per lens reader. The runtime may hold
  * leia_scam_gpu_max_frames_out() of them (this minus what the plug-in itself
  * needs: kPendingPerEye waiting for a partner, the one just acquired, the
- * unfetched published pair, the pair handed out), so with 10 the runtime holds
- * up to 5. Each image is one
+ * unfetched published pair, the pair handed out), so with 12 the runtime holds
+ * up to 7: exactly one grant under spec v9 §5.10.3 as revised 2026-12-04
+ * (maxHeldFrames 2 + 2 released frames behind pending release fences + 1
+ * pending + 1 on its camera thread + 1 for its refinement's read of a
+ * CPU-mappable frame; 6 with GPU-only buffers). Each image is one
  * lens's capture (1280x960 NV12 = 1.8 MB, 1920x1440 = 4.1 MB).
  * debug.dxr.leia.scam_gpu_images overrides it (kGpuImagesMax at most).
  */
-constexpr uint32_t kGpuImagesDefault = 10;
+constexpr uint32_t kGpuImagesDefault = LEIA_SCAM_GPU_IMAGES_DEFAULT;
 constexpr uint32_t kGpuImagesMax = 32;
 //! xrt_plugin_stereo_camera_delivery values (pinned below when the header has them).
 constexpr uint32_t kDeliveryCpu = 0, kDeliveryGpu = 1;
@@ -302,7 +305,7 @@ prop_bool(const char *name, bool dflt)
  *                                       (default: CPU-mappable, spec decision 6)
  *                                       or PRIVATE with GPU_SAMPLED_IMAGE only
  *                                       (GPU-only), for an A/B of the two.
- *  - debug.dxr.leia.scam_gpu_images=N   images per lens reader (default 10).
+ *  - debug.dxr.leia.scam_gpu_images=N   images per lens reader (default 12).
  * (Property names stay within Android's 31 characters.)
  */
 struct gpu_config
