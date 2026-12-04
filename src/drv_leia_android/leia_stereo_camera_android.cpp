@@ -75,7 +75,9 @@
 
 #include "leia_camera_access_gate.h"
 #include "leia_stereo_camera_android_calib.h"
+#include "leia_stereo_camera_android_gpu.h"
 #include "leia_stereo_camera_android_modes.h"
+#include "leia_stereo_camera_android_pack.h"
 #include "leia_stereo_camera_android_rec.h"
 #include "leia_stereo_camera_android_still.h"
 #include "leia_stereo_camera_android_user_calib.h"
@@ -89,6 +91,7 @@
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraMetadata.h>
 #include <camera/NdkCaptureRequest.h>
+#include <android/hardware_buffer.h>
 #include <android/imagedecoder.h>
 #include <dlfcn.h>
 #include <jni.h>
@@ -127,6 +130,16 @@
 #if defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES) || defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS) ||   \
     defined(XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL)
 #define LEIA_SCAM_V8 1
+#endif
+
+/*
+ * Spec v9 (GPU frames, §5.10 / §9c): the four slots are compiled only when the
+ * runtime headers announce them. Everything else of GPU delivery is compiled in
+ * every build and stays dead without them: a camera opens in CPU delivery and
+ * only stereo_camera_set_delivery can leave it.
+ */
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES
+#define LEIA_SCAM_GPU 1
 #endif
 
 #ifdef LEIA_SCAM_HARNESS
@@ -186,6 +199,21 @@ constexpr uint64_t kLargeCapturePixels = 4000000;
 constexpr size_t kPendingPerEye = 2;
 //! JPEG still readers: one still at a time, plus one spare.
 constexpr int kJpegMaxImages = 2;
+/*!
+ * GPU delivery (spec v9 §9c): images per lens reader. The runtime may hold
+ * leia_scam_gpu_max_frames_out() of them (this minus what the plug-in itself
+ * needs: kPendingPerEye waiting for a partner, the one just acquired, the
+ * unfetched published pair, the pair handed out), so with 10 the runtime holds
+ * up to 5. Each image is one
+ * lens's capture (1280x960 NV12 = 1.8 MB, 1920x1440 = 4.1 MB).
+ * debug.dxr.leia.scam_gpu_images overrides it (kGpuImagesMax at most).
+ */
+constexpr uint32_t kGpuImagesDefault = 10;
+constexpr uint32_t kGpuImagesMax = 32;
+//! xrt_plugin_stereo_camera_delivery values (pinned below when the header has them).
+constexpr uint32_t kDeliveryCpu = 0, kDeliveryGpu = 1;
+//! XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR (pinned below when the header has it).
+constexpr uint32_t kFormatGpuPair = 0x100;
 //! Spec v8 §5.7: a still that has not arrived within this fails (the stream never
 //! pauses for it: the JPEG outputs share the running session, stage 0 §4b).
 [[maybe_unused]] constexpr int64_t kStillJpegWaitNs = 3000 * kNsPerMs;
@@ -259,6 +287,64 @@ prop_bool(const char *name, bool dflt)
 		return dflt;
 	}
 	return !(v == "0" || v == "false" || v == "off");
+}
+
+/*!
+ * GPU frames (runtime spec v9 §5.10, §9c), read once per process so the caps
+ * the runtime reads and the cameras it opens always agree (changing a knob
+ * needs a restart of the process that loads the plug-in):
+ *  - debug.dxr.leia.scam_gpu=0          withhold GPU frames on every pair (the
+ *                                       caps advertise none). A knob only ever
+ *                                       withholds: the runtime alone switches a
+ *                                       camera to GPU delivery.
+ *  - debug.dxr.leia.scam_gpu_kind=cpu_gpu|gpu  the buffers: YUV_420_888 with
+ *                                       GPU_SAMPLED_IMAGE | CPU_READ_OFTEN
+ *                                       (default: CPU-mappable, spec decision 6)
+ *                                       or PRIVATE with GPU_SAMPLED_IMAGE only
+ *                                       (GPU-only), for an A/B of the two.
+ *  - debug.dxr.leia.scam_gpu_images=N   images per lens reader (default 10).
+ * (Property names stay within Android's 31 characters.)
+ */
+struct gpu_config
+{
+	bool enabled{false};
+	leia_scam_gpu_kind kind{LEIA_SCAM_GPU_KIND_CPU_GPU};
+	uint32_t images{0};
+	uint32_t max_out{0}; //!< xrt_plugin_stereo_camera_gpu_caps::max_frames_out
+};
+
+const gpu_config &
+gpu_cfg()
+{
+	static gpu_config g;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		g.enabled = prop_bool("debug.dxr.leia.scam_gpu", true);
+		const std::string k = prop_str("debug.dxr.leia.scam_gpu_kind", "");
+		const bool kind_ok = leia_scam_gpu_parse_kind(k.c_str(), &g.kind);
+		const int n = atoi(prop_str("debug.dxr.leia.scam_gpu_images", "0").c_str());
+		g.images = n > 0 ? std::min<uint32_t>((uint32_t)n, kGpuImagesMax) : kGpuImagesDefault;
+		g.max_out = leia_scam_gpu_max_frames_out(g.images, (uint32_t)kPendingPerEye);
+		SCAM_LOG_W("leia stereo camera (android): GPU frames (runtime spec v9) %s on the rear pair (the front pair is "
+		           "the eye tracker's: not in stage 1); buffers %s%s, %u images per lens reader, the runtime may hold "
+		           "%u frame(s)%s",
+		           g.enabled ? "offered" : "WITHHELD (debug.dxr.leia.scam_gpu=0)",
+		           g.kind == LEIA_SCAM_GPU_KIND_GPU ? "GPU-only (PRIVATE + GPU_SAMPLED_IMAGE)"
+		                                            : "CPU-mappable (YUV_420_888 + GPU_SAMPLED_IMAGE | CPU_READ_OFTEN)",
+		           kind_ok ? "" : " (debug.dxr.leia.scam_gpu_kind not understood: the default)", g.images, g.max_out,
+		           g.max_out == 0 ? ": too few images, so none are offered" : "");
+	});
+	return g;
+}
+
+//! Whether a pair offers GPU frames: stage 1 = the rear pair only. The front
+//! pair is also the eye tracker's lens and its tracking feed would stop
+//! (GPU_KEEPS_TRACKING, stage 4).
+bool
+gpu_offered(bool front)
+{
+	const gpu_config &g = gpu_cfg();
+	return !front && g.enabled && g.max_out > 0;
 }
 
 /*
@@ -1052,6 +1138,10 @@ std::string g_dcfg_logged; //!< the outcome last logged (one WARN per change)
 //! Published per listed index for the runtime's lock-free generation poll.
 constexpr size_t kMaxPairs = 4;
 std::atomic<uint32_t> g_calib_gen_pub[kMaxPairs];
+//! Published per listed index with the generations (publish_calib_gens_locked), read
+//! lock-free by stereo_camera_get_gpu_caps: 0 = nothing there, kFacingFront, kFacingRear.
+constexpr uint32_t kFacingFront = 1, kFacingRear = 2;
+std::atomic<uint32_t> g_pair_facing_pub[kMaxPairs];
 
 leia_scam_factory_calib
 oriented_factory(const pair_desc &p);
@@ -1395,6 +1485,10 @@ publish_calib_gens_locked()
 {
 	for (size_t i = 0; i < g_pairs.size() && i < kMaxPairs; i++) {
 		g_calib_gen_pub[i].store(g_pairs[i].calib_gen, std::memory_order_release);
+		g_pair_facing_pub[i].store(g_pairs[i].front ? kFacingFront : kFacingRear, std::memory_order_release);
+	}
+	for (size_t i = g_pairs.size(); i < kMaxPairs; i++) {
+		g_pair_facing_pub[i].store(0, std::memory_order_release); // no longer listed
 	}
 }
 
@@ -2595,6 +2689,28 @@ struct pending_img
 {
 	AImage *img{nullptr};
 	int64_t ts{0};
+	//! GPU delivery: the image's acquire fence (AImageReader_acquireNextImageAsync), ours; -1 = none.
+	int fence{-1};
+};
+
+/*!
+ * GPU delivery (spec v9 §9c): a matched pair that is not packed. Whoever holds
+ * this owns both images and both acquire fences: the published slot
+ * (gpu_ready), the handed-out slot (gpu_held), then the runtime once it took
+ * the pair (the ledger keeps the images, the fences went with the frame).
+ */
+struct gpu_pair
+{
+	bool valid{false};
+	AImage *img[2]{nullptr, nullptr};
+	int fence[2]{-1, -1};
+	uint64_t set_id{0}; //!< the buffer set (= pair of readers) the images came from
+	uint64_t seq{0};
+	int64_t ts_boot{0};         //!< left image stamp (the capture-result key)
+	int64_t eye_ts_boot[2]{};   //!< each eye's own image stamp
+	uint32_t eye_w{0}, eye_h{0}; //!< the eye CPU delivery would publish
+	leia_scam_eye_geom geom{};   //!< the stream geometry it was captured in (crop, turn)
+	bool unlocked{false};        //!< published before the lens-phase lock decided (early preview)
 };
 
 //! One capture's metadata (spec v8 capture result), keyed by sensor timestamp.
@@ -2743,6 +2859,32 @@ struct xrt_plugin_stereo_camera
 	std::condition_variable cv;
 	std::atomic<int64_t> last_pair_ns{0};
 	std::atomic<uint64_t> pairs{0}, drops{0}, singles{0};
+
+	/*
+	 * GPU delivery (runtime XR_DXR_stereo_camera v9 §5.10, §9c; the rear pair in
+	 * stage 1). A pair is not packed: both images stay alive and their
+	 * AHardwareBuffers go to the runtime by reference. Lifetime rules: see the
+	 * INVARIANT in leia_stereo_camera_android_gpu.h and free_session_objs.
+	 */
+	//! kDeliveryCpu / kDeliveryGpu. Camera thread only (set_delivery, build_session_locked).
+	uint32_t delivery{kDeliveryCpu};
+	//! The installed readers' buffer set (0 = CPU readers, or none). Under pair_mu.
+	uint64_t gpu_set_id{0};
+	//! The published pair nobody fetched, and the pair wait_frame handed out
+	//! (until take_gpu_frame or release_frame). Under pair_mu.
+	gpu_pair gpu_ready, gpu_held;
+	//! The frame wait_frame last returned, for get_capture_result, until
+	//! release_frame (a taken GPU frame's metadata stays readable). Under pair_mu.
+	bool held_meta{false};
+	int64_t held_ts_boot{0}, held_eye_ts_boot[2]{};
+	bool held_unlocked{false}; //!< that frame went out before the lens-phase lock decided (early preview)
+	//! The frames the runtime took, their sets, tokens and buffer ids. gpu_mu is a
+	//! leaf lock: taken after pair_mu when both are needed, never the other way.
+	std::mutex gpu_mu;
+	leia_scam_gpu_ledger gpu{};
+	//! A release made a set dead: free its readers on the camera thread (reap_gpu_sets).
+	std::atomic<bool> gpu_reap_due{false};
+	std::atomic<uint64_t> gpu_taken{0}, gpu_released{0}, gpu_refused{0}, gpu_bad_release{0}, gpu_sets{0};
 	// Pairing diagnostics (pair_mu): tolerance, frame period, rejected
 	// candidates and images dropped unpaired per lens (0 = left, 1 = right),
 	// and right - left IMAGE stamp of every pair.
@@ -3052,13 +3194,8 @@ struct xrt_plugin_stereo_camera
 
 namespace {
 
-//! Plane access for one YUV_420_888 image.
-struct yuv_view
-{
-	const uint8_t *y{nullptr}, *u{nullptr}, *v{nullptr};
-	int32_t y_stride{0}, uv_stride{0}, uv_pixel{0};
-	int32_t w{0}, h{0};
-};
+//! Plane access for one YUV_420_888 image (leia_stereo_camera_android_pack.h).
+using yuv_view = leia_scam_yuv_view;
 
 bool
 yuv_view_of(AImage *img, yuv_view *out)
@@ -3085,106 +3222,7 @@ yuv_view_of(AImage *img, yuv_view *out)
 	return true;
 }
 
-/*!
- * One eye into the SBS NV12 buffer at column @p x0 (stride = 2*W): the centre
- * W x H crop of the captured image (crop offsets even, so chroma stays aligned).
- */
-void
-pack_eye(const yuv_view &v, uint8_t *dst, uint32_t W, uint32_t H, uint32_t x0)
-{
-	const uint32_t stride = 2 * W;
-	const uint32_t w = std::min<uint32_t>((uint32_t)v.w, W), h = std::min<uint32_t>((uint32_t)v.h, H);
-	const uint32_t cx = (((uint32_t)v.w - w) / 2) & ~1u, cy = (((uint32_t)v.h - h) / 2) & ~1u;
-	for (uint32_t y = 0; y < h; y++) {
-		memcpy(dst + (size_t)y * stride + x0, v.y + (size_t)(y + cy) * v.y_stride + cx, w);
-	}
-	uint8_t *uv = dst + (size_t)stride * H;
-	const bool nv12 = v.uv_pixel == 2 && v.v == v.u + 1;
-	const bool nv21 = v.uv_pixel == 2 && v.u == v.v + 1;
-	const int32_t ps = v.uv_pixel > 0 ? v.uv_pixel : 1;
-	for (uint32_t y = 0; y < h / 2; y++) {
-		uint8_t *d = uv + (size_t)y * stride + x0;
-		const uint8_t *u = v.u + (size_t)(y + cy / 2) * v.uv_stride + (size_t)(cx / 2) * ps;
-		const uint8_t *vv = v.v + (size_t)(y + cy / 2) * v.uv_stride + (size_t)(cx / 2) * ps;
-		if (nv12) {
-			memcpy(d, u, w);
-		} else if (nv21) {
-			for (uint32_t x = 0; x < w / 2; x++) {
-				d[2 * x] = vv[2 * x + 1];
-				d[2 * x + 1] = vv[2 * x];
-			}
-		} else {
-			for (uint32_t x = 0; x < w / 2; x++) {
-				d[2 * x] = u[(size_t)x * ps];
-				d[2 * x + 1] = vv[(size_t)x * ps];
-			}
-		}
-	}
-}
-
-/*!
- * One eye into the SBS NV12 buffer at column @p x0 (stride = 2 * @p ew), turned
- * clockwise by @p rot (90, 180 or 270): the centre @p cw x @p ch crop of the
- * capture (even offsets), published as @p ew x @p eh (= ch x cw for 90 / 270).
- * Tiled 32 x 32 so the transposed reads stay in cache. Matches
- * leia_scam_stream_calib_from_factory's step 3: one 90 deg clockwise step
- * takes crop pixel (x, y) to (ch - 1 - y, x).
- */
-void
-pack_eye_turned(const yuv_view &v, uint8_t *dst, uint32_t cw, uint32_t ch, uint32_t rot, uint32_t ew, uint32_t eh,
-                uint32_t x0)
-{
-	if ((uint32_t)v.w < cw || (uint32_t)v.h < ch) {
-		return; // the capture is smaller than the crop: never configured that way
-	}
-	const uint32_t stride = 2 * ew;
-	const uint32_t ox = (((uint32_t)v.w - cw) / 2) & ~1u, oy = (((uint32_t)v.h - ch) / 2) & ~1u;
-	// Source crop pixel of published pixel (X, Y) in a W x H crop.
-	auto src_of = [rot](uint32_t X, uint32_t Y, uint32_t W, uint32_t H, uint32_t *x, uint32_t *y) {
-		if (rot == 90) {
-			*x = Y;
-			*y = H - 1 - X;
-		} else if (rot == 270) {
-			*x = W - 1 - Y;
-			*y = X;
-		} else {
-			*x = W - 1 - X;
-			*y = H - 1 - Y;
-		}
-	};
-	constexpr uint32_t T = 32;
-	for (uint32_t ty = 0; ty < eh; ty += T) {
-		for (uint32_t tx = 0; tx < ew; tx += T) {
-			const uint32_t ye = std::min(ty + T, eh), xe = std::min(tx + T, ew);
-			for (uint32_t Y = ty; Y < ye; Y++) {
-				uint8_t *d = dst + (size_t)Y * stride + x0;
-				for (uint32_t X = tx; X < xe; X++) {
-					uint32_t x, y;
-					src_of(X, Y, cw, ch, &x, &y);
-					d[X] = v.y[(size_t)(y + oy) * v.y_stride + x + ox];
-				}
-			}
-		}
-	}
-	uint8_t *uv = dst + (size_t)stride * eh;
-	const int32_t ps = v.uv_pixel > 0 ? v.uv_pixel : 1;
-	const uint32_t cw2 = cw / 2, ch2 = ch / 2, ew2 = ew / 2, eh2 = eh / 2;
-	for (uint32_t ty = 0; ty < eh2; ty += T) {
-		for (uint32_t tx = 0; tx < ew2; tx += T) {
-			const uint32_t ye = std::min(ty + T, eh2), xe = std::min(tx + T, ew2);
-			for (uint32_t Y = ty; Y < ye; Y++) {
-				uint8_t *d = uv + (size_t)Y * stride + x0;
-				for (uint32_t X = tx; X < xe; X++) {
-					uint32_t x, y;
-					src_of(X, Y, cw2, ch2, &x, &y);
-					const size_t o = (size_t)(y + oy / 2) * v.uv_stride + (size_t)(x + ox / 2) * ps;
-					d[2 * X] = v.u[o];
-					d[2 * X + 1] = v.v[o];
-				}
-			}
-		}
-	}
-}
+// pack_eye / pack_eye_turned: leia_stereo_camera_android_pack.h (shared with the GPU frames' geometry test).
 
 /*!
  * The tracking frame from the main lens's capture: its centre 4:3 region
@@ -3321,11 +3359,7 @@ push_tracking(xrt_plugin_stereo_camera *c, const uint8_t *y, int32_t stride, int
 void
 pack_eye_geom(const yuv_view &v, uint8_t *dst, const leia_scam_eye_geom &g, uint32_t ew, uint32_t eh, uint32_t x0)
 {
-	if (g.rot == 0) {
-		pack_eye(v, dst, ew, eh, x0);
-	} else {
-		pack_eye_turned(v, dst, g.crop_w, g.crop_h, g.rot, ew, eh, x0);
-	}
+	leia_scam_pack_eye_geom(&v, dst, &g, ew, eh, x0);
 }
 
 /*!
@@ -3363,12 +3397,67 @@ grab_still_locked(xrt_plugin_stereo_camera *c, const yuv_view &vl, const yuv_vie
 	c->still_cv.notify_all();
 }
 
+//! Under pair_mu: a pair was published (either delivery; @p unlocked: before the lens-phase lock decided): first-pair log, watchdog, measured rate, wake wait_frame.
+void
+note_published_locked(xrt_plugin_stereo_camera *c, bool unlocked)
+{
+	c->pair_unfetched.store(true);
+	c->pairs++;
+	if (!c->first_pair_logged.exchange(true)) {
+		const int64_t t = clock_ns(CLOCK_MONOTONIC);
+		c->first_pair_ns.store(t);
+		auto ms = [](int64_t a, int64_t b) { return a != 0 && b != 0 ? (double)(b - a) / 1e6 : -1.0; };
+		SCAM_LOG_W("leia stereo camera (android): first pair published %.0f ms after the stream start (first open "
+		           "attempt at %.0f ms, open through at %.0f ms, %d open attempt(s); %s %.0f ms into the last "
+		           "session)",
+		           ms(c->stream_start_ns, t), ms(c->stream_start_ns, c->first_attempt_ns),
+		           ms(c->stream_start_ns, c->opened_ok_ns), c->open_attempts,
+		           unlocked ? "BEFORE the lens-phase lock (early preview; debug.dxr.leia.scam_early_preview=0 waits "
+		                      "for it),"
+		                    : "lens-phase lock",
+		           ms(c->phase_t0, t));
+	}
+	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	{
+		const int64_t prev = c->last_pair_ns.load();
+		if (prev != 0 && now - prev > c->still_pub_gap_ns.load(std::memory_order_relaxed)) {
+			c->still_pub_gap_ns.store(now - prev, std::memory_order_relaxed);
+		}
+	}
+	c->last_pair_ns.store(now);
+	if (c->rate_n == 0) {
+		c->rate_t0 = now;
+	}
+	if (++c->rate_n == kRateWindow + 1) {
+		const float rate = (float)kRateWindow * 1e9f / (float)(now - c->rate_t0);
+		// Per capture (spec v8 modes report the rate of THEIR capture): the
+		// default's, or the one further stream capture's.
+		const bool def_cap = c->cap_w == c->desc.cap_w && c->cap_h == c->desc.cap_h;
+		float &mine = def_cap ? c->desc.measured_rate : c->desc.measured_own_rate;
+		if (mine <= 0.0f) {
+			SCAM_LOG_W("leia stereo camera (android): measured pair rate %.2f Hz over %d pairs (%ux%u per lens)",
+			           rate, kRateWindow, c->cap_w, c->cap_h);
+		}
+		mine = rate;
+		{
+			std::lock_guard<std::mutex> g(g_mu);
+			for (auto &p : g_pairs) {
+				if (strcmp(p.logical_id, c->desc.logical_id) == 0) {
+					(def_cap ? p.measured_rate : p.measured_own_rate) = rate;
+				}
+			}
+		}
+		c->rate_n = 0;
+	}
+	c->cv.notify_all();
+}
+
 //! Under pair_mu: pack the matched pair (left, right) and publish it.
 void
 pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l, int64_t ts_r)
 {
 	const int64_t ts_boot = ts_l;
-	yuv_view vl, vr;
+	yuv_view vl{}, vr{};
 	if (!yuv_view_of(l, &vl) || !yuv_view_of(r, &vr)) {
 		c->drops++;
 		return;
@@ -3439,63 +3528,115 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		c->drops++; // previous never fetched: latest wins
 	}
 	c->ready = slot;
-	c->pair_unfetched.store(true);
-	c->pairs++;
-	if (!c->first_pair_logged.exchange(true)) {
-		const int64_t t = clock_ns(CLOCK_MONOTONIC);
-		c->first_pair_ns.store(t);
-		auto ms = [](int64_t a, int64_t b) { return a != 0 && b != 0 ? (double)(b - a) / 1e6 : -1.0; };
-		SCAM_LOG_W("leia stereo camera (android): first pair published %.0f ms after the stream start (first open "
-		           "attempt at %.0f ms, open through at %.0f ms, %d open attempt(s); %s %.0f ms into the last "
-		           "session)",
-		           ms(c->stream_start_ns, t), ms(c->stream_start_ns, c->first_attempt_ns),
-		           ms(c->stream_start_ns, c->opened_ok_ns), c->open_attempts,
-		           unlocked ? "BEFORE the lens-phase lock (early preview; debug.dxr.leia.scam_early_preview=0 waits "
-		                      "for it),"
-		                    : "lens-phase lock",
-		           ms(c->phase_t0, t));
-	}
-	const int64_t now = clock_ns(CLOCK_MONOTONIC);
-	{
-		const int64_t prev = c->last_pair_ns.load();
-		if (prev != 0 && now - prev > c->still_pub_gap_ns.load(std::memory_order_relaxed)) {
-			c->still_pub_gap_ns.store(now - prev, std::memory_order_relaxed);
-		}
-	}
-	c->last_pair_ns.store(now);
-	if (c->rate_n == 0) {
-		c->rate_t0 = now;
-	}
-	if (++c->rate_n == kRateWindow + 1) {
-		const float rate = (float)kRateWindow * 1e9f / (float)(now - c->rate_t0);
-		// Per capture (spec v8 modes report the rate of THEIR capture): the
-		// default's, or the one further stream capture's.
-		const bool def_cap = c->cap_w == c->desc.cap_w && c->cap_h == c->desc.cap_h;
-		float &mine = def_cap ? c->desc.measured_rate : c->desc.measured_own_rate;
-		if (mine <= 0.0f) {
-			SCAM_LOG_W("leia stereo camera (android): measured pair rate %.2f Hz over %d pairs (%ux%u per lens)",
-			           rate, kRateWindow, c->cap_w, c->cap_h);
-		}
-		mine = rate;
-		{
-			std::lock_guard<std::mutex> g(g_mu);
-			for (auto &p : g_pairs) {
-				if (strcmp(p.logical_id, c->desc.logical_id) == 0) {
-					(def_cap ? p.measured_rate : p.measured_own_rate) = rate;
-				}
-			}
-		}
-		c->rate_n = 0;
-	}
-	c->cv.notify_all();
+	note_published_locked(c, unlocked);
 }
 
+//! Close an fd we own (-1 = none).
 void
-on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
+close_fence(int fd)
+{
+	if (fd >= 0) {
+		::close(fd);
+	}
+}
+
+//! An image (with its acquire fence) goes back to its reader. Its reader must still exist.
+void
+drop_image(AImage *img, int fence)
+{
+	close_fence(fence);
+	if (img != nullptr) {
+		AImage_delete(img);
+	}
+}
+
+//! A GPU pair the runtime never took goes back to its readers (both images, both fences).
+void
+drop_gpu_pair(gpu_pair &p)
+{
+	if (p.valid) {
+		for (int e = 0; e < 2; e++) {
+			drop_image(p.img[e], p.fence[e]);
+		}
+	}
+	p = gpu_pair{};
+}
+
+/*!
+ * Under pair_mu, GPU delivery: publish the matched pair (left @p l, right
+ * @p r, with their acquire fences) by reference, latest-wins, instead of
+ * packing it. Takes both images and both fences.
+ */
+void
+publish_gpu_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, int lf, AImage *r, int rf, int64_t ts_l, int64_t ts_r)
+{
+	if (c->phase_hold.load(std::memory_order_relaxed)) {
+		// Locking the lens phase of a start: nothing is published (see pack_pair_locked).
+		c->last_pair_ns.store(clock_ns(CLOCK_MONOTONIC));
+		c->phase_pairs_held++;
+		drop_image(l, lf);
+		drop_image(r, rf);
+		return;
+	}
+	// Early preview: the pair goes out although the lock has not decided (as pack_pair_locked).
+	const bool unlocked = c->phase_settling.load(std::memory_order_relaxed);
+	if (unlocked) {
+		c->phase_pairs_held++;
+		c->phase_early_pairs++;
+	}
+	int32_t lw = 0, lh = 0, rw = 0, rh = 0;
+	AImage_getWidth(l, &lw);
+	AImage_getHeight(l, &lh);
+	AImage_getWidth(r, &rw);
+	AImage_getHeight(r, &rh);
+	if ((uint32_t)lw != c->cap_w || (uint32_t)lh != c->cap_h || (uint32_t)rw != c->cap_w || (uint32_t)rh != c->cap_h) {
+		drop_image(l, lf); // the tail of a session switch: not a frame of the running stream mode
+		drop_image(r, rf);
+		return;
+	}
+	if (c->gpu_ready.valid) {
+		drop_gpu_pair(c->gpu_ready); // previous never fetched: latest wins
+		c->drops++;
+	}
+	gpu_pair &p = c->gpu_ready;
+	p.valid = true;
+	p.img[0] = l;
+	p.img[1] = r;
+	p.fence[0] = lf;
+	p.fence[1] = rf;
+	p.set_id = c->gpu_set_id;
+	p.seq = ++c->seq;
+	p.ts_boot = ts_l;
+	p.eye_ts_boot[0] = ts_l;
+	p.eye_ts_boot[1] = ts_r;
+	p.eye_w = c->w;
+	p.eye_h = c->h;
+	p.geom = leia_scam_eye_geom{c->cap_w, c->cap_h, c->crop_w, c->crop_h, c->rot};
+	p.unlocked = unlocked;
+	leia_scam_skew_push(&c->lat_publish, clock_ns(CLOCK_BOOTTIME) - ts_l);
+	leia_scam_skew_push(&c->img_dt, ts_r - ts_l);
+	if (c->still_watch) {
+		leia_scam_skew_push(&c->post_img_dt, ts_r - ts_l);
+	}
+	note_published_locked(c, unlocked);
+}
+
+/*!
+ * A lens image arrived on reader @p reader (eye @p eye). @p gpu: a GPU-delivery
+ * reader (its images go to the runtime by reference, with their acquire fence,
+ * and nothing here reads their pixels); else a CPU one (acquired synchronously,
+ * packed).
+ */
+void
+on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 {
 	for (;;) {
 		AImage *img = nullptr;
-		if (AImageReader_acquireNextImage(reader, &img) != AMEDIA_OK || img == nullptr) {
+		int fence = -1;
+		const media_status_t ms = gpu ? AImageReader_acquireNextImageAsync(reader, &img, &fence)
+		                               : AImageReader_acquireNextImage(reader, &img);
+		if (ms != AMEDIA_OK || img == nullptr) {
+			close_fence(fence);
 			return;
 		}
 		int64_t ts = 0;
@@ -3509,8 +3650,8 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		// The tracker's intrinsics are those of the default capture's 4:3 cut;
 		// a capture of another aspect (never on the front pair today, which
 		// only runs its default capture) would feed it a different field.
-		if (c->track && eye == c->trk_eye.load(std::memory_order_relaxed) && !c->closing.load()) {
-			yuv_view vm;
+		if (!gpu && c->track && eye == c->trk_eye.load(std::memory_order_relaxed) && !c->closing.load()) {
+			yuv_view vm{};
 			if (yuv_view_of(img, &vm) && (uint64_t)vm.w * c->desc.cap_h == (uint64_t)vm.h * c->desc.cap_w) {
 				std::vector<uint8_t> &scratch = c->trk_scratch[eye];
 				scratch.resize((size_t)kTrackW * kTrackH);
@@ -3529,7 +3670,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		// A reader of a session that was just replaced (spec v8 mode switch or
 		// still): its images are no longer this source's.
 		if (c->closing.load() || reader != (eye == 0 ? c->rd_l : c->rd_r)) {
-			AImage_delete(img);
+			drop_image(img, fence);
 			continue;
 		}
 		auto &mine = c->pend[eye];
@@ -3562,8 +3703,15 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 			AImage *l = eye == 0 ? img : it->img;
 			AImage *r = eye == 0 ? it->img : img;
 			const int64_t lt = eye == 0 ? ts : pts, rt = eye == 0 ? pts : ts;
-			pack_pair_locked(c, l, r, lt, rt);
-			AImage_delete(img);
+			if (gpu) {
+				// Both images go out with the pair: the partner leaves its queue here.
+				const int pf = it->fence;
+				other.erase(it);
+				publish_gpu_pair_locked(c, l, eye == 0 ? fence : pf, r, eye == 0 ? pf : fence, lt, rt);
+			} else {
+				pack_pair_locked(c, l, r, lt, rt);
+				AImage_delete(img);
+			}
 			// Drop the partner and everything older on its own side (each side
 			// against its own image of the pair: with a shift they differ); an
 			// older image that never paired counts as dropped unpaired.
@@ -3574,7 +3722,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 					if (!(side == 1 - eye && q.front().ts == pts)) {
 						c->unpaired[side]++;
 					}
-					AImage_delete(q.front().img);
+					drop_image(q.front().img, q.front().fence);
 					q.pop_front();
 				}
 			}
@@ -3586,9 +3734,9 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye)
 		if (!other.empty() && other.back().ts > target + tol) {
 			c->rejected++;
 		}
-		mine.push_back({img, ts});
+		mine.push_back({img, ts, fence});
 		while (mine.size() > kPendingPerEye) {
-			AImage_delete(mine.front().img);
+			drop_image(mine.front().img, mine.front().fence);
 			mine.pop_front();
 			c->singles++;
 			c->unpaired[eye]++;
@@ -3600,14 +3748,27 @@ void
 on_eye_l(void *ctx, AImageReader *r)
 {
 	auto *c = (xrt_plugin_stereo_camera *)ctx;
-	on_eye(c, r, 0);
+	on_eye(c, r, 0, false);
 }
 
 void
 on_eye_r(void *ctx, AImageReader *r)
 {
 	auto *c = (xrt_plugin_stereo_camera *)ctx;
-	on_eye(c, r, 1);
+	on_eye(c, r, 1, false);
+}
+
+//! The listeners of GPU-delivery readers (build_session_locked picks them with the readers).
+void
+on_eye_gpu_l(void *ctx, AImageReader *r)
+{
+	on_eye((xrt_plugin_stereo_camera *)ctx, r, 0, true);
+}
+
+void
+on_eye_gpu_r(void *ctx, AImageReader *r)
+{
+	on_eye((xrt_plugin_stereo_camera *)ctx, r, 1, true);
 }
 
 /*!
@@ -5182,6 +5343,9 @@ struct session_objs
 	ACaptureSessionOutput *out_jl{nullptr}, *out_jr{nullptr};
 	ACameraOutputTarget *stgt_l{nullptr}, *stgt_r{nullptr}, *stgt_jl{nullptr}, *stgt_jr{nullptr};
 	AImageReader *rd_jl{nullptr}, *rd_jr{nullptr};
+	//! GPU delivery: the buffer set rd_l / rd_r belong to (0 = CPU readers). The
+	//! set owns them: free_session_objs retires it instead of deleting them.
+	uint64_t gpu_set{0};
 };
 
 //! Under cam_mu: move the session objects out of @p c (the readers stay
@@ -5208,6 +5372,7 @@ take_session_locked(xrt_plugin_stereo_camera *c)
 	o.stgt_jr = c->stgt_jr;
 	o.rd_jl = c->rd_jl;
 	o.rd_jr = c->rd_jr;
+	o.gpu_set = c->gpu_set_id;
 	c->session = nullptr;
 	c->req = nullptr;
 	c->still_req = nullptr;
@@ -5218,11 +5383,58 @@ take_session_locked(xrt_plugin_stereo_camera *c)
 	return o;
 }
 
-//! Free @p o. Its session must be stopped (or replaced) and its readers no
-//! longer installed in the camera (on_eye drops what they still deliver).
+/*!
+ * Camera thread, holding neither pair_mu nor gpu_mu (cam_mu is fine: no reader
+ * callback takes it): free the readers of every DEAD buffer set (retired, no
+ * frame out). AImageReader_delete joins the reader's callback thread, which
+ * may wait for pair_mu: never call this with pair_mu held.
+ */
 void
-free_session_objs(session_objs &o)
+reap_gpu_sets(xrt_plugin_stereo_camera *c)
 {
+	c->gpu_reap_due.store(false);
+	for (;;) {
+		leia_scam_gpu_set s;
+		uint32_t live = 0;
+		{
+			std::lock_guard<std::mutex> lk(c->gpu_mu);
+			if (!leia_scam_gpu_ledger_pop_dead(&c->gpu, &s)) {
+				return;
+			}
+			live = leia_scam_gpu_ledger_live_sets(&c->gpu);
+		}
+		for (void *r : s.reader) {
+			if (r != nullptr) {
+				AImageReader_delete((AImageReader *)r); // joins its callback thread
+			}
+		}
+		for (uint32_t i = 0; i < s.n_bufs; i++) {
+			AHardwareBuffer_release((AHardwareBuffer *)s.buf[i]); // the reference taken when it was first lent
+		}
+		SCAM_LOG_I("leia stereo camera (android): GPU buffer set %llu freed (%u buffer(s) lent; %u set(s) alive)",
+		           (unsigned long long)s.id, s.n_bufs, live);
+	}
+}
+
+/*!
+ * Free @p o. Its session must be stopped (or replaced) and its readers no
+ * longer installed in the camera (on_eye drops what they still deliver).
+ *
+ * GPU readers (o.gpu_set != 0) are NOT deleted here: their set is retired, and
+ * its readers go only when the last frame the runtime took from it comes back
+ * (release_gpu_frame), possibly long after; then the camera thread frees them
+ * (reap_gpu_sets). By then the session is closed (below), and the swap that
+ * uninstalled the readers dropped every image of them the plug-in held, so the
+ * runtime's frames are their only images left.
+ */
+void
+free_session_objs(xrt_plugin_stereo_camera *c, session_objs &o)
+{
+	const uint64_t gpu_set = o.gpu_set;
+	if (gpu_set != 0) {
+		o.rd_l = o.rd_r = nullptr; // the set's
+		o.gpu_set = 0;
+	}
 	if (o.session != nullptr) {
 		ACameraCaptureSession_close(o.session);
 		o.session = nullptr;
@@ -5256,9 +5468,25 @@ free_session_objs(session_objs &o)
 			*r = nullptr;
 		}
 	}
+	if (gpu_set != 0) {
+		bool dead;
+		{
+			std::lock_guard<std::mutex> lk(c->gpu_mu);
+			dead = leia_scam_gpu_ledger_retire_set(&c->gpu, gpu_set);
+		}
+		SCAM_LOG_I("leia stereo camera (android): GPU buffer set %llu retired: no capture targets it any more%s",
+		           (unsigned long long)gpu_set, dead ? "" : "; freed once the runtime gives back its frames");
+		reap_gpu_sets(c);
+	}
 }
 
-//! Under cam_mu, then pair_mu: drop the pending images and install the readers.
+/*!
+ * Under cam_mu, then pair_mu: drop the pending images and install the readers
+ * (@p gpu_set: their buffer set, 0 = CPU readers). Every image of the previous
+ * readers the plug-in holds goes back now (pending, and in GPU delivery the
+ * published and the handed-out pair), while those readers still exist: from
+ * here on only the frames the runtime took are left of them.
+ */
 void
 swap_readers_locked(xrt_plugin_stereo_camera *c,
                     AImageReader *l,
@@ -5266,17 +5494,21 @@ swap_readers_locked(xrt_plugin_stereo_camera *c,
                     AImageReader *jl,
                     AImageReader *jr,
                     uint32_t cap_w,
-                    uint32_t cap_h)
+                    uint32_t cap_h,
+                    uint64_t gpu_set)
 {
 	std::lock_guard<std::mutex> lk(c->pair_mu);
 	c->rd_jl = jl;
 	c->rd_jr = jr;
 	for (auto &q : c->pend) {
 		for (auto &p : q) {
-			AImage_delete(p.img);
+			drop_image(p.img, p.fence);
 		}
 		q.clear();
 	}
+	drop_gpu_pair(c->gpu_ready);
+	drop_gpu_pair(c->gpu_held);
+	c->gpu_set_id = gpu_set;
 	c->rd_l = l;
 	c->rd_r = r;
 	c->sess_cap_w = cap_w;
@@ -5345,8 +5577,8 @@ teardown_locked(xrt_plugin_stereo_camera *c)
 		c->dev = nullptr;
 		dev_count(-1); // a pair waiting for this close opens now (start_locked)
 	}
-	swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0);
-	free_session_objs(o);
+	swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+	free_session_objs(c, o);
 }
 
 bool
@@ -5362,6 +5594,31 @@ make_reader(xrt_plugin_stereo_camera *c,
 	if (s != AMEDIA_OK || *out == nullptr) {
 		SCAM_LOG_W("leia stereo camera (android): AImageReader %ux%u format 0x%x failed (%d)", w, h, (unsigned)format,
 		           (int)s);
+		*out = nullptr;
+		return false;
+	}
+	AImageReader_ImageListener l{c, cb};
+	AImageReader_setImageListener(*out, &l);
+	return true;
+}
+
+/*!
+ * A GPU-delivery reader (spec v9 §9c) of the configured kind (gpu_cfg):
+ * CPU-mappable YUV_420_888 with GPU_SAMPLED_IMAGE | CPU_READ_OFTEN, or GPU-only
+ * PRIVATE with GPU_SAMPLED_IMAGE, gpu_cfg().images images.
+ */
+bool
+make_gpu_reader(xrt_plugin_stereo_camera *c, uint32_t w, uint32_t h, AImageReader_ImageCallback cb, AImageReader **out)
+{
+	const gpu_config &g = gpu_cfg();
+	const bool cpu = g.kind == LEIA_SCAM_GPU_KIND_CPU_GPU;
+	const int32_t format = cpu ? AIMAGE_FORMAT_YUV_420_888 : AIMAGE_FORMAT_PRIVATE;
+	const uint64_t usage = cpu ? (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+	                           : AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+	const media_status_t s = AImageReader_newWithUsage((int32_t)w, (int32_t)h, format, usage, (int32_t)g.images, out);
+	if (s != AMEDIA_OK || *out == nullptr) {
+		SCAM_LOG_W("leia stereo camera (android): GPU AImageReader %ux%u format 0x%x usage 0x%llx, %u images failed (%d)",
+		           w, h, (unsigned)format, (unsigned long long)usage, g.images, (int)s);
 		*out = nullptr;
 		return false;
 	}
@@ -5438,8 +5695,32 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	const leia_scam_mode *sm = c->desc.still_out >= 0 ? &c->desc.modes[c->desc.still_out] : nullptr;
 	session_objs old = take_session_locked(c);
 	AImageReader *nl = nullptr, *nr = nullptr, *njl = nullptr, *njr = nullptr;
-	bool ok = c->dev != nullptr && make_reader(c, cap_w, cap_h, max_images, on_eye_l, &nl) &&
-	          make_reader(c, cap_w, cap_h, max_images, on_eye_r, &nr);
+	// GPU delivery (spec v9 §9c): readers of GPU-sampleable buffers, registered
+	// as a new buffer set (every session build is one: a mode switch, a delivery
+	// change, NEW_BUFFER_SET, a restart or re-open all move buffer_set).
+	const bool gpu = c->delivery == kDeliveryGpu;
+	uint64_t nset = 0;
+	bool ok;
+	if (gpu) {
+		ok = c->dev != nullptr && make_gpu_reader(c, cap_w, cap_h, on_eye_gpu_l, &nl) &&
+		     make_gpu_reader(c, cap_w, cap_h, on_eye_gpu_r, &nr);
+		if (ok) {
+			std::lock_guard<std::mutex> lk(c->gpu_mu);
+			ok = leia_scam_gpu_ledger_open_set(&c->gpu, nl, nr, &nset);
+		}
+		if (ok) {
+			c->gpu_sets++;
+			SCAM_LOG_W("leia stereo camera (android): GPU delivery: buffer set %llu, %ux%u per lens, %s, %u images per "
+			           "lens reader",
+			           (unsigned long long)nset, cap_w, cap_h,
+			           gpu_cfg().kind == LEIA_SCAM_GPU_KIND_GPU ? "GPU-only" : "CPU-mappable", gpu_cfg().images);
+		} else if (nl != nullptr && nr != nullptr) {
+			SCAM_LOG_W("leia stereo camera (android): GPU delivery: no room for another buffer set");
+		}
+	} else {
+		ok = c->dev != nullptr && make_reader(c, cap_w, cap_h, max_images, on_eye_l, &nl) &&
+		     make_reader(c, cap_w, cap_h, max_images, on_eye_r, &nr);
+	}
 	if (ok && sm != nullptr) {
 		ok = make_reader(c, sm->geom.cap_w, sm->geom.cap_h, kJpegMaxImages, on_jpeg_l, &njl, AIMAGE_FORMAT_JPEG) &&
 		     make_reader(c, sm->geom.cap_w, sm->geom.cap_h, kJpegMaxImages, on_jpeg_r, &njr, AIMAGE_FORMAT_JPEG);
@@ -5589,8 +5870,12 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	if (old.session != nullptr) {
 		ACameraCaptureSession_stopRepeating(old.session);
 	}
+	// From here on no request targets the old readers: the old session's
+	// repeating request is stopped above, and creating the new session (or the
+	// free below, on failure) closes it. What it had in flight may still land;
+	// on_eye drops it (the readers are no longer installed).
 	swap_readers_locked(c, ok ? nl : nullptr, ok ? nr : nullptr, ok ? njl : nullptr, ok ? njr : nullptr,
-	                    ok ? cap_w : 0, ok ? cap_h : 0);
+	                    ok ? cap_w : 0, ok ? cap_h : 0, ok ? nset : 0);
 	// What a failure from here on says about the fast rate. Only the camera
 	// refusing the configuration or the request AS SUCH is evidence against
 	// it. A device that is being taken away (DISCONNECTED: an eviction, a
@@ -5641,7 +5926,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 			ok = false;
 		}
 	}
-	free_session_objs(old); // the device already closed the old session when the new one was created
+	free_session_objs(c, old); // the device already closed the old session when the new one was created
 	if (!ok && c->sess_fps > 30 && why != xrt_plugin_stereo_camera::fps_why::NONE &&
 	    c->fast_fps_why == xrt_plugin_stereo_camera::fps_why::NONE) {
 		if (taken_away(why_st)) {
@@ -5672,12 +5957,13 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 		if (mine.session != nullptr) {
 			ACameraCaptureSession_stopRepeating(mine.session);
 		}
-		swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0);
+		swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
 		mine.rd_l = nl;
 		mine.rd_r = nr;
 		mine.rd_jl = njl;
 		mine.rd_jr = njr;
-		free_session_objs(mine);
+		mine.gpu_set = nset; // a set that was opened owns nl / nr (retired: no frame of it was ever taken)
+		free_session_objs(c, mine);
 	}
 	return ok;
 }
@@ -6604,6 +6890,21 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 			           (unsigned long long)c->drops.load(), (unsigned long long)c->singles.load(),
 			           (unsigned long long)c->trk_in.load(), (unsigned long long)c->trk_fed.load(),
 			           fed > 0 ? (double)c->trk_busy_ns.load() / fed / 1e6 : 0.0);
+			if (c->delivery == kDeliveryGpu || c->gpu_sets.load() != 0) {
+				uint32_t out = 0, live = 0;
+				{
+					std::lock_guard<std::mutex> lk(c->gpu_mu);
+					out = c->gpu.taken_total;
+					live = leia_scam_gpu_ledger_live_sets(&c->gpu);
+				}
+				SCAM_LOG_I("leia stereo camera (android): GPU frames: delivery %s, taken %llu, given back %llu, held "
+				           "now %u of %u, refused %llu (budget / retired set; latest-wins drops), unknown releases "
+				           "%llu, buffer sets opened %llu, alive %u",
+				           c->delivery == kDeliveryGpu ? "GPU" : "CPU", (unsigned long long)c->gpu_taken.load(),
+				           (unsigned long long)c->gpu_released.load(), out, c->gpu.max_out,
+				           (unsigned long long)c->gpu_refused.load(), (unsigned long long)c->gpu_bad_release.load(),
+				           (unsigned long long)c->gpu_sets.load(), live);
+			}
 			c->stats_ns = now;
 			c->stats_pairs = p;
 			report_pairing(c);
@@ -6992,6 +7293,8 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 	c->cap_h = c->desc.cap_h;
 	c->mode_index = 0;
 	c->cmd_focus_d = c->desc.default_focus_d;
+	// Every camera opens in CPU delivery (spec v9 §9c); the budget is fixed for the open.
+	leia_scam_gpu_ledger_init(&c->gpu, gpu_offered(c->desc.front) ? gpu_cfg().max_out : 0);
 	snprintf(c->left_id, sizeof(c->left_id), "%s", c->lsub ? c->desc.sub_id : c->desc.main_id);
 #ifdef LEIA_SCAM_V8
 	c->cap_cb.context = c;
@@ -7093,6 +7396,9 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 	const int64_t deadline = clock_ns(CLOCK_MONOTONIC) + std::max<int64_t>(timeout_ns, 0);
 	const int64_t entered = clock_ns(CLOCK_MONOTONIC);
 	for (;;) {
+		if (c->gpu_reap_due.load()) {
+			reap_gpu_sets(c); // a release made a retired set dead: free its readers here, not on the releasing thread
+		}
 		// Early preview: a pair that is ready goes out before a restart the
 		// lock asked for is carried out (the restart is this thread's next
 		// call): the few pairs between a start's first one and the lock's
@@ -7101,7 +7407,7 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 		bool ready_first = false;
 		if (c->early_preview && c->phase_reopen_due.load()) {
 			std::lock_guard<std::mutex> lk(c->pair_mu);
-			ready_first = c->ready >= 0;
+			ready_first = c->ready >= 0 || c->gpu_ready.valid;
 		}
 		if (!ready_first && c->phase_reopen_due.exchange(false)) {
 			phase_restart(c);
@@ -7116,6 +7422,40 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 		}
 		{
 			std::unique_lock<std::mutex> lk(c->pair_mu);
+			if (c->gpu_ready.valid) {
+				// GPU delivery (spec v9 §9c): no pixels; the runtime takes the
+				// buffers with take_gpu_frame before release_frame.
+				drop_gpu_pair(c->gpu_held); // the runtime always takes or releases first; be safe
+				c->held = -1;
+				c->gpu_held = c->gpu_ready;
+				c->gpu_ready = gpu_pair{};
+				c->pair_unfetched.store(false);
+				c->consumer_waiting.store(false);
+				const gpu_pair &p = c->gpu_held;
+				if (!c->first_handoff_logged.exchange(true)) {
+					const int64_t t = clock_ns(CLOCK_MONOTONIC);
+					SCAM_LOG_W("leia stereo camera (android): first pair handed to the runtime %.1f ms after it was "
+					           "published (pair %llu, GPU delivery; this wait_frame call began %.1f ms ago)",
+					           (double)(t - c->first_pair_ns.load()) / 1e6, (unsigned long long)p.seq,
+					           (double)(t - entered) / 1e6);
+				}
+				const int64_t t_mono = p.ts_boot - boot_minus_mono_ns();
+				leia_scam_skew_push(&c->lat_handoff, clock_ns(CLOCK_MONOTONIC) - t_mono);
+				c->held_meta = true;
+				c->held_unlocked = p.unlocked;
+				c->held_ts_boot = p.ts_boot;
+				c->held_eye_ts_boot[0] = p.eye_ts_boot[0];
+				c->held_eye_ts_boot[1] = p.eye_ts_boot[1];
+				memset(out, 0, sizeof(*out));
+				out->sequence = p.seq;
+				out->time_ns = t_mono;
+				out->time_is_exposure = true;
+				// The side-by-side extent CPU delivery would pack (after crop + turn).
+				out->width = 2 * p.eye_w;
+				out->height = p.eye_h;
+				out->format = kFormatGpuPair; // planes NULL, pitches 0
+				return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
+			}
 			if (c->ready >= 0) {
 				if (c->held >= 0) {
 					c->held = -1; // the runtime always releases first; be safe
@@ -7124,6 +7464,7 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 				c->ready = -1;
 				c->pair_unfetched.store(false);
 				c->consumer_waiting.store(false);
+				c->held_meta = false;
 				const sbs_buf &b = c->bufs[c->held];
 				if (!c->first_handoff_logged.exchange(true)) {
 					const int64_t t = clock_ns(CLOCK_MONOTONIC);
@@ -7170,6 +7511,9 @@ leia_stereo_camera_android_release_frame(struct xrt_plugin_stereo_camera *c)
 	}
 	std::lock_guard<std::mutex> lk(c->pair_mu);
 	c->held = -1;
+	c->held_meta = false;
+	// A GPU frame the runtime did not take goes back to the source now.
+	drop_gpu_pair(c->gpu_held);
 }
 
 extern "C" void
@@ -7189,7 +7533,31 @@ leia_stereo_camera_android_close(struct xrt_plugin_stereo_camera *c)
 	const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
 	{
 		std::lock_guard<std::mutex> lk(c->cam_mu);
-		teardown_locked(c);
+		teardown_locked(c); // retires the installed buffer set, frees every dead one
+	}
+	{
+		// The runtime gives back every taken frame before close (§9c). Should one
+		// still be out, its images go back now (the device is closed, so nothing
+		// writes them again), so the sets die and their readers can be freed.
+		uint32_t n = 0;
+		{
+			std::lock_guard<std::mutex> lk(c->gpu_mu);
+			void *img[2];
+			while (leia_scam_gpu_ledger_pop_frame(&c->gpu, img)) {
+				for (void *i : img) {
+					if (i != nullptr) {
+						AImage_delete((AImage *)i);
+					}
+				}
+				n++;
+			}
+		}
+		if (n != 0) {
+			SCAM_LOG_W("leia stereo camera (android): close with %u GPU frame(s) the runtime never gave back; "
+			           "returned to the source now",
+			           n);
+		}
+		reap_gpu_sets(c);
 	}
 	const int64_t t1 = clock_ns(CLOCK_MONOTONIC);
 	if (c->trk_thread.joinable()) {
@@ -7303,7 +7671,9 @@ leia_stereo_camera_android_set_mode(struct xrt_plugin_stereo_camera *c, uint32_t
 	const uint32_t old_index = c->mode_index;
 	const bool same_capture = m.geom.cap_w == c->cap_w && m.geom.cap_h == c->cap_h;
 	std::lock_guard<std::mutex> lk(c->cam_mu);
-	if (same_capture || !c->started || c->session == nullptr) {
+	// GPU delivery: a mode switch always moves the buffer set (spec v9 §9c), so
+	// even a new crop of the running capture builds a new session.
+	if ((same_capture && c->delivery != kDeliveryGpu) || !c->started || c->session == nullptr) {
 		// A new crop of the running capture, or not streaming yet: the next
 		// start (lazy, or the watchdog's) builds the session in this mode.
 		set_geom(m.geom, mode_index);
@@ -7476,13 +7846,20 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 	bool unlocked = false;
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
-		if (c->held < 0) {
+		if (c->held >= 0) {
+			ts = c->bufs[c->held].ts_boot;
+			img_ts[0] = c->bufs[c->held].eye_ts_boot[0];
+			img_ts[1] = c->bufs[c->held].eye_ts_boot[1];
+			unlocked = c->bufs[c->held].unlocked;
+		} else if (c->held_meta) {
+			// GPU delivery: the frame wait_frame returned (taken or not), until release_frame.
+			ts = c->held_ts_boot;
+			img_ts[0] = c->held_eye_ts_boot[0];
+			img_ts[1] = c->held_eye_ts_boot[1];
+			unlocked = c->held_unlocked;
+		} else {
 			return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 		}
-		ts = c->bufs[c->held].ts_boot;
-		img_ts[0] = c->bufs[c->held].eye_ts_boot[0];
-		img_ts[1] = c->bufs[c->held].eye_ts_boot[1];
-		unlocked = c->bufs[c->held].unlocked;
 	}
 	if (unlocked) {
 		// The per-eye times are this pair's mark (capture_state_of): give its
@@ -7501,6 +7878,236 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 	return XRT_SUCCESS;
 }
 #endif // XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS
+
+#ifdef LEIA_SCAM_GPU
+static_assert(kDeliveryCpu == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU, "delivery values");
+static_assert(kDeliveryGpu == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU, "delivery values");
+static_assert(kFormatGpuPair == XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR, "GPU pair format");
+
+/*!
+ * Stage 1: the rear pair only. The front pair is the eye tracker's lens too;
+ * in GPU delivery its tracking feed would stop (no GPU_KEEPS_TRACKING), so it
+ * advertises nothing until stage 4. Lock-free (the pair's facing is published
+ * with the calibration generations), any thread; an index not listed yet
+ * offers nothing.
+ */
+extern "C" xrt_result_t
+leia_stereo_camera_android_get_gpu_caps(struct xrt_plugin_instance *inst,
+                                        uint32_t index,
+                                        struct xrt_plugin_stereo_camera_gpu_caps *out)
+{
+	(void)inst;
+	if (out == nullptr) {
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	xrt_plugin_stereo_camera_gpu_caps r;
+	memset(&r, 0, sizeof(r));
+	r.struct_size = (uint32_t)sizeof(r);
+	const uint32_t facing = index < kMaxPairs ? g_pair_facing_pub[index].load(std::memory_order_acquire) : 0;
+	if (facing == kFacingRear && gpu_offered(false)) {
+		const gpu_config &g = gpu_cfg();
+		r.flags = XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS;
+		if (g.kind == LEIA_SCAM_GPU_KIND_CPU_GPU) {
+			r.flags |= XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE; // YUV_420_888 + CPU_READ_OFTEN: lockable
+		}
+		r.max_frames_out = g.max_out;
+	}
+	const uint32_t sz = out->struct_size;
+	memcpy(out, &r, std::min<size_t>(sz, sizeof(r)));
+	out->struct_size = sz;
+	return XRT_SUCCESS;
+}
+
+/*!
+ * Every change of delivery, and NEW_BUFFER_SET, builds a new capture session
+ * on new readers: build_session_locked stops the old repeating request and the
+ * new session closes the old one before this returns, so no capture is issued
+ * into a buffer handed out so far. The old set is retired (free_session_objs)
+ * and freed once the runtime gave back its last frame. A camera not streaming
+ * yet only records the delivery: its first session is built in it.
+ */
+extern "C" xrt_result_t
+leia_stereo_camera_android_set_delivery(struct xrt_plugin_stereo_camera *c, uint32_t delivery, uint32_t flags)
+{
+	if (c == nullptr || (delivery != kDeliveryCpu && delivery != kDeliveryGpu)) {
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	if (delivery == kDeliveryGpu && !gpu_offered(c->desc.front)) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // the caps advertise none for this camera
+	}
+	const uint32_t old = c->delivery;
+	const bool new_set = (flags & XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET) != 0;
+	if (delivery == old && (!new_set || old == kDeliveryCpu)) {
+		return XRT_SUCCESS; // nothing changes (CPU delivery hands out no buffers)
+	}
+	const char *name = delivery == kDeliveryGpu ? "GPU" : "CPU";
+	std::lock_guard<std::mutex> lk(c->cam_mu);
+	c->delivery = delivery;
+	{
+		std::lock_guard<std::mutex> pk(c->pair_mu);
+		c->ready = -1; // a packed pair nobody fetched is not of this delivery
+	}
+	if (!c->started || c->session == nullptr) {
+		SCAM_LOG_W("leia stereo camera (android): %s pair delivery %s (before the session starts)",
+		           c->desc.front ? "front" : "rear", name);
+		return XRT_SUCCESS;
+	}
+	const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
+	if (build_session_locked(c, c->cap_w, c->cap_h, false)) {
+		phase_session_started(c, phase_start::MODE);
+		c->last_pair_ns.store(clock_ns(CLOCK_MONOTONIC)); // the watchdog counts from the switch
+		SCAM_LOG_W("leia stereo camera (android): %s pair delivery %s%s: session rebuilt on new readers in %.1f ms",
+		           c->desc.front ? "front" : "rear", name, delivery == old ? " (new buffer set)" : "",
+		           (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6);
+		return XRT_SUCCESS;
+	}
+	// The delivery did not change. The handed-out buffers are retired anyway
+	// (build_session_locked stopped and closed their session), so the old
+	// delivery runs again on a fresh set.
+	c->delivery = old;
+	if (!build_session_locked(c, c->cap_w, c->cap_h, false)) {
+		c->device_failed = true; // the watchdog re-opens it
+	} else {
+		phase_session_started(c, phase_start::MODE);
+	}
+	c->last_pair_ns.store(clock_ns(CLOCK_MONOTONIC));
+	SCAM_LOG_W("leia stereo camera (android): %s pair delivery %s failed; staying in %s delivery",
+	           c->desc.front ? "front" : "rear", name, old == kDeliveryGpu ? "GPU" : "CPU");
+	return XRT_ERROR_STEREO_CAMERA_BUSY;
+}
+
+/*!
+ * The pair the last wait_frame returned, by reference: both images stay alive
+ * in the ledger until release_gpu_frame(token). A refused take (the runtime
+ * already holds max_frames_out frames, a retired set) gives the images back to
+ * the source at once and counts as a drop.
+ */
+extern "C" xrt_result_t
+leia_stereo_camera_android_take_gpu_frame(struct xrt_plugin_stereo_camera *c,
+                                          struct xrt_plugin_stereo_camera_gpu_frame *out)
+{
+	if (c == nullptr || out == nullptr) {
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	if (out->struct_size < sizeof(xrt_plugin_stereo_camera_gpu_frame)) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // could not hand back the token
+	}
+	gpu_pair p;
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		if (!c->gpu_held.valid) {
+			return XRT_ERROR_INPUT_UNSUPPORTED; // no GPU frame waiting (taken already, or a CPU frame)
+		}
+		p = c->gpu_held; // ours now
+		c->gpu_held = gpu_pair{};
+	}
+	AHardwareBuffer *hb[2] = {nullptr, nullptr};
+	uint32_t bw[2] = {0, 0}, bh[2] = {0, 0};
+	bool have = true;
+	for (int e = 0; e < 2; e++) {
+		int32_t w = 0, h = 0;
+		have = have && AImage_getHardwareBuffer(p.img[e], &hb[e]) == AMEDIA_OK && hb[e] != nullptr &&
+		       AImage_getWidth(p.img[e], &w) == AMEDIA_OK && AImage_getHeight(p.img[e], &h) == AMEDIA_OK;
+		bw[e] = (uint32_t)w;
+		bh[e] = (uint32_t)h;
+	}
+	uint64_t bid[2] = {0, 0}, token = 0;
+	leia_scam_gpu_take res = LEIA_SCAM_GPU_TAKE_FULL;
+	if (have) {
+		std::lock_guard<std::mutex> lk(c->gpu_mu);
+		for (int e = 0; e < 2; e++) {
+			bool is_new = false;
+			bid[e] = leia_scam_gpu_ledger_buffer_id(&c->gpu, p.set_id, hb[e], &is_new);
+			if (is_new) {
+				// The set keeps its own reference until it is freed, so this
+				// pointer names this buffer (and this id) for the set's life.
+				AHardwareBuffer_acquire(hb[e]);
+			}
+		}
+		if (bid[0] != 0 && bid[1] != 0) {
+			void *const img[2] = {p.img[0], p.img[1]};
+			res = leia_scam_gpu_ledger_take(&c->gpu, p.set_id, img, &token);
+		}
+	}
+	if (res != LEIA_SCAM_GPU_TAKE_OK) {
+		static std::atomic<bool> logged{false};
+		if (!logged.exchange(true)) {
+			SCAM_LOG_W("leia stereo camera (android): GPU frame %llu not handed out (%s); the frame is dropped "
+			           "(counted in the GPU frames stats)",
+			           (unsigned long long)p.seq,
+			           !have                                ? "no buffer behind the image"
+			           : res == LEIA_SCAM_GPU_TAKE_BUDGET   ? "the runtime already holds max_frames_out frames"
+			           : res == LEIA_SCAM_GPU_TAKE_RETIRED ? "its buffer set is retired"
+			                                                : "no room in the ledger");
+		}
+		drop_gpu_pair(p);
+		c->gpu_refused++;
+		c->drops++;
+		return XRT_ERROR_STEREO_CAMERA_BUSY;
+	}
+	xrt_plugin_stereo_camera_gpu_frame r;
+	memset(&r, 0, sizeof(r));
+	r.struct_size = out->struct_size;
+	r.flags = gpu_cfg().kind == LEIA_SCAM_GPU_KIND_CPU_GPU ? XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE : 0;
+	r.buffer_set = p.set_id;
+	for (int e = 0; e < 2; e++) {
+		r.buffer[e] = hb[e];
+		r.buffer_id[e] = bid[e];
+		leia_scam_gpu_eye_rect(&p.geom, bw[e], bh[e], r.eye_rect[e], &r.eye_rotation);
+		r.acquire_fence[e] = p.fence[e]; // ownership to the runtime
+	}
+	// The source states no YCbCr encoding for its YUV streams: 0 / 0 (unknown).
+	r.ycbcr_model = 0;
+	r.ycbcr_range = 0;
+	r.token = token;
+	memcpy(out, &r, sizeof(r));
+	c->gpu_taken++;
+	return XRT_SUCCESS;
+}
+
+/*!
+ * Any thread, never blocks on the camera: the frame's images go back to their
+ * reader here, under gpu_mu, in the same critical section that stops counting
+ * the frame as out. That is what makes the reaper safe in every order of
+ * release, set retire and close: a set's readers are freed (reap_gpu_sets)
+ * only after the set is retired AND its out-count is 0, read under gpu_mu, so
+ * no image is ever deleted after its reader and no reader goes while one of
+ * its images is with the runtime. The readers themselves are freed on the
+ * camera thread (AImageReader_delete joins the reader's thread), never here.
+ */
+extern "C" void
+leia_stereo_camera_android_release_gpu_frame(struct xrt_plugin_stereo_camera *c, uint64_t token)
+{
+	if (c == nullptr) {
+		return;
+	}
+	bool ok, dead = false;
+	{
+		std::lock_guard<std::mutex> lk(c->gpu_mu);
+		void *img[2];
+		ok = leia_scam_gpu_ledger_release(&c->gpu, token, img, &dead);
+		if (ok) {
+			for (void *i : img) {
+				if (i != nullptr) {
+					AImage_delete((AImage *)i);
+				}
+			}
+		}
+	}
+	if (!ok) {
+		if (c->gpu_bad_release++ == 0) {
+			SCAM_LOG_W("leia stereo camera (android): release of GPU frame token %llu that is not out (never taken, "
+			           "or given back twice): ignored",
+			           (unsigned long long)token);
+		}
+		return;
+	}
+	c->gpu_released++;
+	if (dead) {
+		c->gpu_reap_due.store(true);
+	}
+}
+#endif // LEIA_SCAM_GPU
 
 #ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL
 static_assert(XRT_PLUGIN_STEREO_CAMERA_STILL_READY == 1, "still poll");
@@ -7527,6 +8134,17 @@ leia_stereo_camera_android_request_still(struct xrt_plugin_stereo_camera *c,
 		std::lock_guard<std::mutex> lk(c->pair_mu);
 		if (c->still != still_state::IDLE) {
 			return XRT_ERROR_STEREO_CAMERA_BUSY; // one at a time
+		}
+		if (m.source != LEIA_SCAM_SRC_STILL_OUTPUT && c->delivery == kDeliveryGpu) {
+			// Such a still (of the default or of the stream's own capture) is the
+			// next stream pair, read on the CPU; in GPU
+			// delivery the stream's images are not ours to read (they may be
+			// GPU-only, and they go to the runtime). Stills from the JPEG still
+			// outputs are unaffected.
+			SCAM_LOG_W("leia stereo camera (android): still %llu at %ux%u refused: it is cut from the stream's "
+			           "frames, which are in GPU delivery",
+			           (unsigned long long)req->request_id, m.eye_w, m.eye_h);
+			return XRT_ERROR_STEREO_CAMERA_BUSY;
 		}
 		if (m.source == LEIA_SCAM_SRC_DEFAULT_CAPTURE && (m.geom.cap_w != c->cap_w || m.geom.cap_h != c->cap_h)) {
 			// The stream runs its own (larger) capture right now: a cut of the

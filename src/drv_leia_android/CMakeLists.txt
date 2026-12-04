@@ -103,6 +103,12 @@ set(DRV_LEIA_ANDROID_SOURCES
     # (tests/test_stereo_camera_android_modes.c, Linux CI).
     leia_stereo_camera_android_modes.c
     leia_stereo_camera_android_modes.h
+    # Spec v9 GPU frames: budget, eye rectangle vs the CPU pack, buffer-set /
+    # token ledger. Pure C, host-tested (tests/test_stereo_camera_android_gpu.c,
+    # Linux CI) against the CPU packer it shares (_pack.h).
+    leia_stereo_camera_android_gpu.c
+    leia_stereo_camera_android_gpu.h
+    leia_stereo_camera_android_pack.h
     # The JPEG still's RGBA -> NV12 (NEON). Pure C, host-tested
     # (tests/test_stereo_camera_android_still.c, Linux CI); always -O2 (below).
     leia_stereo_camera_android_still.c
