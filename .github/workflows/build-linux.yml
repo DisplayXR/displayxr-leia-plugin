@@ -258,6 +258,10 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_camera_access_gate
 
+      - name: Unit test — Android stereo camera, the front pair's fast sensor mode
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ./build/src/drv_leia_linux/test_stereo_camera_android_fast
+
       - name: Unit test — EDID panel list + per-monitor claims (multi-screen M0)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_display_claims_linux
