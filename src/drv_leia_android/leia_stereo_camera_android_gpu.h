@@ -88,6 +88,17 @@ leia_scam_gpu_plugin_need(uint32_t pending_per_eye);
 uint32_t
 leia_scam_gpu_max_frames_out(uint32_t images_per_reader, uint32_t pending_per_eye);
 
+/*!
+ * Images per lens reader by default (debug.dxr.leia.scam_gpu_images overrides
+ * it). With 2 pending per eye it leaves the runtime 7: one grant of the
+ * runtime's spec v9 §5.10.3 as revised 2026-12-04 (maxHeldFrames 2 + 2
+ * released behind release fences + 1 pending + 1 on its camera thread + 1 for
+ * its refinement's read of a CPU-mappable frame).
+ */
+#define LEIA_SCAM_GPU_IMAGES_DEFAULT 12u
+//! What one runtime grant needs with CPU-mappable buffers (the arithmetic above).
+#define LEIA_SCAM_GPU_RUNTIME_GRANT 7u
+
 /*
  *
  * Geometry.

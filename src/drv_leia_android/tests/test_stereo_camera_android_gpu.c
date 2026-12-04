@@ -43,7 +43,10 @@ test_budget(void)
 	// The plug-in's own need per lens with kPendingPerEye = 2: 2 waiting for a
 	// partner + 1 just acquired + 1 published + 1 handed out.
 	CHECK(leia_scam_gpu_plugin_need(2) == 5);
-	CHECK(leia_scam_gpu_max_frames_out(10, 2) == 5); // the default: 10 images, the runtime holds 5
+	CHECK(leia_scam_gpu_max_frames_out(12, 2) == 7); // 12 images: the runtime holds 7 ...
+	// The default fits one runtime grant with CPU-mappable buffers (the default kind).
+	CHECK(leia_scam_gpu_max_frames_out(LEIA_SCAM_GPU_IMAGES_DEFAULT, 2) >= LEIA_SCAM_GPU_RUNTIME_GRANT);
+	CHECK(leia_scam_gpu_max_frames_out(10, 2) == 5); // ... one grant of the runtime's spec v9 (2+2+1+1+1)
 	CHECK(leia_scam_gpu_max_frames_out(6, 2) == 1);
 	CHECK(leia_scam_gpu_max_frames_out(5, 2) == 0); // nothing left: no GPU delivery
 	CHECK(leia_scam_gpu_max_frames_out(3, 2) == 0); // no wrap-around
