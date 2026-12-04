@@ -321,7 +321,7 @@ set(DXR_RUNTIME_GIT_TAG_MACOS "v2.39.0" CACHE STRING
 # both tags and vk_bundle is byte-identical, so the .so still loads into older
 # runtimes. The runtime's downstream-pins.json gates this track on `features`
 # from here on, so the next such macro opens a repin PR by itself.
-set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.71.1" CACHE STRING
+set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.74.0" CACHE STRING
     "Runtime git ref for Android builds (floor v2.7.2). Must equal build-android.yml's RUNTIME_REF_ANDROID (rule-5 CI check enforces).")
 
 if(DXR_RUNTIME_SOURCE_DIR)

@@ -71,7 +71,7 @@ env:
   # OUT at v2.41.0, so release builds reported UNKNOWN; the source now #errors
   # without it. Also compiles in the stereo camera v8 slots and the camera-access
   # host slot. See the CMakeLists.txt note on DXR_RUNTIME_GIT_TAG_ANDROID.
-  RUNTIME_REF_ANDROID: v2.71.1
+  RUNTIME_REF_ANDROID: v2.74.0
   # NDK the runtime APK is built with (displayxr-runtime build-android.yml +
   # gradle.properties). Bump together, or the plug-in links against a different
   # libc++/sysroot than the APK it gets dropped into.
