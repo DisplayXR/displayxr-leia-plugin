@@ -75,6 +75,7 @@
 
 #include "leia_camera_access_gate.h"
 #include "leia_stereo_camera_android_calib.h"
+#include "leia_stereo_camera_android_fast.h"
 #include "leia_stereo_camera_android_gpu.h"
 #include "leia_stereo_camera_android_modes.h"
 #include "leia_stereo_camera_android_pack.h"
@@ -3100,10 +3101,28 @@ struct xrt_plugin_stereo_camera
 	int fast_fps{30};
 	bool fast_fps_listed{false}; //!< the HAL lists the capture at 60 fps
 	bool fast_fps_forced{false}; //!< debug.dxr.leia.scam_front_fps set the rate
-	enum class fps_why { NONE, SESSION_REJECTED, REPEAT_REJECTED, NO_IMAGE_TWICE };
+	enum class fps_why { NONE, SESSION_REJECTED, REPEAT_REJECTED, NO_IMAGE_TWICE, RATE_NOT_HONOURED };
 	fps_why fast_fps_why{fps_why::NONE};
 	int fast_fps_strikes{0};        //!< consecutive sessions at the fast rate without an image
 	int sess_fps{30};                //!< the rate the running session asked for
+	/*
+	 * The front pair's opt-in fast sensor mode (leia_stereo_camera_android_fast.h),
+	 * debug.dxr.leia.scam_front_fast=60|90, off by default. fast_mode is the
+	 * sensor rate asked (0 = off, or a no-op because the normal rule's
+	 * fast_fps is not below it); fast_fps stays the normal rule's rate and is
+	 * what the app stream is decimated to and what a failed fast session falls
+	 * back to (fast_fps_why, RATE_NOT_HONOURED among the others). Every
+	 * session at the fast rate is checked from one lens's first ~1 s of
+	 * sensor stamps (fm_check); NOT honoured -> fm_fallback_due, carried out by
+	 * the camera thread (fast_mode_fall_back). Camera thread: fast_mode,
+	 * fm_*_logged; pair_mu: fm_check, decim, decim_skipped.
+	 */
+	int fast_mode{0};
+	leia_scam_rate_check fm_check{};
+	std::atomic<bool> fm_fallback_due{false};
+	bool fm_honoured_logged{false};
+	leia_scam_decim decim{};
+	uint64_t decim_skipped{0}; //!< pairs kept from the app stream (they still fed tracking)
 	/*
 	 * The rear pair's capture rate (pick_rear_fps). Its sensors list a 2x2
 	 * binned mode of the whole array (the tablet: 2104x1560 at 59 fps beside
@@ -3485,6 +3504,12 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 		// not a frame of the running stream mode.
 		return;
 	}
+	if (!leia_scam_decim_take(&c->decim, ts_boot, c->frame_period_ns)) {
+		// Fast sensor mode: the tracking feed had this frame; the app stream
+		// keeps the normal rate.
+		c->decim_skipped++;
+		return;
+	}
 	int slot = -1;
 	for (int i = 0; i < 3; i++) {
 		if (i != c->held && i != c->ready) {
@@ -3597,6 +3622,12 @@ publish_gpu_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, int lf, AImage *
 		drop_image(r, rf);
 		return;
 	}
+	if (!leia_scam_decim_take(&c->decim, ts_l, c->frame_period_ns)) {
+		c->decim_skipped++; // fast sensor mode: the app stream keeps the normal rate (as pack_pair_locked)
+		drop_image(l, lf);
+		drop_image(r, rf);
+		return;
+	}
 	if (c->gpu_ready.valid) {
 		drop_gpu_pair(c->gpu_ready); // previous never fetched: latest wins
 		c->drops++;
@@ -3622,6 +3653,38 @@ publish_gpu_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, int lf, AImage *
 		leia_scam_skew_push(&c->post_img_dt, ts_r - ts_l);
 	}
 	note_published_locked(c, unlocked);
+}
+
+/*!
+ * Under pair_mu: one sensor stamp of the left reader's lens while a fast
+ * session's rate is being checked (fm_check). One WARN with the verdict; NOT
+ * honoured asks the camera thread to rebuild the session at the normal rate
+ * (fm_fallback_due, fast_mode_fall_back).
+ */
+void
+fast_mode_check_locked(xrt_plugin_stereo_camera *c, int64_t ts)
+{
+	bool decided = false;
+	const leia_scam_rate_state st = leia_scam_rate_check_push(&c->fm_check, ts, &decided);
+	if (!decided) {
+		return;
+	}
+	const double span_ms = (double)(c->fm_check.last_ts - c->fm_check.first_ts) / 1e6;
+	if (st == LEIA_SCAM_RATE_HONOURED) {
+		if (!c->fm_honoured_logged) {
+			c->fm_honoured_logged = true;
+			SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE verified: asked %d fps, measured %.2f fps "
+			           "from %u sensor stamps over %.0f ms; tracking gets every frame, the app stream 1 in %u "
+			           "(<= %d fps)",
+			           c->fm_check.asked, c->fm_check.rate, c->fm_check.n, span_ms, c->decim.n, c->fast_fps);
+		}
+		return;
+	}
+	SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE NOT honoured: asked %d fps, measured %.2f fps from %u "
+	           "sensor stamps over %.0f ms; reconfiguring the front pair at the normal rate (%d fps) for this open",
+	           c->fm_check.asked, c->fm_check.rate, c->fm_check.n, span_ms, c->fast_fps);
+	c->fm_fallback_due.store(true);
+	c->cv.notify_all();
 }
 
 /*!
@@ -3675,6 +3738,9 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 		if (c->closing.load() || reader != (eye == 0 ? c->rd_l : c->rd_r)) {
 			drop_image(img, fence);
 			continue;
+		}
+		if (eye == 0 && c->fm_check.state == LEIA_SCAM_RATE_MEASURING) {
+			fast_mode_check_locked(c, ts);
 		}
 		auto &mine = c->pend[eye];
 		auto &other = c->pend[1 - eye];
@@ -3790,7 +3856,7 @@ on_eye_gpu_r(void *ctx, AImageReader *r)
  * debug.dxr.leia.scam_front_fps=30|60|N overrides it ("auto" = this rule).
  */
 int
-pick_front_fps(const pair_desc &d, bool *out_listed, bool *out_forced)
+front_rule_fps(const pair_desc &d, bool *out_listed, bool *out_forced)
 {
 	const std::string want = prop_str("debug.dxr.leia.scam_front_fps", "auto");
 	const int forced = atoi(want.c_str());
@@ -3807,16 +3873,77 @@ pick_front_fps(const pair_desc &d, bool *out_listed, bool *out_forced)
 	}
 	*out_listed = both;
 	*out_forced = forced >= 10 && forced <= 120;
+	return *out_forced ? forced : both ? 60 : 30;
+}
+
+//! pick_front_fps's rule, logged (camera open).
+int
+pick_front_fps(const pair_desc &d, bool *out_listed, bool *out_forced)
+{
+	const int fps = front_rule_fps(d, out_listed, out_forced);
+	const bool both = *out_listed;
 	if (*out_forced) {
 		SCAM_LOG_W("leia stereo camera (android): front pair rate %d fps (forced by debug.dxr.leia.scam_front_fps; "
 		           "%ux%u per lens %s at 60 fps by both lenses' HAL tables)",
-		           forced, d.cap_w, d.cap_h, both ? "is listed" : "is not listed");
-		return forced;
+		           fps, d.cap_w, d.cap_h, both ? "is listed" : "is not listed");
+		return fps;
 	}
 	SCAM_LOG_W("leia stereo camera (android): front pair rate %d fps (%ux%u per lens %s at 60 fps by both lenses' "
 	           "HAL tables)",
 	           both ? 60 : 30, d.cap_w, d.cap_h, both ? "is listed" : "is not listed");
-	return both ? 60 : 30;
+	return fps;
+}
+
+/*!
+ * The front pair's fast sensor mode for @p d: the sensor rate asked by
+ * debug.dxr.leia.scam_front_fast=60|90 when it is above the normal rule's
+ * rate (@p normal), else 0. Quiet (enumerate / get_calibration call it too);
+ * @p out_bad: the property holds something else (the open logs it once).
+ */
+int
+front_fast_mode(const pair_desc &d, int normal, bool *out_bad)
+{
+	if (!d.front) {
+		if (out_bad != nullptr) {
+			*out_bad = false;
+		}
+		return 0;
+	}
+	const int fast = leia_scam_fast_parse(prop_str("debug.dxr.leia.scam_front_fast", "").c_str(), out_bad);
+	return leia_scam_fast_session_rate(fast, normal) > normal ? fast : 0;
+}
+
+/*!
+ * Whether the published calibration of @p d is withheld: the front pair while
+ * debug.dxr.leia.scam_front_fast asks for a fast sensor mode. That mode reads
+ * a narrower field of the sensor than the normal mode the calibration was
+ * measured in, so a rectifier built from it would be wrong; withheld, the
+ * pair is listed uncalibrated and the runtime offers RAW only (RECTIFIED is
+ * refused, never silently mis-rectified). Decided by the property alone, not
+ * by whether the open's session ends up fast (a no-op or a fallback): the
+ * runtime reads the flags and the calibration once per camera it lists, so
+ * the answer must not depend on a session. Cheap (a property read): the
+ * instance-level slots call it.
+ */
+bool
+calib_withheld_fast(const pair_desc &d)
+{
+	return d.front && leia_scam_fast_parse(prop_str("debug.dxr.leia.scam_front_fast", "").c_str(), nullptr) > 0;
+}
+
+/*!
+ * The rate the front pair's session asks for now: the fast sensor mode's rate
+ * (fast_mode, when on), else the normal rule's (fast_fps). After a fallback
+ * (fast_fps_why): the normal rule's rate when the fast mode was the one that
+ * failed, else 30 as before.
+ */
+int
+front_session_fps(const xrt_plugin_stereo_camera *c)
+{
+	if (c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE) {
+		return c->fast_mode > 0 ? c->fast_fps : 30;
+	}
+	return c->fast_mode > 0 ? c->fast_mode : c->fast_fps;
 }
 
 /*!
@@ -3942,8 +4069,11 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 		if (read_vendor_i32(c->trk_lens, "org.quic.camera2.sensormode.info.SensorModeTable", tbl)) {
 			nm = leia_scam_parse_sensor_modes(tbl.data(), tbl.size(), modes, 8);
 		}
+		// The rate the session runs (front_session_fps): in the fast sensor mode
+		// the field is that mode's, which is what the tracker's own capture uses.
+		const int sess_rate = front_session_fps(c);
 		double r = leia_scam_track_fov_ratio(c->desc.array_w, c->desc.array_h, modes, nm, c->desc.cap_w, c->desc.cap_h,
-		                                     (uint32_t)c->fast_fps, kTrackW, kTrackH, trk_fps);
+		                                     (uint32_t)sess_rate, kTrackW, kTrackH, trk_fps);
 		const char *src = "sensor-mode table";
 		if (r > 0.0 && c->desc.cap_w * 3 > c->desc.cap_h * 4) {
 			r *= (double)c->desc.cap_h * 4.0 / (3.0 * (double)c->desc.cap_w); // our 4:3 cut of a wider capture
@@ -3962,7 +4092,7 @@ pick_tracking_lens(xrt_plugin_stereo_camera *c)
 		snprintf(ei.lens, sizeof(ei.lens), "%s", c->trk_lens);
 		SCAM_LOG_W("leia stereo camera (android): tracking frame field = %.4f x the tracker's own %ux%u@%u "
 		           "capture (%s; %zu sensor mode(s); our %ux%u@%d cut to 640x480); block-derived fx %.1f",
-		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, c->fast_fps, tl.fx);
+		           r, kTrackW, kTrackH, trk_fps, src, nm, c->desc.cap_w, c->desc.cap_h, sess_rate, tl.fx);
 	}
 	c->trk_intr = ei; // handed over by start_locked, around the actual open
 	c->trk_lens_guessed = forced.empty() && !have_cfg;
@@ -4467,6 +4597,7 @@ fps_why_str(xrt_plugin_stereo_camera::fps_why w)
 	case W::SESSION_REJECTED: return "the camera rejected the session configuration at the fast rate";
 	case W::REPEAT_REJECTED: return "the camera rejected the repeating request at the fast rate";
 	case W::NO_IMAGE_TWICE: return "two sessions in a row at the fast rate delivered no image";
+	case W::RATE_NOT_HONOURED: return "the sensor stamps show the camera did not run at the fast rate";
 	default: return "none";
 	}
 }
@@ -5763,9 +5894,7 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 			//  debug.dxr.leia.scam_front_exposure_us=U  manual exposure (AE off), with
 			//  debug.dxr.leia.scam_front_iso=I          its sensitivity (default 400)
 			const bool fallback = c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
-			if (!fallback) {
-				fps[0] = fps[1] = c->fast_fps;
-			}
+			fps[0] = fps[1] = front_session_fps(c);
 			int exp_us = atoi(prop_str("debug.dxr.leia.scam_front_exposure_us", "0").c_str());
 			int iso = atoi(prop_str("debug.dxr.leia.scam_front_iso", "400").c_str());
 			// While the fed frames are recorded for the mirror latency rig
@@ -5801,9 +5930,10 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 					c->rec_awb_ok = ACaptureRequest_setEntry_u8(c->req, ACAMERA_CONTROL_AWB_MODE, 1, &awb) == ACAMERA_OK;
 				}
 			}
-			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s%s%s (debug.dxr.leia.scam_front_fps), "
+			SCAM_LOG_W("leia stereo camera (android): front pair request: %d fps%s%s%s%s (debug.dxr.leia.scam_front_fps), "
 			           "exposure %s",
-			           fps[1], fallback ? " instead of the faster rate (reason: " : "",
+			           fps[1], c->fast_mode > 0 && !fallback ? " (FAST SENSOR MODE, debug.dxr.leia.scam_front_fast)" : "",
+			           fallback ? " instead of the faster rate (reason: " : "",
 			           fallback ? fps_why_str(c->fast_fps_why) : "", fallback ? ")" : "",
 			           rig_exposure ? "MANUAL (debug.cnsdk.cam.exposure_us / .iso: the fed frames are being recorded)"
 			           : exp_us > 0 ? "MANUAL (debug.dxr.leia.scam_front_exposure_us / _iso)"
@@ -5879,6 +6009,15 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 	// on_eye drops it (the readers are no longer installed).
 	swap_readers_locked(c, ok ? nl : nullptr, ok ? nr : nullptr, ok ? njl : nullptr, ok ? njr : nullptr,
 	                    ok ? cap_w : 0, ok ? cap_h : 0, ok ? nset : 0);
+	{
+		// Fast sensor mode: check this session's rate from its own stamps (the
+		// old session's images no longer pass the reader check), and keep the
+		// app stream at the normal rule's rate (fast_fps) whatever the sensor runs.
+		const bool fast_sess = ok && c->desc.front && c->fast_mode > 0 && c->sess_fps > c->fast_fps;
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		leia_scam_rate_check_init(&c->fm_check, fast_sess ? c->sess_fps : 0);
+		leia_scam_decim_init(&c->decim, fast_sess ? leia_scam_decim_factor(c->sess_fps, c->fast_fps) : 1);
+	}
 	// What a failure from here on says about the fast rate. Only the camera
 	// refusing the configuration or the request AS SUCH is evidence against
 	// it. A device that is being taken away (DISCONNECTED: an eviction, a
@@ -7055,6 +7194,51 @@ phase_restart(xrt_plugin_stereo_camera *c)
 }
 
 /*!
+ * Camera thread: a fast sensor mode session whose stamps showed the camera did
+ * not run at the asked rate (fast_mode_check_locked). The rate falls back to
+ * the normal rule's for this open (fast_fps_why = RATE_NOT_HONOURED: every
+ * later session of this open asks the normal rate, a re-open included), the
+ * session is rebuilt on the open device at once (so it never stays in a mode
+ * nobody verified), the lens-phase lock starts afresh, and the tracker's
+ * intrinsics follow the normal mode's field. A failed rebuild leaves it to the
+ * watchdog's re-open, which asks the normal rate.
+ */
+void
+fast_mode_fall_back(xrt_plugin_stereo_camera *c)
+{
+	const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
+	bool ok = false;
+	{
+		std::lock_guard<std::mutex> lk(c->cam_mu);
+		if (c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE) {
+			return; // already falling back (another reason won)
+		}
+		c->fast_fps_why = xrt_plugin_stereo_camera::fps_why::RATE_NOT_HONOURED;
+		if (c->dev == nullptr || c->session == nullptr) {
+			return; // nothing streams: the next start asks the normal rate
+		}
+		ok = build_session_locked(c, c->cap_w, c->cap_h, false);
+		if (ok) {
+			phase_session_started(c, phase_start::START);
+		}
+		if (c->track) {
+			pick_tracking_lens(c); // the normal mode's field for the tracker's intrinsics
+			if (c->handed) {
+				leia_cnsdk_ext_tracking_set_intrinsics(&c->trk_intr);
+			}
+		}
+	}
+	c->last_pair_ns.store(clock_ns(CLOCK_MONOTONIC));
+	if (!ok) {
+		c->device_failed = true; // the watchdog re-opens it, at the normal rate
+	}
+	SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE fallback: front pair reconfigured at %d fps %s in "
+	           "%.1f ms",
+	           c->sess_fps, ok ? "done" : "FAILED (the watchdog re-opens it)",
+	           (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6);
+}
+
+/*!
  * Camera thread: a start never holds frames for its lens-phase lock longer
  * than kPhaseHoldMaxNs. Past it the lock gives up (state UNKNOWN, no shift),
  * frames flow, and one WARN names why: no pair arrived at all, pairs but no
@@ -7174,7 +7358,7 @@ leia_stereo_camera_android_enumerate(struct xrt_plugin_instance *inst,
 		if (p.front) {
 			info.flags |= XRT_PLUGIN_STEREO_CAMERA_USER_FACING | XRT_PLUGIN_STEREO_CAMERA_SHARED_WITH_EYE_TRACKING;
 		}
-		if (p.calibrated) {
+		if (p.calibrated && !calib_withheld_fast(p)) {
 			info.flags |= XRT_PLUGIN_STEREO_CAMERA_CALIBRATED;
 		}
 		info.eye_width = p.eye_w;
@@ -7207,7 +7391,8 @@ leia_stereo_camera_android_get_calibration(struct xrt_plugin_instance *inst,
 	dcfg_first();
 	std::lock_guard<std::mutex> lk(g_mu);
 	scan_locked();
-	if (out == nullptr || index >= g_pairs.size() || any_pending_locked() || !g_pairs[index].calibrated) {
+	if (out == nullptr || index >= g_pairs.size() || any_pending_locked() || !g_pairs[index].calibrated ||
+	    calib_withheld_fast(g_pairs[index])) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	const pair_desc &p = g_pairs[index];
@@ -7348,6 +7533,32 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 	}
 	if (c->desc.front) {
 		c->fast_fps = pick_front_fps(c->desc, &c->fast_fps_listed, &c->fast_fps_forced);
+		bool bad = false;
+		c->fast_mode = front_fast_mode(c->desc, c->fast_fps, &bad);
+		const std::string fm = prop_str("debug.dxr.leia.scam_front_fast", "");
+		if (bad) {
+			SCAM_LOG_W("leia stereo camera (android): debug.dxr.leia.scam_front_fast=\"%s\" ignored (60 or 90 asks "
+			           "for the fast sensor mode; empty / 0 / off = off)",
+			           fm.c_str());
+		} else if (c->fast_mode > 0) {
+			SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE asked (debug.dxr.leia.scam_front_fast=%d): the "
+			           "front pair's session asks %d fps (TEMPLATE_PREVIEW, AE target range; %s by the HAL's tables) "
+			           "instead of the normal %d; verified from the first ~1 s of sensor stamps, else reconfigured "
+			           "at %d. Tracking gets every frame; the app stream is decimated 1 in %u (<= %d fps)",
+			           c->fast_mode, c->fast_mode,
+			           c->fast_mode == 60 && c->fast_fps_listed ? "listed" : "not listed", c->fast_fps,
+			           c->fast_fps, leia_scam_decim_factor(c->fast_mode, c->fast_fps), c->fast_fps);
+			SCAM_LOG_W("leia stereo camera (android): FAST SENSOR MODE: the stereo calibration in use was measured "
+			           "in the NORMAL sensor mode and does not describe the fast mode's field; the front pair is "
+			           "listed UNCALIBRATED while debug.dxr.leia.scam_front_fast is set (RAW only, RECTIFIED is "
+			           "refused). Head tracking uses the tracker's own intrinsics re-expressed for the field the "
+			           "sensor-mode table predicts at %d fps (next line)",
+			           c->fast_mode);
+		} else if (!fm.empty() && calib_withheld_fast(c->desc)) {
+			SCAM_LOG_W("leia stereo camera (android): debug.dxr.leia.scam_front_fast=%s is a no-op: the normal rate "
+			           "is already %d fps. The front pair is still listed UNCALIBRATED while it is set",
+			           fm.c_str(), c->fast_fps);
+		}
 	} else {
 		pick_rear_fps(c);
 	}
@@ -7414,6 +7625,9 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 		}
 		if (!ready_first && c->phase_reopen_due.exchange(false)) {
 			phase_restart(c);
+		}
+		if (c->fm_fallback_due.exchange(false)) {
+			fast_mode_fall_back(c);
 		}
 		phase_check_hold(c);
 		const int64_t now = clock_ns(CLOCK_MONOTONIC);
@@ -7577,6 +7791,14 @@ leia_stereo_camera_android_close(struct xrt_plugin_stereo_camera *c)
 	           "hand-back %.1f ms)",
 	           c->desc.front ? "front" : "rear", (unsigned long long)c->pairs.load(), (double)(t1 - t0) / 1e6,
 	           (double)(t2 - t1) / 1e6);
+	if (c->fast_mode > 0) {
+		SCAM_LOG_W("leia stereo camera (android): fast sensor mode %d fps: %s; %llu pair(s) kept from the app "
+		           "stream by the decimation",
+		           c->fast_mode,
+		           c->fast_fps_why == xrt_plugin_stereo_camera::fps_why::NONE ? "ran to the close"
+		                                                                     : fps_why_str(c->fast_fps_why),
+		           (unsigned long long)c->decim_skipped);
+	}
 	{
 		std::lock_guard<std::mutex> lk(c->rec_mu);
 		leia_scam_rec_close(c->rec, "camera closed");

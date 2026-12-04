@@ -486,6 +486,15 @@ add_executable(test_camera_access_gate
 target_include_directories(test_camera_access_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_camera_access_gate COMMAND test_camera_access_gate)
 
+# --- Host unit test: Android stereo camera, the front pair's fast sensor mode ---
+# Opt-in (debug.dxr.leia.scam_front_fast): the rate a session asks, whether the
+# camera honoured it (from the sensor stamps), and the app stream's decimation.
+add_executable(test_stereo_camera_android_fast
+    ../drv_leia_android/tests/test_stereo_camera_android_fast.c
+    ../drv_leia_android/leia_stereo_camera_android_fast.c)
+target_include_directories(test_stereo_camera_android_fast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_stereo_camera_android_fast COMMAND test_stereo_camera_android_fast)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness
