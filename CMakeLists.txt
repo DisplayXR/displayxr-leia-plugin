@@ -321,7 +321,14 @@ set(DXR_RUNTIME_GIT_TAG_MACOS "v2.39.0" CACHE STRING
 # both tags and vk_bundle is byte-identical, so the .so still loads into older
 # runtimes. The runtime's downstream-pins.json gates this track on `features`
 # from here on, so the next such macro opens a repin PR by itself.
-set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.71.1" CACHE STRING
+# v2.74.0 (from v2.71.1): the stereo camera v9 GPU-frame slots
+# (XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES: get_gpu_caps, set_delivery,
+# take_gpu_frame, release_gpu_frame), the only new feature macro in this range.
+# At v2.71.1 they compiled OUT and the camera stayed CPU-only. Appended +
+# struct_size-gated as before: plugin ABI is v5 at both tags and vk_bundle is
+# byte-identical, so the .so still loads into older runtimes, which ignore the
+# four slots and get the v8 camera.
+set(DXR_RUNTIME_GIT_TAG_ANDROID "v2.74.0" CACHE STRING
     "Runtime git ref for Android builds (floor v2.7.2). Must equal build-android.yml's RUNTIME_REF_ANDROID (rule-5 CI check enforces).")
 
 if(DXR_RUNTIME_SOURCE_DIR)

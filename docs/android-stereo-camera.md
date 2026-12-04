@@ -907,8 +907,9 @@ and accepted gap.
 ## GPU frames (runtime `XR_DXR_stereo_camera` v9)
 
 Built only against runtime headers that define
-`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES` (the four v9 slots); an older
-runtime gets the v8 camera unchanged. Every camera opens in CPU delivery (the
+`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES` (the four v9 slots; runtime
+v2.74.0 and later, which is the Android pin). A runtime older than v2.74.0 does
+not know the four slots, ignores them, and gets the v8 camera unchanged. Every camera opens in CPU delivery (the
 SBS NV12 frames above); only the runtime switches it, with
 `stereo_camera_set_delivery`. In GPU delivery a matched pair is not packed:
 both lens images stay alive and their `AHardwareBuffer`s go to the runtime by
