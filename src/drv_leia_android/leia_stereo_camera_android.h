@@ -129,6 +129,27 @@ void
 leia_stereo_camera_android_release_still(struct xrt_plugin_stereo_camera *cam);
 #endif
 
+/*
+ * Spec v9 (runtime XR_DXR_stereo_camera §5.10, §9c): GPU frames, only when the
+ * runtime headers announce them. docs/android-stereo-camera.md, "GPU frames".
+ */
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES
+xrt_result_t
+leia_stereo_camera_android_get_gpu_caps(struct xrt_plugin_instance *inst,
+                                        uint32_t index,
+                                        struct xrt_plugin_stereo_camera_gpu_caps *out);
+
+xrt_result_t
+leia_stereo_camera_android_set_delivery(struct xrt_plugin_stereo_camera *cam, uint32_t delivery, uint32_t flags);
+
+xrt_result_t
+leia_stereo_camera_android_take_gpu_frame(struct xrt_plugin_stereo_camera *cam,
+                                          struct xrt_plugin_stereo_camera_gpu_frame *out);
+
+void
+leia_stereo_camera_android_release_gpu_frame(struct xrt_plugin_stereo_camera *cam, uint64_t token);
+#endif
+
 /*!
  * The physical id of the FRONT pair's factory "main" lens (the one carrying
  * the factory stereo block), scanning once if needed. It stands in for the

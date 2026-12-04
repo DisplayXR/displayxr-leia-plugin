@@ -399,6 +399,19 @@ target_include_directories(test_stereo_camera_android_modes PRIVATE ${CMAKE_CURR
 target_link_libraries(test_stereo_camera_android_modes PRIVATE m)
 add_test(NAME test_stereo_camera_android_modes COMMAND test_stereo_camera_android_modes)
 
+# --- Host unit test: Android stereo camera spec v9 GPU frames ---
+# max_frames_out budget, eye_rect + eye_rotation against the real CPU packer
+# for every turn, and the buffer-set / token ledger (when a retired set's
+# readers may be freed) (XR_DXR_stereo_camera v9 §5.10, §9c).
+add_executable(test_stereo_camera_android_gpu
+    ../drv_leia_android/tests/test_stereo_camera_android_gpu.c
+    ../drv_leia_android/leia_stereo_camera_android_gpu.c
+    ../drv_leia_android/leia_stereo_camera_android_modes.c
+    ../drv_leia_android/leia_stereo_camera_android_calib.c)
+target_include_directories(test_stereo_camera_android_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+target_link_libraries(test_stereo_camera_android_gpu PRIVATE m)
+add_test(NAME test_stereo_camera_android_gpu COMMAND test_stereo_camera_android_gpu)
+
 # --- Host unit test: Android stereo camera still RGBA -> NV12 (NEON = scalar) ---
 add_executable(test_stereo_camera_android_still
     ../drv_leia_android/tests/test_stereo_camera_android_still.c

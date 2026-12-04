@@ -904,6 +904,98 @@ and accepted gap.
   1920x1440 capture is refused (BUSY): it is a cut of a capture that is not
   running.
 
+## GPU frames (runtime `XR_DXR_stereo_camera` v9)
+
+Built only against runtime headers that define
+`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES` (the four v9 slots); an older
+runtime gets the v8 camera unchanged. Every camera opens in CPU delivery (the
+SBS NV12 frames above); only the runtime switches it, with
+`stereo_camera_set_delivery`. In GPU delivery a matched pair is not packed:
+both lens images stay alive and their `AHardwareBuffer`s go to the runtime by
+reference (`leia_stereo_camera_android.cpp`, the platform-neutral half in
+`leia_stereo_camera_android_gpu.{h,c}`, host-tested by
+`tests/test_stereo_camera_android_gpu.c`).
+
+**Which pair (stage 1).** The REAR pair only. The front pair is also the eye
+tracker's lens, and in GPU delivery its tracking feed would stop (the feed
+reads the left image's pixels on the CPU), so its caps offer nothing: no
+`GPU_PAIRS`, no `GPU_KEEPS_TRACKING`. Keeping tracking in GPU delivery is
+stage 4.
+
+**Buffers.** Each lens gets a GPU-delivery image reader of
+`debug.dxr.leia.scam_gpu_images` images (default 10), of one of two kinds
+(`debug.dxr.leia.scam_gpu_kind`):
+
+| kind | format + usage | caps / frame flag |
+|---|---|---|
+| `cpu_gpu` (default) | `YUV_420_888`, `GPU_SAMPLED_IMAGE \| CPU_READ_OFTEN` | `GPU_CPU_MAPPABLE` |
+| `gpu` | `PRIVATE`, `GPU_SAMPLED_IMAGE` | none (GPU-only) |
+
+The knob picks the kind only. It never switches a camera to GPU delivery, and
+`debug.dxr.leia.scam_gpu=0` only withholds the capability. All three are read
+once per process (caps and cameras must agree), so an A/B needs a restart of
+the process that loads the plug-in.
+
+**Budget (`max_frames_out`).** What the plug-in itself holds per lens, never
+counting a frame the runtime took: 2 images waiting for their partner, 1 just
+acquired, 1 in the published pair nobody fetched, 1 in the pair `wait_frame`
+handed out = 5. The runtime may hold the rest: `images - 5` (5 at the
+default; 0 = too few images, no GPU delivery offered). Should the runtime hold
+that many anyway, `take_gpu_frame` refuses the next one: the pair goes back to
+the source at once and counts as a drop (latest-wins). Capture callbacks never
+block.
+
+**A frame.** `wait_frame` returns format `GPU_PAIR` (no planes) with the
+width / height of the side-by-side frame CPU delivery would pack.
+`take_gpu_frame` fills, per eye: the buffer (owned by its image, valid until
+the frame is released), a buffer id (new for each buffer the first time a set
+lends it, stable for the set's life; the set keeps its own
+`AHardwareBuffer_acquire` reference so a pointer never names another buffer
+meanwhile), the buffer set, `eye_rect` + `eye_rotation`, and the image's
+acquire fence (`AImageReader_acquireNextImageAsync`; ownership to the runtime,
+-1 = complete). `eye_rect` is the crop CPU delivery reads, in lens-image
+pixels before the turn: the centred `crop_w x crop_h` with both offsets
+rounded down to even (chroma alignment), and `eye_rotation` the clockwise turn
+it applies, so cropping then turning reproduces the packed eye exactly (the
+host test compares both against the packer, luma and chroma, for 0/90/180/270
+and odd centring offsets). YCbCr model / range are 0 (unknown): the camera
+states no encoding for its YUV streams. A frame not taken goes back at
+`release_frame`.
+
+**Buffer sets.** Every session build is a new buffer set: a delivery change,
+`NEW_BUFFER_SET`, `set_mode` (in GPU delivery even a new crop of the running
+capture rebuilds), a lens-phase restart, the watchdog's re-open. Building
+stops the old repeating request and closes the old session before
+`set_delivery` / `set_mode` returns, so no capture targets a handed-out buffer
+again; what was in flight lands on readers that are no longer installed and is
+dropped. The swap gives back every image of the old readers the plug-in held.
+The old set is then RETIRED; its readers are freed only when the runtime gave
+back its last frame of it, on the camera thread (`AImageReader_delete` joins
+the reader's thread).
+
+**Lifetime invariant.** A set's readers are deleted only when the set is
+retired AND none of its frames is out. A frame stops being out in
+`release_gpu_frame`, which deletes its images under the same lock in the same
+critical section. So no image is deleted after its reader and no reader goes
+while the runtime holds one of its images, in any order of release, retire and
+close. `release_gpu_frame` runs on any thread and never waits for the camera.
+A release of an unknown token (never taken, or twice) is ignored and counted.
+A close with frames still out (the runtime promises it never happens) gives
+them back to the source after the device closed, then frees the sets.
+
+**Capture results and stills.** `get_capture_result` keeps working in GPU
+delivery (the frame `wait_frame` returned, taken or not, until
+`release_frame`), with per-eye times. Stills cut from stream pairs (the
+default capture's and the stream's own) are refused with `BUSY` in GPU
+delivery: they read the stream's pixels on the CPU. The rear pair's JPEG stills
+come from their own outputs and keep working.
+
+**Log.** One WARN per process with the configuration (`GPU frames (runtime
+spec v9) offered on the rear pair ...`), one per buffer set (`GPU delivery:
+buffer set N`), one per delivery change; the 10 s INFO stats add a `GPU frames:`
+line (taken, given back, held now of the budget, refused, unknown releases,
+sets opened / alive).
+
 ## Opening after a policy refusal
 
 `openCamera` returning **−10012** is `ACAMERA_ERROR_CAMERA_DISABLED`. From
@@ -1006,3 +1098,6 @@ above.
 | `debug.dxr.leia.scam_hal_af=1` | v8: use the HAL's AF (continuous, tap-to-focus) instead of AF off + one distance |
 | `debug.dxr.leia.scam_default_focus_d=<D>` | v8: the fixed focus distance with no focus control set (default 0.5 D) |
 | `debug.dxr.leia.scam_front_controls=1` | v8: metering point + exposure compensation on the front (tracking) pair |
+| `debug.dxr.leia.scam_gpu=0` | v9: offer no GPU frames (the caps advertise none); never forces GPU delivery |
+| `debug.dxr.leia.scam_gpu_kind=cpu_gpu\|gpu` | v9: GPU-delivery buffers: CPU-mappable YUV (default) or GPU-only PRIVATE |
+| `debug.dxr.leia.scam_gpu_images=<n>` | v9: images per lens reader in GPU delivery (default 10, at most 32); the runtime may hold n - 5 frames |

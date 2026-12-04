@@ -449,6 +449,18 @@ static struct xrt_plugin_iface g_leia_android_iface = {
      */
     .stereo_camera_get_calibration_generation = leia_stereo_camera_android_get_calibration_generation,
 #endif
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES
+    /*
+     * Stereo camera spec v9 (runtime XR_DXR_stereo_camera §5.10, §9c): GPU
+     * frames. Stage 1: the rear pair only (the front pair's caps offer none:
+     * its tracking feed would stop). A camera opens in CPU delivery; only the
+     * runtime switches it. All four or none (the runtime checks).
+     */
+    .stereo_camera_get_gpu_caps = leia_stereo_camera_android_get_gpu_caps,
+    .stereo_camera_set_delivery = leia_stereo_camera_android_set_delivery,
+    .stereo_camera_take_gpu_frame = leia_stereo_camera_android_take_gpu_frame,
+    .stereo_camera_release_gpu_frame = leia_stereo_camera_android_release_gpu_frame,
+#endif
 };
 
 
