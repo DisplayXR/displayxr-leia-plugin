@@ -76,6 +76,29 @@ Pad shows that mapping wrong, the fix is a code change in the runtime's
 atlas blit or a switch back to per-view-blit mode. The other two
 knobs cover the vast majority of "looks wrong" symptoms.
 
+## SDK log verbosity (`debug.dxr.leia.cnsdk_log`)
+
+The plug-in initialises the SDK's platform log level at **info**. It used to
+pass trace, and the device's shared head-tracking service follows the log
+level of the clients connected to it, so one DisplayXR app in front put that
+service at trace for everything on the device. At info the SDK still logs its
+one-off lines (library versions, the head-tracking service connection, the
+weave set-up and its changes) and every warning.
+
+To diagnose with the SDK's trace or debug output, set the property before the
+app (or the runtime service) starts — it is read when the core is created:
+
+```bash
+adb shell setprop debug.dxr.leia.cnsdk_log trace   # trace | debug | info (default)
+adb logcat | grep 'SDK platform log level'
+# → leia_cnsdk_create: SDK platform log level trace (debug.dxr.leia.cnsdk_log)
+```
+
+The SDK's own `debug.cnsdk.logLevel` property (numeric, `1` = trace,
+`2` = debug) raises the verbosity too, whatever the plug-in passes. Clear
+either property when done: the head-tracking service keeps the level it was
+given until the next client connects.
+
 ## 1. Face position axis convention [B15]
 
 **What's assumed:** in `src/drv_leia_android/leia_cnsdk.cpp::leia_cnsdk_get_primary_face`,
