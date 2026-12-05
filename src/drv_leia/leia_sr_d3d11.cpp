@@ -2140,6 +2140,25 @@ destroy_sdk_objects(leiasr_d3d11 *sr)
 }
 
 /*!
+ * destroy_sdk_objects() for the paths that run on a detached thread (the async
+ * create worker's CANCELLED exits, the async destroy reaper) or that return into
+ * the runtime's C code (the sync destroy). The SR SDK throws as routine control
+ * flow, and an exception escaping a std::thread body is std::terminate: the
+ * whole displayxr-service aborts (WER: 0xc0000409, fail-fast subcode 7). The
+ * reconnect worker already guards its teardown the same way. A throw here
+ * leaves whatever the SDK did not free; the caller still frees `sr`.
+ */
+static void
+destroy_sdk_objects_nothrow(leiasr_d3d11 *sr, const char *where)
+{
+	try {
+		destroy_sdk_objects(sr);
+	} catch (...) {
+		U_LOG_E("Leia D3D11 %s: SDK teardown threw — continuing (objects it did not free are leaked)", where);
+	}
+}
+
+/*!
  * #144: worker/reaper threads issue D3D11 calls concurrently with the
  * render thread on the SAME immediate context — v1 weaver construction does
  * one UpdateSubresource, and both arms' SDK destructors call Flush(). The
@@ -2217,7 +2236,7 @@ async_create_worker_body(leiasr_d3d11 *sr, double max_time, bool reconnect, uint
 			// weaver was READY, before a reconnect armed); `delete` on a
 			// joinable std::thread is std::terminate. No-op if none.
 			lens_worker_join(sr);
-			destroy_sdk_objects(sr);
+			destroy_sdk_objects_nothrow(sr, "async create (cancelled)");
 			delete sr;
 			return;
 		}
@@ -2333,7 +2352,7 @@ async_create_worker_body(leiasr_d3d11 *sr, double max_time, bool reconnect, uint
 			// a lens worker (possibly sitting in its 2D dwell); join it before
 			// the SDK objects go, and before `delete` meets a joinable thread.
 			lens_worker_join(sr);
-			destroy_sdk_objects(sr);
+			destroy_sdk_objects_nothrow(sr, "async create (cancelled after create)");
 			delete sr;
 			return;
 		}
@@ -2354,7 +2373,7 @@ async_create_worker_body(leiasr_d3d11 *sr, double max_time, bool reconnect, uint
 		for (int i = 0; i < 50; i++) {
 			if (sr->async_state.load(std::memory_order_acquire) == LEIASR_ASYNC_CANCELLED) {
 				lens_worker_join(sr); // #527: same as the loop-top exit
-				destroy_sdk_objects(sr);
+				destroy_sdk_objects_nothrow(sr, "async create (cancelled in retry wait)");
 				delete sr;
 				return;
 			}
@@ -2657,7 +2676,7 @@ leiasr_d3d11_destroy(struct leiasr_d3d11 **leiasr_ptr)
 	// worker cannot pick up more work).
 	lens_worker_join(sr);
 
-	destroy_sdk_objects(sr);
+	destroy_sdk_objects_nothrow(sr, "destroy");
 	delete sr;
 
 	U_LOG_I("Destroyed D3D11 SR weaver");
@@ -2687,13 +2706,20 @@ leiasr_d3d11_destroy_async(struct leiasr_d3d11 **leiasr_ptr)
 	// immediate context already has multithread protection on (create_async).
 	std::thread([sr]() {
 		leiasr_d3d11 *victim = sr;
-		// #215: same join as the sync destroy, but INSIDE the reaper — so the
-		// wait for an in-flight SR lens call never lands on the caller's
-		// (runtime render) thread.
-		lens_worker_join(victim);
-		destroy_sdk_objects(victim);
-		delete victim;
-		U_LOG_W("Leia D3D11 weaver destroyed (async reaper)");
+		// Nothing may escape a detached thread body (std::terminate aborts the
+		// service): the SDK teardown is guarded inside the helper, and this
+		// catch-all covers the join (std::system_error) as well.
+		try {
+			// #215: same join as the sync destroy, but INSIDE the reaper — so the
+			// wait for an in-flight SR lens call never lands on the caller's
+			// (runtime render) thread.
+			lens_worker_join(victim);
+			destroy_sdk_objects_nothrow(victim, "async reaper");
+			delete victim;
+			U_LOG_W("Leia D3D11 weaver destroyed (async reaper)");
+		} catch (...) {
+			U_LOG_E("Leia D3D11 async reaper: teardown threw — weaver struct leaked");
+		}
 	}).detach();
 }
 
