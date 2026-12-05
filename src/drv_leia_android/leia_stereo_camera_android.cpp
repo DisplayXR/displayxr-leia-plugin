@@ -6525,6 +6525,13 @@ build_sep_session_locked(xrt_plugin_stereo_camera *c,
 		fps[0] = fps[1] = c->fast_fps;
 	}
 	c->sess_fps = fps[1];
+	{
+		// Each lens's period starts at the requested rate's, so a lost first
+		// image cannot pass for a period (and widen the pairing to a frame).
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		c->sep_period[0] = c->sep_period[1] = 1000000000LL / std::max(1, fps[1]);
+		c->frame_period_ns = c->sep_period[0];
+	}
 	if (ok) {
 		read_defaults(c->req, &c->tmpl);
 		ACaptureRequest_setEntry_i32(c->req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
