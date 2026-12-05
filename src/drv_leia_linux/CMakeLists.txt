@@ -516,6 +516,23 @@ endforeach()
 target_compile_definitions(test_stereo_camera_android_follow_decide_once PRIVATE TEST_DECIDE_ONCE)
 add_test(NAME test_stereo_camera_android_follow COMMAND test_stereo_camera_android_follow)
 
+# --- Host unit test: the front pair on two separate capture sessions ---
+# Route and fallback decisions, the pairing of two free-running streams (two
+# independent clocks), the exposure follower's update rule. The _nearest
+# variant pairs without the follower and must fail.
+foreach(_variant separate separate_nearest)
+    add_executable(test_scam_${_variant}
+        ../drv_leia_android/tests/test_scam_separate.c
+        ../drv_leia_android/leia_scam_separate.c
+        ../drv_leia_android/leia_stereo_camera_android_relock.c
+        ../drv_leia_android/leia_stereo_camera_android_modes.c
+        ../drv_leia_android/leia_stereo_camera_android_calib.c)
+    target_include_directories(test_scam_${_variant} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+    target_link_libraries(test_scam_${_variant} PRIVATE m)
+endforeach()
+target_compile_definitions(test_scam_separate_nearest PRIVATE TEST_NEAREST_ONLY)
+add_test(NAME test_scam_separate COMMAND test_scam_separate)
+
 # --- Host unit tests: Android stereo camera phase 2, the capture-gap estimate ---
 # The gyroscope ring, the band shift, the estimator (synthetic sessions + the
 # recorded fixtures under tests/fixtures), and the pairing / frame-motion /

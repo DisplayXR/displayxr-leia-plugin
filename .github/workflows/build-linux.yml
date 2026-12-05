@@ -275,6 +275,19 @@ jobs:
           fi
           tail -n 1 decide_once.log
 
+      - name: Unit test — Android stereo camera, the front pair on two separate sessions (route, pairing, exposure follower)
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: |
+          ./build/src/drv_leia_linux/test_scam_separate
+          # Pairing each image with its nearest partner, without the follower,
+          # must fail: the tests pin the follower's hysteresis.
+          if ./build/src/drv_leia_linux/test_scam_separate_nearest > sep_nearest.log 2>&1; then
+            cat sep_nearest.log
+            echo "::error::the separate-session pairing tests pass without the follower: they no longer pin it"
+            exit 1
+          fi
+          tail -n 1 sep_nearest.log
+
       - name: Unit test — Android stereo camera phase 2, the capture-gap estimate (gyro, band shift, estimator, pairing)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: |
