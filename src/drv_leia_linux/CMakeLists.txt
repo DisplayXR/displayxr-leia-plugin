@@ -486,6 +486,15 @@ add_executable(test_camera_access_gate
 target_include_directories(test_camera_access_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_camera_access_gate COMMAND test_camera_access_gate)
 
+# --- Host unit test: Android stereo camera, the lens phase re-lock ---
+# The pairing shift follows the lenses' gap after the lock decided (a slewing
+# gap), with hysteresis: margin, dwell, hold-off; reset per session.
+add_executable(test_stereo_camera_android_relock
+    ../drv_leia_android/tests/test_stereo_camera_android_relock.c
+    ../drv_leia_android/leia_stereo_camera_android_relock.c)
+target_include_directories(test_stereo_camera_android_relock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_stereo_camera_android_relock COMMAND test_stereo_camera_android_relock)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness

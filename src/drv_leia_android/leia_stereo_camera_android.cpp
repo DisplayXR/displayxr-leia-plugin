@@ -79,6 +79,7 @@
 #include "leia_stereo_camera_android_modes.h"
 #include "leia_stereo_camera_android_pack.h"
 #include "leia_stereo_camera_android_rec.h"
+#include "leia_stereo_camera_android_relock.h"
 #include "leia_stereo_camera_android_still.h"
 #include "leia_stereo_camera_android_user_calib.h"
 #include "leia_display_config_android.h"
@@ -2907,6 +2908,20 @@ struct xrt_plugin_stereo_camera
 	bool phase_device_level{false}; //!< restart = re-open the device (else only the capture session)
 	int64_t phase_t0{0};
 	std::atomic<int> phase_shift{0};          //!< right eye taken this many frames after the left
+	/*!
+	 * Re-lock after the lock decided (leia_scam_relock_*, res_mu): the gap is
+	 * followed on every stream request and the shift re-picked when it moved
+	 * past half a period. debug.dxr.leia.scam_phase_relock=0 = decide once.
+	 */
+	bool phase_relock{true};
+	leia_scam_relock relock{};
+	leia_scam_relock_log relock_log{}; //!< WARN rate limit of shift changes, per open
+	// The pairing's side of a shift change (pair_mu): the shift and the two
+	// eyes' image stamps of the last published pair. A pair under a new shift
+	// is published only when both stamps are past those (else dropped, counted).
+	int pair_shift_last{0};
+	int64_t pair_last_ts[2]{};
+	uint64_t relock_pair_drops{0};
 	std::atomic<bool> phase_hold{false};      //!< hold pairs back (WAITING) while locking a start
 	/*!
 	 * Early preview (debug.dxr.leia.scam_early_preview, default on): a start
@@ -3706,7 +3721,20 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 			AImage *l = eye == 0 ? img : it->img;
 			AImage *r = eye == 0 ? it->img : img;
 			const int64_t lt = eye == 0 ? ts : pts, rt = eye == 0 ? pts : ts;
-			if (gpu) {
+			// The first pair under a new shift (the lock's decision or a
+			// re-lock) goes out only when both its eyes are newer than the
+			// last pair's: a consumer never sees an eye repeat or go back.
+			// The per-side cut below already makes that so; this keeps it so.
+			const bool in_order =
+			    shift == c->pair_shift_last || (lt > c->pair_last_ts[0] && rt > c->pair_last_ts[1]);
+			if (!in_order) {
+				c->relock_pair_drops++;
+				const int pf = it->fence;
+				AImage *pi = it->img;
+				other.erase(it);
+				drop_image(pi, pf);
+				drop_image(img, fence);
+			} else if (gpu) {
 				// Both images go out with the pair: the partner leaves its queue here.
 				const int pf = it->fence;
 				other.erase(it);
@@ -3714,6 +3742,11 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 			} else {
 				pack_pair_locked(c, l, r, lt, rt);
 				AImage_delete(img);
+			}
+			if (in_order) {
+				c->pair_shift_last = shift;
+				c->pair_last_ts[0] = lt;
+				c->pair_last_ts[1] = rt;
 			}
 			// Drop the partner and everything older on its own side (each side
 			// against its own image of the pair: with a shift they differ); an
@@ -4569,15 +4602,61 @@ read_hal_result(const ACameraMetadata *m, leia_scam_hal_result *r, int64_t *ts)
  * lenses' stamps are ever different (leia_scam_eye_times_tracker).
  */
 /*!
+ * Under res_mu, HAL thread: one stream request's result into the re-lock
+ * (leia_scam_relock_*) of a decided lock. The gap of a session can move after
+ * the lock measured it (a slew of a fraction of a millisecond per second, seen
+ * for tens of seconds on a front pair): when it moved past half a period the
+ * shift follows it. A change goes to the pairing through phase_shift, like the
+ * lock's own decision, with one WARN (rate-limited per open).
+ */
+void
+phase_relock_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
+{
+	leia_scam_phase_lock &l = c->phase;
+	if (!c->phase_relock || !c->phase_enabled || !l.cfg.repair ||
+	    (l.state != LEIA_SCAM_PHASE_LOCKED && l.state != LEIA_SCAM_PHASE_ACCEPTED)) {
+		return;
+	}
+	if (!rec.have_left || !rec.have_right || !rec.left.have_timestamp || !rec.right.have_timestamp) {
+		return;
+	}
+	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
+	int old = l.shift;
+	if (!leia_scam_relock_feed(&c->relock, rec.left.timestamp, rec.right.timestamp - rec.left.timestamp, period,
+	                           &old)) {
+		return;
+	}
+	const leia_scam_relock &r = c->relock;
+	const int64_t old_residual = r.gap_ns + (int64_t)old * period;
+	l.shift = r.shift;
+	l.residual_ns = r.residual_ns;
+	const int64_t judged = l.cfg.judge_raw_gap ? r.gap_ns : r.residual_ns;
+	const int64_t judged_abs = judged < 0 ? -judged : judged;
+	l.state = judged_abs <= l.cfg.threshold_ns ? LEIA_SCAM_PHASE_LOCKED : LEIA_SCAM_PHASE_ACCEPTED;
+	c->phase_shift.store(r.shift);
+	uint32_t unlogged = 0;
+	if (leia_scam_relock_log_due(&c->relock_log, clock_ns(CLOCK_MONOTONIC), &unlogged)) {
+		SCAM_LOG_W("leia stereo camera (android): lens phase RE-PAIRED: R-L gap now %.3f ms (median of %u "
+		           "requests, %.0f s into the session), right eye %+d -> %+d frame, residual %.3f -> %.3f ms "
+		           "(period %.3f ms; %u change(s) this session, %u earlier one(s) not logged)",
+		           (double)r.gap_ns / 1e6, r.n, (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e9, old,
+		           r.shift, (double)old_residual / 1e6, (double)r.residual_ns / 1e6, (double)period / 1e6,
+		           r.switches, unlogged);
+	}
+}
+
+/*!
  * Under res_mu, HAL thread: one stream request's result into the lens-phase
  * lock (leia_scam_phase_*). On a decision: the pairing shift takes effect,
  * frames are released (or a restart is due), and one WARN says what happened.
+ * Once decided, the re-lock follows the gap (phase_relock_locked).
  */
 void
 phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 {
 	const leia_scam_phase_action before = c->phase.state;
 	if (before != LEIA_SCAM_PHASE_MEASURING) {
+		phase_relock_locked(c, rec);
 		return;
 	}
 	c->phase_results++;
@@ -4621,6 +4700,7 @@ phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 		break;
 	}
 	c->phase_shift.store(after == LEIA_SCAM_PHASE_REOPEN ? 0 : l.shift);
+	leia_scam_relock_reset(&c->relock, after == LEIA_SCAM_PHASE_REOPEN ? 0 : l.shift);
 	if (after != LEIA_SCAM_PHASE_REOPEN) {
 		c->phase_hold.store(false);
 		c->phase_settling.store(false);
@@ -6016,6 +6096,10 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 	c->phase_results = 0;
 	c->phase_pairs_held.store(0);
 	c->phase_shift.store(0);
+	leia_scam_relock_reset(&c->relock, 0); // a new session, a new phase: follow it once its lock decided
+	if (kind == phase_start::START) {
+		c->relock_log = leia_scam_relock_log{};
+	}
 	c->phase_reopen_due.store(false);
 	if (!c->phase_enabled) {
 		c->phase.state = LEIA_SCAM_PHASE_LOCKED;
@@ -6264,7 +6348,7 @@ void
 report_pairing(xrt_plugin_stereo_camera *c)
 {
 	std::string img, phys, ivp_l, ivp_r;
-	uint64_t rej, un_l, un_r;
+	uint64_t rej, un_l, un_r, relock_drops;
 	int64_t tol, period;
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
@@ -6286,11 +6370,14 @@ report_pairing(xrt_plugin_stereo_camera *c)
 		un_r = c->unpaired[1];
 		tol = leia_scam_pair_tolerance_ns(c->pair_tol_cfg_ns, c->frame_period_ns);
 		period = c->frame_period_ns;
+		relock_drops = c->relock_pair_drops;
 		leia_scam_skew_reset(&c->img_dt);
 		c->rejected = c->unpaired[0] = c->unpaired[1] = 0;
+		c->relock_pair_drops = 0;
 	}
 	bool indep;
 	char phase[160];
+	char relock[200];
 	{
 		std::lock_guard<std::mutex> lk(c->res_mu);
 		const leia_scam_phase_lock &l = c->phase;
@@ -6302,6 +6389,18 @@ report_pairing(xrt_plugin_stereo_camera *c)
 		         : l.state == LEIA_SCAM_PHASE_UNKNOWN   ? "unknown (no per-lens stamps)"
 		                                                : "restarting",
 		         l.shift, (double)l.residual_ns / 1e6, (double)l.gap_ns / 1e6, l.reopens);
+		const leia_scam_relock &r = c->relock;
+		if (!c->phase_relock) {
+			snprintf(relock, sizeof(relock), "re-lock off (decided once)");
+		} else if (r.n == 0) {
+			snprintf(relock, sizeof(relock), "re-lock idle");
+		} else {
+			snprintf(relock, sizeof(relock),
+			         "re-lock: gap now %.3f ms, right eye %+d frame, residual now %.3f ms, %u change(s) "
+			         "this session, %llu pair(s) dropped at a change",
+			         (double)r.gap_ns / 1e6, r.shift, (double)r.residual_ns / 1e6, r.switches,
+			         (unsigned long long)relock_drops);
+		}
 		phys = skew_str(c->phys_dt);
 		ivp_l = skew_str(c->img_vs_phys[0]);
 		ivp_r = skew_str(c->img_vs_phys[1]);
@@ -6312,10 +6411,10 @@ report_pairing(xrt_plugin_stereo_camera *c)
 	}
 	SCAM_LOG_W("leia stereo camera (android): pairing (10 s): R-L image stamp min/med/max %s; R-L physical result "
 	           "stamp %s; image-physical L %s, R %s; tolerance %.2f ms (period %.3f ms); %llu rejected over "
-	           "tolerance; dropped unpaired L %llu R %llu; per-eye times %s; %s",
+	           "tolerance; dropped unpaired L %llu R %llu; per-eye times %s; %s; %s",
 	           img.c_str(), phys.c_str(), ivp_l.c_str(), ivp_r.c_str(), (double)tol / 1e6, (double)period / 1e6,
 	           (unsigned long long)rej, (unsigned long long)un_l, (unsigned long long)un_r,
-	           indep ? "REPORTED (independent stamps)" : "withheld (stamps not independent)", phase);
+	           indep ? "REPORTED (independent stamps)" : "withheld (stamps not independent)", phase, relock);
 }
 
 //! Before a still: the medians the still is compared against.
@@ -7329,6 +7428,7 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 		                        "device";
 #ifdef LEIA_SCAM_V8
 		c->phase_enabled = prop_bool("debug.dxr.leia.scam_phase", true);
+		c->phase_relock = prop_bool("debug.dxr.leia.scam_phase_relock", true);
 		c->early_preview = prop_bool("debug.dxr.leia.scam_early_preview", true);
 		{
 			const std::string r = prop_str("debug.dxr.leia.scam_still_rephase", "repair");

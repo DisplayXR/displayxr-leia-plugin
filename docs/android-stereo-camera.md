@@ -807,6 +807,38 @@ without a restart, ~1.6–1.7 s with one, 3.3 s with three.
 4. **Judged on**: the rear pair, whose JPEG stills take both eyes from one
    request (no re-pairing possible for them), is judged on the raw gap G; a
    pair without same-request stills (the front) on the re-paired residual.
+5. **Re-lock** (`leia_scam_relock_*`, both pairs, default on;
+   `debug.dxr.leia.scam_phase_relock=0` restores deciding once). The gap is
+   not always fixed for a session: on one front pair it started near −25 ms
+   in about half the opens and then slewed toward 0 at about 0.3 ms/s for tens
+   of seconds, and stayed there, while the shift chosen at the start stayed
+   +1, so the published pairs ended up a whole frame apart (depth that moves
+   with the direction of a turn of the device). Another session drifted the
+   other way from 0. After the lock decided, every stream request's gap goes
+   on: the median of the last 15 is the gap now, and the shift moves to the
+   one of −1, 0, +1 with the smallest residual, under hysteresis:
+   - **margin**: the other shift must be better by at least max(P/8, 1 ms),
+     i.e. the gap must be P/16 past half a period (2.1 ms at 30 fps, 1.0 ms
+     at 60, 0.7 ms at 90), far above the stamps' own scatter;
+   - **dwell**: better by that margin for 1 s of sensor time without a break
+     (at the slew seen, about 0.3 ms of extra residual before a due switch);
+   - **hold-off**: no second switch within 5 s of one (a slewing gap needs one
+     per half period of slew, about a minute at 30 fps).
+   A change re-pairs only: no restart, nothing held. The pairing takes the
+   new shift from the next image on; the first pair under it is published
+   only when both its eyes are newer than the last pair's, so a consumer never
+   sees an eye repeat or go back (at most one pair is dropped at a change).
+   Each eye's capture result keeps coming from its own request, so the per-eye
+   capture times, where they are reported (same rules as before), stay each
+   lens's own start of exposure and their difference is the residual after
+   the change. The frame's own time is still its left image's stamp. One WARN per change (`lens phase
+   RE-PAIRED: ... right eye +1 -> +0 frame, residual a -> b ms`), the first
+   4 per open, then at most one a minute (it counts the ones it stood for);
+   the 10 s pairing WARN ends with `re-lock: gap now ..., residual now ...,
+   n change(s) this session`. A new session (restart, mode reconfigure, a
+   still's re-phase, re-open) starts the re-lock over once its own lock
+   decided. The re-lock needs both lenses' physical stamps; a HAL without
+   them (lock UNKNOWN) and `scam_phase_repair=0` leave the shift alone.
 
 **Early preview** (default; `debug.dxr.leia.scam_early_preview=0` restores
 the wait). A start publishes its pairs as they arrive, while the lock still
@@ -861,7 +893,7 @@ hands tracking back. `debug.dxr.leia.scam_phase_restart_front=1` enables it.
 
 The accepted gap reaches the runtime as the per-eye capture times (once the
 stamps proved independent); the 10 s WARN ends with the lock's state, shift
-and accepted gap.
+and accepted gap, then the re-lock's gap and residual now.
 
 ### Stills
 
@@ -1092,7 +1124,8 @@ above.
 | `debug.dxr.leia.scam_still_rephase=repair\|restart\|off` | after a still moved the stream's lens phase: measure it again and re-pair without holding a frame (default), also restart to re-roll a gap over the threshold (frames held), or only log |
 | `debug.dxr.leia.scam_phase_restarts=<n>` | restarts at most (default 4) |
 | `debug.dxr.leia.scam_phase_restart=session\|device` | restart level (default device on the rear pair, session on the front) |
-| `debug.dxr.leia.scam_phase_repair=0` | no nearest-frame re-pairing |
+| `debug.dxr.leia.scam_phase_repair=0` | no nearest-frame re-pairing (and no re-lock) |
+| `debug.dxr.leia.scam_phase_relock=0` | decide the shift once per session, as the lock did before the re-lock (default 1: the shift follows the gap; see *Lens phase*, step 5) |
 | `debug.dxr.leia.scam_phase_restart_rear=0` / `_front=1` | restarts on the rear (default on) / front (default off) pair |
 | `debug.cnsdk.record=<path>` + `debug.cnsdk.cam.stats=1` (CNSDK's own recorder properties) | while both are set when the front pair opens, every tracking frame fed to the in-app tracker is recorded in CNSDK's camera-trace formats beside the trace CNSDK writes in the same process: `<take>.cam.csv` (rows F, A, E, X and the `H,cam.*` headers) and `<take>.cam.csv.img` (160x120 block-mean thumbnails), `<take>` being the record path with `%P` = the runtime package and without `.csv`. This is the camera half the mirror latency rig (CNSDK `tools/camstat/mirror_latency.py`) needs for a take on the front pair, where CNSDK does not own the camera. `debug.cnsdk.cam.exposure_us` / `.iso` then set a manual exposure on the stereo stream (white balance pinned to daylight), as they do on CNSDK's camera. Clearing `debug.cnsdk.record` ends the recording. `mirror_app.sh` does not pull these two files: pull them from the runtime package's files dir before its clean-up (`NOCLEAN=1`) and run `mirror_app.sh - analyse <session>` |
 | `debug.dxr.leia.scam_front_fps=auto\|30\|60\|<n>` | the front pair's capture rate. `auto` (default) = 60 when both lenses list the capture size at 60 fps in the HAL's custom high-frame-rate table (the tablet: 1280x960 and 1280x720), else 30. At 60 the sensors run their binned mode: a frame reaches the plug-in ~40 ms after its stamp instead of 90-130 ms, exposure is at most 16.4 ms and the readout 7.8 ms (33.1 ms / 31.2 ms at 30), and the fed tracker gets 60 samples a second. The rate falls back to 30 only on evidence against the rate itself, for that open of the stream, and the log names the reason: the camera rejects the session configuration or the repeating request at the fast rate as such, or two sessions in a row at it deliver no image (one does not: the reopen asks for the fast rate again). A refused open ("disabled by policy"), a disconnected device (an eviction) and a loss after images flowed never change the rate; every camera open (flip, resume) starts at the fast rate. Whenever the pair runs at 30 while the HAL lists 60, one WARN says so: `FRONT PAIR AT 30 FPS WHILE THE HAL LISTS 60: <reason>` |
