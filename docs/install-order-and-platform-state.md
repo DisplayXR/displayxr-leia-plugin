@@ -165,7 +165,7 @@ but should be updated (displayxr-runtime#2765). `get_platform_state` sets
   (`LEIA_SR_RECOMMENDED_VERSION`), and
 - a Leia panel is attached (EDID table match).
 
-It also fills `installed_version`, `required_version` (`1.39.0`),
+It then also fills `required_version` (`1.39.0`),
 `action_label` ("Update the LeiaSR Runtime") and `action_url`
 (`https://github.com/LeiaInc/LeiaSR-Runtime/releases/latest`), each only
 when the runtime's `struct_size` covers it. The plug-in mirrors the field
@@ -175,6 +175,11 @@ the installer's `MIN_RUNTIME_VERSION` floor just for an advisory notice. An
 older runtime passes a smaller `struct_size`, so it receives none of the new
 fields and ignores the unknown flag bit. The runtime shows them in
 `displayxr-cli`, the tray and the Dashboard.
+
+`installed_version` is filled whenever the installed LeiaSR runtime version
+is known, with or without a recommended update or an attached panel, so the
+status snapshot and the support report always show it (same `struct_size`
+rule).
 
 The notice is advisory. Nothing else changes: the plug-in keeps weaving on
 every runtime from 1.34.8 on, and the runtime never gates on the flag.

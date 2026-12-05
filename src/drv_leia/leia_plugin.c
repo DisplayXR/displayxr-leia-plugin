@@ -1019,6 +1019,9 @@ copy_field(char *dst, size_t cap, const char *src)
 }
 
 /*
+ * The installed LeiaSR runtime version is reported whenever it is known, so
+ * the status snapshot and the support report always show it.
+ *
  * "Update recommended" when the installed LeiaSR runtime is older than
  * LEIA_SR_RECOMMENDED_VERSION AND a Leia panel is attached (EDID match).
  * Advisory only: the plug-in keeps weaving on every runtime from 1.34.8 on,
@@ -1030,20 +1033,23 @@ leia_plugin_fill_remedy(struct xrt_plugin_platform_status *out_status, enum leia
 	if (st == LEIA_PLATFORM_ABSENT) {
 		return; // nothing installed: the hint already says "Install the LeiaSR Runtime"
 	}
+	char installed[64];
+	if (!leia_sr_installed_version(installed, sizeof(installed))) {
+		return; // version unknown: nothing to report or compare
+	}
+	struct leia_platform_status_remedy *r = (struct leia_platform_status_remedy *)out_status;
+	if (LEIA_REMEDY_HAS(out_status, installed_version)) {
+		copy_field(r->installed_version, sizeof(r->installed_version), installed);
+	}
 	struct leia_display_probe_result edid;
 	memset(&edid, 0, sizeof(edid));
 	if (!leia_edid_get_cached_result(&edid) || !edid.hw_found) {
 		return; // no Leia panel: nothing to recommend on this machine
 	}
-	char installed[64];
-	if (!leia_sr_installed_version(installed, sizeof(installed)) || !leia_sr_update_recommended(installed)) {
+	if (!leia_sr_update_recommended(installed)) {
 		return;
 	}
 	out_status->flags |= LEIA_REMEDY_FLAG_UPDATE_RECOMMENDED;
-	struct leia_platform_status_remedy *r = (struct leia_platform_status_remedy *)out_status;
-	if (LEIA_REMEDY_HAS(out_status, installed_version)) {
-		copy_field(r->installed_version, sizeof(r->installed_version), installed);
-	}
 	if (LEIA_REMEDY_HAS(out_status, required_version)) {
 		copy_field(r->required_version, sizeof(r->required_version), LEIA_SR_RECOMMENDED_VERSION);
 	}
