@@ -258,6 +258,23 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_camera_access_gate
 
+      - name: Unit test — Android stereo camera, the lens phase re-lock
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ./build/src/drv_leia_linux/test_stereo_camera_android_relock
+
+      - name: Unit test — Android stereo camera, the session's pairing decision (lock + re-lock + copied stamps)
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: |
+          ./build/src/drv_leia_linux/test_stereo_camera_android_follow
+          # The same profiles under the old decide-once behaviour must fail:
+          # the tests pin the following, not only the start.
+          if ./build/src/drv_leia_linux/test_stereo_camera_android_follow_decide_once > decide_once.log 2>&1; then
+            cat decide_once.log
+            echo "::error::the pairing tests pass under decide-once: they no longer pin the following"
+            exit 1
+          fi
+          tail -n 1 decide_once.log
+
       - name: Unit test — EDID panel list + per-monitor claims (multi-screen M0)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_display_claims_linux

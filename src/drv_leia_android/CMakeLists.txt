@@ -118,6 +118,11 @@ set(DRV_LEIA_ANDROID_SOURCES
     # (tests/test_stereo_camera_android_user_calib.c, Linux CI).
     leia_stereo_camera_android_user_calib.c
     leia_stereo_camera_android_user_calib.h
+    # The lens phase re-lock: the pairing shift follows the lenses' gap after
+    # the lock decided. Pure C, host-tested
+    # (tests/test_stereo_camera_android_relock.c, Linux CI).
+    leia_stereo_camera_android_relock.c
+    leia_stereo_camera_android_relock.h
     # Rate accounting for the in-app tracking feed (10 s WARN). Pure C,
     # host-tested (tests/test_tracking_feed_stats.c, Linux CI).
     leia_tracking_feed_stats.c
