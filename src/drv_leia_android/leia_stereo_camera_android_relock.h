@@ -91,7 +91,7 @@ struct leia_scam_relock
 	int64_t gap_ns;                     //!< the gap now (window median; 0 until the first sample)
 	int64_t residual_ns;                //!< gap_ns + shift x period, at the last sample
 	int64_t period_ns;                  //!< the period at the last sample
-	int max_shift;                      //!< |shift| bound (0 = LEIA_SCAM_RELOCK_MAX_SHIFT); kept across resets
+	int max_shift;                      //!< |shift| bound (0 = LEIA_SCAM_RELOCK_MAX_SHIFT)
 	//! The gap now needs more than max_shift frames: the shift stays at the bound (the pair is not consistent).
 	bool saturated;
 	uint32_t saturations;               //!< times it became saturated this session
@@ -100,10 +100,15 @@ struct leia_scam_relock
 /*!
  * The lock decided @p shift for a session (or a session was rebuilt and its
  * lock decided again): forget everything, follow the gap from @p shift
- * (clamped to the bound). The bound itself is kept.
+ * (clamped to phase 1's bound, LEIA_SCAM_RELOCK_MAX_SHIFT). Reads nothing of
+ * @p r: it may be uninitialised.
  */
 void
 leia_scam_relock_reset(struct leia_scam_relock *r, int shift);
+
+//! The same with the bound @p max_shift (as leia_scam_relock_set_max; 0 = phase 1's).
+void
+leia_scam_relock_reset_within(struct leia_scam_relock *r, int shift, int max_shift);
 
 //! The |shift| bound: 1 .. LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT (0 = LEIA_SCAM_RELOCK_MAX_SHIFT).
 void

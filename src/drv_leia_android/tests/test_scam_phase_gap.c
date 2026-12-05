@@ -340,9 +340,12 @@ test_relock_bound(void)
 	CHECK(leia_scam_relock_best_shift(-MS(80.0), P, 0) == 1); // phase 1's range
 	struct leia_scam_relock r;
 	memset(&r, 0, sizeof(r));
-	leia_scam_relock_set_max(&r, 3);
-	leia_scam_relock_reset(&r, 5);
+	leia_scam_relock_reset_within(&r, 5, 3);
 	CHECK(r.shift == 3 && leia_scam_relock_max(&r) == 3);
+	// A plain reset reads nothing of the struct (callers pass it uninitialised): phase 1's bound.
+	memset(&r, 0x5a, sizeof(r));
+	leia_scam_relock_reset(&r, 5);
+	CHECK(r.shift == 1 && leia_scam_relock_max(&r) == 1);
 	leia_scam_relock_set_max(&r, 99);
 	CHECK(leia_scam_relock_max(&r) == LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT);
 	leia_scam_relock_set_max(&r, 0);

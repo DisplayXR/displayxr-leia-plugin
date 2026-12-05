@@ -25,9 +25,14 @@ leia_scam_relock_set_max(struct leia_scam_relock *r, int max_shift)
 void
 leia_scam_relock_reset(struct leia_scam_relock *r, int shift)
 {
-	const int keep = r->max_shift;
+	leia_scam_relock_reset_within(r, shift, 0);
+}
+
+void
+leia_scam_relock_reset_within(struct leia_scam_relock *r, int shift, int max_shift)
+{
 	memset(r, 0, sizeof(*r));
-	r->max_shift = keep;
+	leia_scam_relock_set_max(r, max_shift);
 	const int m = leia_scam_relock_max(r);
 	if (shift > m) {
 		shift = m;
@@ -175,8 +180,7 @@ leia_scam_follow_init(struct leia_scam_follow *f, const struct leia_scam_follow_
 {
 	memset(f, 0, sizeof(*f));
 	f->cfg = *cfg;
-	leia_scam_relock_set_max(&f->relock, f->cfg.max_shift);
-	leia_scam_relock_reset(&f->relock, 0);
+	leia_scam_relock_reset_within(&f->relock, 0, f->cfg.max_shift);
 }
 
 void
@@ -307,7 +311,7 @@ follow_feed(struct leia_scam_follow *f,
 		} else {
 			f->kind = LEIA_SCAM_STAMPS_REAL;
 		}
-		leia_scam_relock_reset(&f->relock, a == LEIA_SCAM_PHASE_REOPEN ? 0 : l->shift);
+		leia_scam_relock_reset_within(&f->relock, a == LEIA_SCAM_PHASE_REOPEN ? 0 : l->shift, f->cfg.max_shift);
 		return out;
 	}
 
@@ -330,7 +334,7 @@ follow_feed(struct leia_scam_follow *f,
 				// The estimate takes the stamps' place: keep following from the shift in force.
 				f->estimating = true;
 				f->est_follows++;
-				leia_scam_relock_reset(&f->relock, l->shift);
+				leia_scam_relock_reset_within(&f->relock, l->shift, f->cfg.max_shift);
 				return out | LEIA_SCAM_FOLLOW_EST_FOLLOW;
 			}
 			// No estimate: release to the request's pairing.
@@ -339,7 +343,7 @@ follow_feed(struct leia_scam_follow *f,
 				out |= LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
 			}
 			decide_copy(l);
-			leia_scam_relock_reset(&f->relock, 0);
+			leia_scam_relock_reset_within(&f->relock, 0, f->cfg.max_shift);
 			return out;
 		}
 		if (f->kind != LEIA_SCAM_STAMPS_COPY) {
@@ -358,13 +362,13 @@ follow_feed(struct leia_scam_follow *f,
 				out |= LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
 			}
 			decide_copy(l);
-			leia_scam_relock_reset(&f->relock, 0);
+			leia_scam_relock_reset_within(&f->relock, 0, f->cfg.max_shift);
 			return out;
 		}
 		if (!f->estimating) {
 			f->estimating = true;
 			f->est_follows++;
-			leia_scam_relock_reset(&f->relock, l->shift);
+			leia_scam_relock_reset_within(&f->relock, l->shift, f->cfg.max_shift);
 			out |= LEIA_SCAM_FOLLOW_EST_FOLLOW;
 		}
 		f->est_samples++;
@@ -383,7 +387,7 @@ follow_feed(struct leia_scam_follow *f,
 		f->kind = LEIA_SCAM_STAMPS_REAL;
 		f->to_real++;
 		f->estimating = false;
-		leia_scam_relock_reset(&f->relock, l->shift);
+		leia_scam_relock_reset_within(&f->relock, l->shift, f->cfg.max_shift);
 		out |= LEIA_SCAM_FOLLOW_TO_REAL;
 	} else if (f->kind == LEIA_SCAM_STAMPS_PENDING) {
 		f->kind = LEIA_SCAM_STAMPS_REAL;
