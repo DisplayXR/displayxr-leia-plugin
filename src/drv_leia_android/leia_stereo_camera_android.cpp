@@ -74,6 +74,9 @@
 #endif
 
 #include "leia_camera_access_gate.h"
+#include "leia_gyro_android.h"
+#include "leia_scam_frame_motion.h"
+#include "leia_scam_gap_engine.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_gpu.h"
 #include "leia_stereo_camera_android_modes.h"
@@ -2700,6 +2703,11 @@ struct sbs_buf
 	int64_t eye_ts_boot[2]{}; //!< each eye's own IMAGE stamp (BOOTTIME)
 	//! Published before the lens-phase lock decided (early preview): not known to be in phase.
 	bool unlocked{false};
+	//! Frame motion (stereo_camera_get_frame_motion): the pairing of this pair.
+	int shift{0};           //!< right eye's request = left's + shift
+	int64_t period_ns{0};
+	bool stamps_shared{false}; //!< one image stamp per request (the eyes' stamps are requests, not exposures)
+	bool saturated{false};  //!< the pairing was at its bound and the gap needed more
 };
 
 struct pending_img
@@ -2708,6 +2716,9 @@ struct pending_img
 	int64_t ts{0};
 	//! GPU delivery: the image's acquire fence (AImageReader_acquireNextImageAsync), ours; -1 = none.
 	int fence{-1};
+	//! Ordinal pairing: already published, kept as a stamp only (img NULL) so
+	//! the requests stay counted right; never paired again.
+	bool used{false};
 };
 
 /*!
@@ -2936,6 +2947,36 @@ struct xrt_plugin_stereo_camera
 	leia_scam_relock_log stamps_log{}; //!< WARN rate limit of mid-session stamp kind changes, per open
 	//! Image-stamp cadence of the stream (res_mu): a stamp that moved to another clock. Log only.
 	leia_scam_cadence cadence{};
+	/*
+	 * Phase 2: the capture-gap estimate (leia_scam_gap_engine, a front pair
+	 * that declares approximate sync, CPU delivery, a REALTIME timestamp
+	 * source, a gyroscope). Props: debug.dxr.leia.scam_phase_gap_estimate
+	 * (default 1; 0 = phase 1), scam_phase_max_shift (the pairing's bound in
+	 * frames, default 3; 1 = phase 1's), scam_pair_ordinal (default 1),
+	 * scam_track_gap_correct (default 1).
+	 */
+	bool gap_est_cfg{false};       //!< the prop, and the pair qualifies (front, approximate sync, REALTIME)
+	int phase_max_shift{1};        //!< the bound the pairing runs with (1 = phase 1)
+	bool pair_ordinal_cfg{true};
+	bool trk_gap_correct{false};
+	size_t pend_depth{kPendingPerEye}; //!< pending images per eye (pair_mu): bound + 2 when the bound is over 1
+	leia_scam_gap_engine *gap{nullptr};
+	bool gyro_clock_ok{false};     //!< the camera's stamps are on the gyroscope's clock (REALTIME)
+	std::atomic<bool> gap_gpu_logged{false};
+	std::atomic<bool> gap_nogyro_logged{false};
+	std::atomic<bool> gap_tap{false}; //!< the CPU packer offers samples (engine running)
+	leia_scam_owner owner{};       //!< res_mu: whose clock the shared stamp is
+	std::atomic<int> owner_eye{-1};
+	std::atomic<bool> phase_saturated{false};
+	std::atomic<bool> img_stamps_shared{false}; //!< both eyes' images of a request carry one stamp (seen this session)
+	uint64_t ordinal_pairs{0}, ordinal_gaps{0}; //!< pair_mu, this 10 s
+	bool frame_motion_cfg{false}; //!< debug.dxr.leia.scam_frame_motion (default 1), and the pair qualifies
+	//! Log throttles (res_mu).
+	int64_t gap_disagree_log_ns{0};
+	uint32_t gap_disagree_unlogged{0};
+	uint64_t trk_gap_unknown{0}, trk_gap_corrected{0}; //!< trk_mu
+	int64_t trk_gap_log_ns{0};                         //!< trk_mu
+	uint32_t gap_state_logged{0};                      //!< bit per state already WARNed this open (camera thread)
 	// The pairing's side of a shift change (pair_mu): the shift and the two
 	// eyes' image stamps of the last published pair. A pair under a new shift
 	// is published only when both stamps are past those (else dropped, counted).
@@ -3492,7 +3533,7 @@ note_published_locked(xrt_plugin_stereo_camera *c, bool unlocked)
 
 //! Under pair_mu: pack the matched pair (left, right) and publish it.
 void
-pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l, int64_t ts_r)
+pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l, int64_t ts_r, int shift)
 {
 	const int64_t ts_boot = ts_l;
 	yuv_view vl{}, vr{};
@@ -3558,6 +3599,33 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 	b.eye_ts_boot[0] = ts_l;
 	b.eye_ts_boot[1] = ts_r;
 	b.unlocked = unlocked;
+	b.shift = shift;
+	b.period_ns = c->frame_period_ns;
+	b.stamps_shared = c->img_stamps_shared.load(std::memory_order_relaxed);
+	b.saturated = c->phase_saturated.load(std::memory_order_relaxed);
+	if (c->gap_tap.load(std::memory_order_relaxed) && leia_scam_gap_engine_want_sample(c->gap)) {
+		// Phase 2: the capture-gap estimator's sample (about every 80 ms): two
+		// small bands of the Y planes, copied for the worker; nothing else here.
+		leia_scam_gap_engine_sample gs{};
+		gs.y[0] = vl.y;
+		gs.y[1] = vr.y;
+		gs.stride[0] = vl.y_stride;
+		gs.stride[1] = vr.y_stride;
+		gs.w = vl.w;
+		gs.h = vl.h;
+		gs.shared_ns = ts_l;
+		gs.period_ns = c->frame_period_ns;
+		if (b.stamps_shared) {
+			// Request stamps: the eyes are k requests apart, whatever the stamps' spacing.
+			gs.dt_ns = (int64_t)shift * c->frame_period_ns;
+			gs.owner = c->owner_eye.load(std::memory_order_relaxed);
+		} else {
+			// Each eye's own stamp: the left eye's stamp is its own start.
+			gs.dt_ns = ts_r - ts_l;
+			gs.owner = 0;
+		}
+		leia_scam_gap_engine_offer(c->gap, &gs);
+	}
 	leia_scam_skew_push(&c->img_dt, ts_r - ts_l);
 	if (c->still_watch) {
 		leia_scam_skew_push(&c->post_img_dt, ts_r - ts_l);
@@ -3727,14 +3795,97 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 		// in real exposure time. The image stamps are synthesized and periodic.
 		const int shift = c->phase_shift.load(std::memory_order_relaxed);
 		const int64_t target = leia_scam_phase_partner_ts(ts, eye == 0, shift, c->frame_period_ns);
-		int64_t cand[kPendingPerEye + 1];
+		int64_t cand[LEIA_SCAM_PAIR_ORDINAL_MAX];
 		size_t nc = 0;
 		for (const pending_img &q : other) {
 			if (nc < sizeof(cand) / sizeof(cand[0])) {
 				cand[nc++] = q.ts;
 			}
+			if (q.ts == ts && !c->img_stamps_shared.load(std::memory_order_relaxed)) {
+				// Both eyes' images of a request carry ONE stamp: a request is its
+				// stamp from here (this session), whatever the stamps' spacing.
+				c->img_stamps_shared.store(true);
+			}
 		}
-		const int pick = leia_scam_pair_pick(cand, nc, target, tol);
+		// Phase 2 (debug.dxr.leia.scam_pair_ordinal): with one stamp per request
+		// and a shift, request n + k is the k-th distinct stamp after n. Stamp
+		// arithmetic (t + k P within the tolerance) fails where that stamp
+		// moves to the other lens's clock or steps; ordinal counting does not.
+		// The new image joins its queue first; the freshest complete pair goes.
+		const bool ordinal = !gpu && c->pair_ordinal_cfg && shift != 0 &&
+		                     c->img_stamps_shared.load(std::memory_order_relaxed);
+		if (!ordinal) {
+			// Stamp-only entries count requests for the ordinal picker only.
+			for (int side = 0; side < 2; side++) {
+				auto &q = c->pend[side];
+				for (auto qi = q.begin(); qi != q.end();) {
+					qi = qi->used ? q.erase(qi) : qi + 1;
+				}
+			}
+			nc = 0;
+			for (const pending_img &q : other) {
+				if (nc < sizeof(cand) / sizeof(cand[0])) {
+					cand[nc++] = q.ts;
+				}
+			}
+		}
+		int pick = -1;
+		bool own_queued = false;
+		if (ordinal) {
+			mine.push_back({img, ts, fence});
+			own_queued = true;
+			int64_t ql[LEIA_SCAM_PAIR_ORDINAL_MAX], qr[LEIA_SCAM_PAIR_ORDINAL_MAX];
+			size_t nl = 0, nr = 0;
+			for (const pending_img &q : c->pend[0]) {
+				if (nl < LEIA_SCAM_PAIR_ORDINAL_MAX) {
+					ql[nl++] = q.ts;
+				}
+			}
+			for (const pending_img &q : c->pend[1]) {
+				if (nr < LEIA_SCAM_PAIR_ORDINAL_MAX) {
+					qr[nr++] = q.ts;
+				}
+			}
+			size_t il = 0, ir = 0;
+			if (leia_scam_pair_pick_ordinal(ql, nl, qr, nr, shift, &il, &ir) && !c->pend[0][il].used &&
+			    !c->pend[1][ir].used) {
+				c->ordinal_pairs++;
+				c->ordinal_gaps += leia_scam_pair_stamp_gaps(ql, nl, qr, nr, c->frame_period_ns);
+				pending_img &pl = c->pend[0][il];
+				pending_img &pr = c->pend[1][ir];
+				const bool in_order2 =
+				    shift == c->pair_shift_last || (pl.ts > c->pair_last_ts[0] && pr.ts > c->pair_last_ts[1]);
+				if (in_order2) {
+					pack_pair_locked(c, pl.img, pr.img, pl.ts, pr.ts, shift);
+					c->pair_shift_last = shift;
+					c->pair_last_ts[0] = pl.ts;
+					c->pair_last_ts[1] = pr.ts;
+				} else {
+					c->relock_pair_drops++;
+				}
+				// Both images are done; their stamps stay to count requests.
+				drop_image(pl.img, pl.fence);
+				drop_image(pr.img, pr.fence);
+				pl.img = pr.img = nullptr;
+				pl.fence = pr.fence = -1;
+				pl.used = pr.used = true;
+				// Everything up to the pair's OLDER image goes on both sides; the
+				// newer eye's older stamps stay (they number the next requests).
+				const int64_t cut = std::min(pl.ts, pr.ts);
+				for (int side = 0; side < 2; side++) {
+					auto &q = c->pend[side];
+					while (!q.empty() && q.front().ts <= cut) {
+						if (!q.front().used) {
+							c->unpaired[side]++;
+						}
+						drop_image(q.front().img, q.front().fence);
+						q.pop_front();
+					}
+				}
+			}
+		} else {
+			pick = leia_scam_pair_pick(cand, nc, target, tol);
+		}
 		if (pick >= 0) {
 			auto it = other.begin() + pick;
 			const int64_t pts = it->ts;
@@ -3760,7 +3911,7 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 				other.erase(it);
 				publish_gpu_pair_locked(c, l, eye == 0 ? fence : pf, r, eye == 0 ? pf : fence, lt, rt);
 			} else {
-				pack_pair_locked(c, l, r, lt, rt);
+				pack_pair_locked(c, l, r, lt, rt, shift);
 				AImage_delete(img);
 			}
 			if (in_order) {
@@ -3784,18 +3935,25 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 			}
 			continue;
 		}
-		// Rejected = the partner can no longer come: the other lens already
-		// delivered images past it (with a shift of +1 the left image simply
-		// waits for the next right one, which is not a rejection).
-		if (!other.empty() && other.back().ts > target + tol) {
+		if (!ordinal && !other.empty() && other.back().ts > target + tol) {
+			// Rejected = the partner can no longer come: the other lens already
+			// delivered images past it (with a shift of +1 the left image simply
+			// waits for the next right one, which is not a rejection).
 			c->rejected++;
 		}
-		mine.push_back({img, ts, fence});
-		while (mine.size() > kPendingPerEye) {
-			drop_image(mine.front().img, mine.front().fence);
-			mine.pop_front();
-			c->singles++;
-			c->unpaired[eye]++;
+		if (!own_queued) {
+			mine.push_back({img, ts, fence});
+		}
+		for (int side = 0; side < 2; side++) {
+			auto &q = c->pend[side];
+			while (q.size() > c->pend_depth) {
+				if (!q.front().used) {
+					c->singles++;
+					c->unpaired[side]++;
+				}
+				drop_image(q.front().img, q.front().fence);
+				q.pop_front();
+			}
 		}
 	}
 }
@@ -4143,6 +4301,8 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 	int64_t stamp = 0, held = 0;
 	bool timeout = false, estimated = false, no_result = false;
 	bool waited = false, for_drift = false, have_off = false;
+	leia_tsp_gap_verdict gap_verdict = LEIA_TSP_GAP_REAL;
+	int64_t gap_off = 0;
 	leia_tsp_offset_state off_state = LEIA_TSP_OFFSET_UNPROVEN;
 	{
 		// Before res_mu: the two are never held together.
@@ -4179,6 +4339,23 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 		}
 		no_result = p == 0;
 		have_off = c->trk_off_have.load();
+		if (p > 0 && c->trk_gap_correct) {
+			// Phase 2: the per-lens stamps of this request are COPIES of the
+			// shared clock's lens: the tracking lens's own start is that stamp
+			// plus the estimated gap (either sign, any size: never capped),
+			// unless the tracking lens owns the clock. Owner or gap unknown:
+			// left as it is, counted.
+			const hal_rec *hr = find_stream_result_locked(c, ts_img);
+			const bool copies = hr != nullptr && hr->have_left && hr->have_right && hr->left.have_timestamp &&
+			                    hr->right.have_timestamp && hr->left.timestamp == hr->right.timestamp;
+			int64_t off = 0;
+			gap_verdict = leia_tsp_gap_offset(copies, right ? 1 : 0, c->owner_eye.load(), c->follow.est_usable,
+			                                  c->follow.est_gap_ns, &off);
+			if (gap_verdict == LEIA_TSP_GAP_CORRECT) {
+				p += off;
+				gap_off = off;
+			}
+		}
 		if (p > 0) {
 			stamp = p;
 		} else if (have_off) {
@@ -4202,6 +4379,22 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 	c->trk_n_drift_wait += waited && for_drift ? 1 : 0;
 	const bool dropped = stamp == 0 && no_result && c->trk_sess_dropped < 60;
 	*out_path = leia_tsp_path_of(stamp != 0 && !estimated, waited, for_drift, have_off, dropped);
+	if (gap_verdict == LEIA_TSP_GAP_CORRECT) {
+		*out_path = LEIA_TSP_PATH_GAP_CORRECTED;
+		c->trk_gap_corrected++;
+	} else if (gap_verdict == LEIA_TSP_GAP_UNKNOWN) {
+		c->trk_gap_unknown++;
+		const int64_t now = clock_ns(CLOCK_MONOTONIC);
+		if (now - c->trk_gap_log_ns >= 10LL * 1000 * 1000 * 1000) {
+			c->trk_gap_log_ns = now;
+			SCAM_LOG_W("leia stereo camera (android): tracking stamp: the per-lens stamps are copies and %s: the "
+			           "fed stamp may be off by the capture gap (%llu such frame(s), %llu corrected, this open)",
+			           c->owner_eye.load() < 0 ? "whose lens the shared stamp is is UNKNOWN (a clock event)"
+			                                   : "the capture-gap estimate is UNKNOWN",
+			           (unsigned long long)c->trk_gap_unknown, (unsigned long long)c->trk_gap_corrected);
+		}
+	}
+	(void)gap_off;
 	c->trk_n_path[*out_path]++;
 	if (stamp == 0) {
 		// Neither its result nor an offset. At the start of a session (the
@@ -4630,6 +4823,62 @@ read_hal_result(const ACameraMetadata *m, leia_scam_hal_result *r, int64_t *ts)
  * re-lock change the shift goes to the pairing through phase_shift the same
  * way, with one WARN (rate-limited per open).
  */
+//! Under res_mu: the phase-2 follower's events (estimate, saturation, cross-check), logged rate-limited.
+void
+phase_gap_events_locked(xrt_plugin_stereo_camera *c, uint32_t ev, double since_s, int64_t period)
+{
+	const leia_scam_follow &f = c->follow;
+	const leia_scam_relock &r = f.relock;
+	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	if ((ev & (LEIA_SCAM_FOLLOW_EST_FOLLOW | LEIA_SCAM_FOLLOW_EST_LOST)) != 0) {
+		uint32_t unlogged = 0;
+		if (leia_scam_relock_log_due(&c->stamps_log, now, &unlogged)) {
+			if ((ev & LEIA_SCAM_FOLLOW_EST_FOLLOW) != 0) {
+				SCAM_LOG_W("leia stereo camera (android): lens phase: per-lens stamps are copies; the pairing now "
+				           "FOLLOWS the capture-gap ESTIMATE (R-L %.3f ms, sigma %.3f ms, %.0f s into the session): "
+				           "right eye %+d frame, residual %.3f ms (bound +-%d; %u follow(s) / %u loss(es) this "
+				           "session, %u earlier line(s) not logged)",
+				           (double)f.est_gap_ns / 1e6, (double)f.est_sigma_ns / 1e6, since_s, r.shift,
+				           (double)(f.est_gap_ns + (int64_t)r.shift * period) / 1e6, c->phase_max_shift,
+				           f.est_follows, f.est_losses, unlogged);
+			} else {
+				SCAM_LOG_W("leia stereo camera (android): lens phase: the capture-gap estimate turned UNKNOWN "
+				           "(%.0f s into the session; too little rotation for too long, or no samples): pairing "
+				           "RELEASED to the request (right eye %+d frame); %u loss(es) this session, %u earlier "
+				           "line(s) not logged",
+				           since_s, r.shift, f.est_losses, unlogged);
+			}
+		}
+	}
+	if ((ev & LEIA_SCAM_FOLLOW_SATURATED) != 0) {
+		c->phase_saturated.store(true);
+		SCAM_LOG_W("leia stereo camera (android): lens phase: the R-L gap (%.3f ms) needs more than the pairing's "
+		           "bound of +-%d frame(s) (debug.dxr.leia.scam_phase_max_shift): the shift stays at %+d, residual "
+		           "%.3f ms; frame motion reports the pairs as UNKNOWN until it fits (%.0f s into the session)",
+		           (double)r.gap_ns / 1e6, c->phase_max_shift, r.shift,
+		           (double)(r.gap_ns + (int64_t)r.shift * period) / 1e6, since_s);
+	} else if ((ev & LEIA_SCAM_FOLLOW_UNSATURATED) != 0) {
+		c->phase_saturated.store(false);
+		SCAM_LOG_W("leia stereo camera (android): lens phase: the R-L gap (%.3f ms) fits the pairing's bound of "
+		           "+-%d again (right eye %+d frame, %.0f s into the session)",
+		           (double)r.gap_ns / 1e6, c->phase_max_shift, r.shift, since_s);
+	}
+	if ((ev & LEIA_SCAM_FOLLOW_EST_DISAGREE) != 0) {
+		// Real stamps: the estimate is a cross-check only. One line per 10 s at most.
+		if (now - c->gap_disagree_log_ns >= 10LL * 1000 * 1000 * 1000) {
+			SCAM_LOG_W("leia stereo camera (android): capture-gap estimate DISAGREES with the per-lens stamps: "
+			           "stamps R-L %.3f ms, estimate %.3f ms (sigma %.3f ms), difference %.3f ms; the stamps are "
+			           "used (%u disagreement(s) this session, %u since the last line)",
+			           (double)r.gap_ns / 1e6, (double)f.est_gap_ns / 1e6, (double)f.est_sigma_ns / 1e6,
+			           (double)f.disagree_ns / 1e6, f.est_disagrees, c->gap_disagree_unlogged);
+			c->gap_disagree_log_ns = now;
+			c->gap_disagree_unlogged = 0;
+		} else {
+			c->gap_disagree_unlogged++;
+		}
+	}
+}
+
 void
 phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 {
@@ -4642,10 +4891,20 @@ phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
 	const bool have = rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp;
 	const int64_t logical = rec.have_logical && rec.logical.have_timestamp ? rec.logical.timestamp : rec.ts;
+	if (c->gap != nullptr && c->gap_est_cfg) {
+		leia_scam_gap_report gr{};
+		leia_scam_gap_engine_report(c->gap, &gr);
+		leia_scam_follow_set_estimate(&c->follow, gr.state != LEIA_SCAM_GAP_UNKNOWN, gr.gap_ns, gr.sigma_ns);
+	}
+	if (have) {
+		leia_scam_owner_feed(&c->owner, rec.ts, rec.left.timestamp, rec.right.timestamp);
+		c->owner_eye.store(leia_scam_owner_get(&c->owner));
+	}
 	const uint32_t ev = leia_scam_follow_feed(&c->follow, &c->phase, have, logical, have ? rec.left.timestamp : 0,
 	                                          have ? rec.right.timestamp : 0, period);
 	const leia_scam_phase_lock &l = c->phase;
 	const double since_s = (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e9;
+	phase_gap_events_locked(c, ev, since_s, period);
 	if ((ev & LEIA_SCAM_FOLLOW_DECIDED) == 0 && (ev & (LEIA_SCAM_FOLLOW_TO_COPY | LEIA_SCAM_FOLLOW_TO_REAL)) != 0) {
 		// The stamps changed kind mid-session: one WARN per change (rate-limited per open).
 		uint32_t unlogged = 0;
@@ -5102,6 +5361,12 @@ cadence_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
 	int64_t off = 0;
 	const leia_scam_cadence_event ev = leia_scam_cadence_feed(&c->cadence, rec.ts, period, &off);
+	if (ev != LEIA_SCAM_CADENCE_NONE) {
+		// The shared stamp may sit on the other lens's clock from here: whose
+		// start it is stays unknown until a request shows it again.
+		leia_scam_owner_clock_event(&c->owner);
+		c->owner_eye.store(leia_scam_owner_get(&c->owner));
+	}
 	if (ev == LEIA_SCAM_CADENCE_NONE || c->cadence.steps + c->cadence.paired != 1) {
 		return;
 	}
@@ -5731,6 +5996,9 @@ teardown_locked(xrt_plugin_stereo_camera *c)
 	}
 	swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
 	free_session_objs(c, o);
+	// Phase 2: the gyroscope and the estimator stop with the stream.
+	c->gap_tap.store(false);
+	leia_scam_gap_engine_stop(c->gap);
 }
 
 bool
@@ -5843,7 +6111,17 @@ build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h
 {
 	const char *left = c->lsub ? c->desc.sub_id : c->desc.main_id;
 	const char *right = c->lsub ? c->desc.main_id : c->desc.sub_id;
-	const int max_images = (uint64_t)cap_w * cap_h >= kLargeCapturePixels ? kEyeMaxImagesLarge : kEyeMaxImages;
+	const bool large = (uint64_t)cap_w * cap_h >= kLargeCapturePixels;
+	// Phase 2: a pairing bound of k frames holds up to k + 2 images per eye
+	// (the older eye's frames wait for their partners), and the reader needs
+	// two more (the one just acquired, the one being packed). A large capture
+	// keeps phase 1's depth.
+	const size_t depth = !large && c->phase_max_shift > 1 ? (size_t)c->phase_max_shift + 2 : kPendingPerEye;
+	const int max_images = large ? kEyeMaxImagesLarge : std::max(kEyeMaxImages, (int)depth + 2);
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		c->pend_depth = depth;
+	}
 	const leia_scam_mode *sm = c->desc.still_out >= 0 ? &c->desc.modes[c->desc.still_out] : nullptr;
 	session_objs old = take_session_locked(c);
 	AImageReader *nl = nullptr, *nr = nullptr, *njl = nullptr, *njr = nullptr;
@@ -6147,10 +6425,64 @@ enum class phase_start
 	MODE,    //!< a mode reconfigure: re-pair only (no restart, no hold: the 500 ms switch budget)
 };
 
+/*!
+ * Phase 2, a capture session just started: the gyroscope and the capture-gap
+ * estimator run (started once per stream, a new session only forgets the
+ * observations); the shared-stamp observation starts over. Not under res_mu.
+ */
+void
+gap_session_started(xrt_plugin_stereo_camera *c, bool fresh)
+{
+	c->img_stamps_shared.store(false);
+	c->phase_saturated.store(false);
+	if (!(c->gap_est_cfg || c->frame_motion_cfg) || !c->gyro_clock_ok) {
+		return;
+	}
+	if (c->gap == nullptr) {
+		c->gap = leia_scam_gap_engine_create();
+	}
+	if (leia_scam_gap_engine_gyro(c->gap) == nullptr) {
+		if (!c->gap_nogyro_logged.exchange(true)) {
+			SCAM_LOG_W("leia stereo camera (android): phase 2: the device lists no gyroscope: no capture-gap "
+			           "estimate and no frame-motion rotation (pairing as phase 1)");
+		}
+		return;
+	}
+	leia_scam_gap_engine_cfg gc{};
+	gc.front = c->desc.front;
+	gc.theta = c->desc.have_sensor_orientation ? c->desc.sensor_orientation : (c->desc.front ? 270 : 90);
+	gc.rot = c->rot;
+	// The band is the capture at half scale: half the focal length in pixels
+	// (the published eye is the capture cropped and turned, same scale).
+	gc.kappa_given = c->desc.stream.width > 0 ? c->desc.stream.k[0][0] / 2.0 : 0.0;
+	gc.mid_ns = c->trk_exposure_ns.load(std::memory_order_relaxed) / 2 +
+	            c->trk_rs_skew_ns.load(std::memory_order_relaxed) / 2;
+	gc.hz = 12;
+	gc.band_h = 120;
+	if (!leia_scam_gap_engine_start(c->gap, &gc)) {
+		if (!c->gap_nogyro_logged.exchange(true)) {
+			SCAM_LOG_W("leia stereo camera (android): phase 2: the gyroscope could not be enabled: no capture-gap "
+			           "estimate and no frame-motion rotation (pairing as phase 1)");
+		}
+		return;
+	}
+	if (!fresh) {
+		leia_scam_gap_engine_session(c->gap);
+	}
+	const bool cpu = c->delivery == kDeliveryCpu;
+	c->gap_tap.store(c->gap_est_cfg && cpu);
+	if (c->gap_est_cfg && !cpu && !c->gap_gpu_logged.exchange(true)) {
+		SCAM_LOG_W("leia stereo camera (android): phase 2: GPU delivery has no CPU-readable plane on the pairing "
+		           "path: the capture-gap estimate is OFF for this stream (pairing as phase 1 while the stamps are "
+		           "copies)");
+	}
+}
+
 //! A capture session just started: (re)arm the lens-phase lock.
 void
 phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 {
+	gap_session_started(c, kind == phase_start::START);
 	std::lock_guard<std::mutex> lk(c->res_mu);
 	if (kind == phase_start::START) {
 		leia_scam_phase_init(&c->phase, &c->phase_cfg);
@@ -6166,6 +6498,11 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 	c->phase_pairs_held.store(0);
 	c->phase_shift.store(0);
 	leia_scam_follow_session(&c->follow); // a new session, a new phase: follow it once its lock decided
+	if (c->gyro_clock_ok || c->trk_gap_correct) {
+		// A new session may put the shared stamp on the other lens: assumed again until observed.
+		leia_scam_owner_init(&c->owner, c->owner.assumed_eye);
+		c->owner_eye.store(leia_scam_owner_get(&c->owner));
+	}
 	leia_scam_cadence_reset(&c->cadence);
 	if (kind == phase_start::START) {
 		c->relock_log = leia_scam_relock_log{};
@@ -6414,6 +6751,70 @@ skew_str(const leia_scam_skew_window &w)
 	return b;
 }
 
+//! Camera thread, with the 10 s pairing line: phase 2's state (front pair not in calibrated sync only).
+void
+report_phase2(xrt_plugin_stereo_camera *c)
+{
+	if (!(c->gap_est_cfg || c->frame_motion_cfg || c->trk_gap_correct || c->phase_max_shift > 1)) {
+		return;
+	}
+	leia_scam_gap_report gr{};
+	leia_scam_gap_engine_report(c->gap, &gr);
+	leia_scam_gap_engine_stats st{};
+	if (c->gap != nullptr) {
+		leia_scam_gap_engine_get_stats(c->gap, &st);
+	}
+	uint64_t ord = 0, ord_gaps = 0;
+	size_t depth = 0;
+	bool shared = c->img_stamps_shared.load();
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		ord = c->ordinal_pairs;
+		ord_gaps = c->ordinal_gaps;
+		c->ordinal_pairs = c->ordinal_gaps = 0;
+		depth = c->pend_depth;
+	}
+	int shift = 0, owner = -1;
+	int64_t est = 0, sig = 0;
+	bool est_used = false;
+	uint32_t follows = 0, losses = 0, disagrees = 0;
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		shift = c->follow.relock.shift;
+		est_used = c->follow.estimating;
+		est = c->follow.est_gap_ns;
+		sig = c->follow.est_sigma_ns;
+		follows = c->follow.est_follows;
+		losses = c->follow.est_losses;
+		disagrees = c->follow.est_disagrees;
+		owner = leia_scam_owner_get(&c->owner);
+	}
+	uint64_t corrected = 0, unknown = 0;
+	{
+		std::lock_guard<std::mutex> lk(c->trk_mu);
+		corrected = c->trk_gap_corrected;
+		unknown = c->trk_gap_unknown;
+	}
+	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
+	SCAM_LOG_W("leia stereo camera (android): phase 2 (10 s): estimate %s R-L %.3f ms sigma %.3f ms (%u obs, rate "
+	           "rms %.3f rad/s, gain %.1f%s; %llu sample(s), %llu shift(s), %llu gyro-late, worker %.2f ms/sample, "
+	           "band copy %.3f ms); pairing %s, right eye %+d frame (bound +-%d, %zu pending/eye), delivered pair "
+	           "residual %.3f ms, content age +%.1f ms; %s stamps, %llu ordinal pair(s), %llu lost request(s); "
+	           "shared stamp on the %s; follow %u / lost %u / disagree %u this session; tracking stamps %llu "
+	           "gap-corrected, %llu unknown this open",
+	           gr.state == LEIA_SCAM_GAP_VALID ? "VALID" : gr.state == LEIA_SCAM_GAP_HELD ? "HELD" : "UNKNOWN",
+	           (double)gr.gap_ns / 1e6, (double)gr.sigma_ns / 1e6, gr.obs_used, gr.rate_rms, gr.kappa,
+	           gr.kappa_self ? " self" : "", (unsigned long long)st.samples, (unsigned long long)st.shifts_ok,
+	           (unsigned long long)st.gyro_late, st.cost_ms_mean, st.band_ms_mean,
+	           est_used ? "FOLLOWS the estimate" : c->phase_saturated.load() ? "SATURATED" : "on stamps / request",
+	           shift, c->phase_max_shift, depth, (double)(est + (int64_t)shift * period) / 1e6,
+	           (double)std::abs(shift) * (double)period / 1e6, shared ? "one-per-request" : "per-eye",
+	           (unsigned long long)ord, (unsigned long long)ord_gaps,
+	           owner == 0 ? "left lens" : owner == 1 ? "right lens" : "UNKNOWN lens", follows, losses, disagrees,
+	           (unsigned long long)corrected, (unsigned long long)unknown);
+	(void)sig;
+}
+
 //! Camera thread, every 10 s: one WARN with the pairing and skew picture, then reset.
 void
 report_pairing(xrt_plugin_stereo_camera *c)
@@ -6500,6 +6901,7 @@ report_pairing(xrt_plugin_stereo_camera *c)
 	           img.c_str(), phys.c_str(), ivp_l.c_str(), ivp_r.c_str(), (double)tol / 1e6, (double)period / 1e6,
 	           (unsigned long long)rej, (unsigned long long)un_l, (unsigned long long)un_r,
 	           indep ? "REPORTED (independent stamps)" : "withheld (stamps not independent)", phase, relock, cadence);
+	report_phase2(c);
 }
 
 //! Before a still: the medians the still is compared against.
@@ -7520,7 +7922,46 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 			fc.follow = c->phase_relock;
 			fc.copy_pin = c->phase_copy_pin;
 			fc.sync_calibrated = c->desc.sync_type == kSensorSyncCalibrated;
+			/*
+			 * Phase 2 (front pair whose lenses are not calibrated in sync, a
+			 * camera clock comparable with the gyroscope's): the capture-gap
+			 * estimate drives the pairing while the per-lens stamps are
+			 * copies, and the shift ranges over +-scam_phase_max_shift frames.
+			 * The rear pair and a calibrated pair keep phase 1 exactly.
+			 */
+			const bool qualifies = c->desc.front && !fc.sync_calibrated;
+			const int32_t tsrc = qualifies ? lens_timestamp_source(c->desc.main_id) : -1;
+			const bool realtime = tsrc == ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+			c->gyro_clock_ok = qualifies && realtime;
+			c->gap_est_cfg = qualifies && realtime && prop_bool("debug.dxr.leia.scam_phase_gap_estimate", true);
+			c->frame_motion_cfg = qualifies && prop_bool("debug.dxr.leia.scam_frame_motion", true);
+			c->pair_ordinal_cfg = prop_bool("debug.dxr.leia.scam_pair_ordinal", true);
+			c->trk_gap_correct = qualifies && prop_bool("debug.dxr.leia.scam_track_gap_correct", true);
+			c->phase_max_shift =
+			    qualifies ? std::max(1, std::min(LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT,
+			                                     atoi(prop_str("debug.dxr.leia.scam_phase_max_shift", "3").c_str())))
+			              : 1;
+			fc.use_estimate = c->gap_est_cfg;
+			fc.max_shift = c->phase_max_shift;
+			c->phase_cfg.max_shift = c->phase_max_shift;
 			leia_scam_follow_init(&c->follow, &fc);
+			if (qualifies) {
+				const int assumed = strcmp(c->desc.lens_a, c->left_id) == 0 ? 0 : 1;
+				leia_scam_owner_init(&c->owner, c->desc.lens_a[0] != '\0' ? assumed : -1);
+				SCAM_LOG_W("leia stereo camera (android): phase 2: capture-gap estimate %s (timestamp source %s), "
+				           "pairing bound +-%d frame(s) (scam_phase_max_shift; %d pending image(s) per eye), "
+				           "ordinal pairing %s, tracking-stamp gap correction %s, frame motion %s; shared stamp "
+				           "assumed on the %s eye's lens until observed",
+				           c->gap_est_cfg ? "ON"
+				           : !realtime    ? "OFF: the camera clock is not the gyroscope's"
+				                          : "OFF (debug.dxr.leia.scam_phase_gap_estimate=0)",
+				           tsrc == ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME ? "REALTIME"
+				           : tsrc < 0                                            ? "not listed"
+				                                                                 : "UNKNOWN",
+				           c->phase_max_shift, c->phase_max_shift > 1 ? c->phase_max_shift + 2 : (int)kPendingPerEye,
+				           c->pair_ordinal_cfg ? "on" : "off", c->trk_gap_correct ? "on" : "off",
+				           c->frame_motion_cfg ? "on" : "off", assumed == 0 ? "left" : "right");
+			}
 		}
 		c->early_preview = prop_bool("debug.dxr.leia.scam_early_preview", true);
 		{
@@ -7775,6 +8216,8 @@ leia_stereo_camera_android_close(struct xrt_plugin_stereo_camera *c)
 		leia_scam_rec_close(c->rec, "camera closed");
 		c->rec = nullptr;
 	}
+	leia_scam_gap_engine_destroy(c->gap);
+	c->gap = nullptr;
 	delete c;
 }
 
@@ -8074,6 +8517,90 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 	return XRT_SUCCESS;
 }
 #endif // XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS
+
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION
+static_assert(LEIA_SCAM_FM_GAP_MEASURED == XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED, "frame-motion flags");
+static_assert(LEIA_SCAM_FM_GAP_ESTIMATED == XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_ESTIMATED, "frame-motion flags");
+static_assert(LEIA_SCAM_FM_ROTATION_VALID == XRT_PLUGIN_STEREO_CAMERA_MOTION_ROTATION_VALID, "frame-motion flags");
+
+extern "C" xrt_result_t
+leia_stereo_camera_android_get_frame_motion(struct xrt_plugin_stereo_camera *c,
+                                            struct xrt_plugin_stereo_camera_frame_motion *out)
+{
+	if (c == nullptr || out == nullptr || !c->frame_motion_cfg) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	int64_t img_ts[2] = {0, 0};
+	int shift = 0;
+	int64_t period = 0;
+	bool shared = false, saturated = false;
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		if (c->held < 0) {
+			return XRT_ERROR_FEATURE_NOT_SUPPORTED; // GPU delivery (rear only) or nothing held
+		}
+		const sbs_buf &b = c->bufs[c->held];
+		img_ts[0] = b.eye_ts_boot[0];
+		img_ts[1] = b.eye_ts_boot[1];
+		shift = b.shift;
+		period = b.period_ns;
+		shared = b.stamps_shared;
+		saturated = b.saturated;
+	}
+	leia_scam_fm_in in{};
+	in.saturated = saturated;
+	in.mid_ns = c->trk_exposure_ns.load(std::memory_order_relaxed) / 2 +
+	            c->trk_rs_skew_ns.load(std::memory_order_relaxed) / 2;
+	in.slack_ns = 0; // never extrapolated past the newest gyroscope sample
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		// Each eye's own lens stamp in its own request: real (they differ) = measured.
+		const hal_rec *rl = find_stream_result_locked(c, img_ts[0]);
+		const hal_rec *rr = find_stream_result_locked(c, img_ts[1]);
+		auto real = [](const hal_rec *r) {
+			return r != nullptr && r->have_left && r->have_right && r->left.have_timestamp &&
+			       r->right.have_timestamp && r->left.timestamp != r->right.timestamp;
+		};
+		if (real(rl) && real(rr)) {
+			in.source = LEIA_SCAM_FM_MEASURED;
+			in.eye_ns[0] = rl->left.timestamp;
+			in.eye_ns[1] = rr->right.timestamp;
+		} else if (shared && c->follow.est_usable) {
+			in.source = LEIA_SCAM_FM_ESTIMATED;
+			in.shared_ns = img_ts[0];
+			in.shift = shift;
+			in.period_ns = period;
+			in.est_gap_ns = c->follow.est_gap_ns;
+			in.est_sigma_ns = c->follow.est_sigma_ns;
+			in.owner = c->owner_eye.load();
+		}
+	}
+	double cfd[3][3], efc[3][3], efd[3][3];
+	const int32_t theta = c->desc.have_sensor_orientation ? c->desc.sensor_orientation : 270;
+	leia_scam_axes_camera_from_device(c->desc.front, theta, cfd);
+	leia_scam_axes_eye_from_camera(c->rot, efc);
+	leia_scam_axes_mul(efc, cfd, efd);
+	leia_scam_fm_out o{};
+	leia_gyro_android *gy = c->gyro_clock_ok ? leia_scam_gap_engine_gyro(c->gap) : nullptr;
+	const leia_gyro_ring *ring = leia_gyro_android_lock(gy);
+	leia_scam_fm_compute(&in, ring, efd, &o);
+	leia_gyro_android_unlock(gy);
+	const uint32_t size = out->struct_size;
+	xrt_plugin_stereo_camera_frame_motion r;
+	memset(&r, 0, sizeof(r));
+	r.struct_size = size;
+	r.flags = o.flags;
+	r.gap_ns = o.gap_ns;
+	r.gap_sigma_ns = o.sigma_ns;
+	r.late_eye = o.late_eye;
+	for (int i = 0; i < 4; i++) {
+		r.late_eye_rotation[i] = (float)o.q[i];
+	}
+	memcpy(out, &r, std::min<size_t>(size, sizeof(r)));
+	out->struct_size = size;
+	return XRT_SUCCESS;
+}
+#endif // XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION
 
 #ifdef LEIA_SCAM_GPU
 static_assert(kDeliveryCpu == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU, "delivery values");
