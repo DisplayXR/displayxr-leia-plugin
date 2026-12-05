@@ -714,6 +714,81 @@ leia_scam_pair_pick(const int64_t *ts, size_t n, int64_t t, int64_t tol_ns)
 	return best;
 }
 
+//! The distinct stamps of two ascending arrays, ascending; returns how many.
+static size_t
+merge_distinct(const int64_t *l, size_t nl, const int64_t *r, size_t nr, int64_t *u)
+{
+	size_t i = 0, j = 0, n = 0;
+	while (i < nl || j < nr) {
+		int64_t v;
+		if (j >= nr || (i < nl && l[i] <= r[j])) {
+			v = l[i++];
+		} else {
+			v = r[j++];
+		}
+		if (n == 0 || u[n - 1] != v) {
+			u[n++] = v;
+		}
+	}
+	return n;
+}
+
+static int
+index_of(const int64_t *v, size_t n, int64_t x)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (v[i] == x) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+bool
+leia_scam_pair_pick_ordinal(const int64_t *l, size_t nl, const int64_t *r, size_t nr, int shift, size_t *out_l, size_t *out_r)
+{
+	if (l == NULL || r == NULL || nl == 0 || nr == 0) {
+		return false;
+	}
+	nl = nl > LEIA_SCAM_PAIR_ORDINAL_MAX ? LEIA_SCAM_PAIR_ORDINAL_MAX : nl;
+	nr = nr > LEIA_SCAM_PAIR_ORDINAL_MAX ? LEIA_SCAM_PAIR_ORDINAL_MAX : nr;
+	int64_t u[2 * LEIA_SCAM_PAIR_ORDINAL_MAX];
+	const size_t nu = merge_distinct(l, nl, r, nr, u);
+	for (size_t jj = nr; jj-- > 0;) {
+		const int ur = index_of(u, nu, r[jj]);
+		const long ul = (long)ur - (long)shift;
+		if (ur < 0 || ul < 0 || ul >= (long)nu) {
+			continue;
+		}
+		const int il = index_of(l, nl, u[ul]);
+		if (il >= 0) {
+			*out_l = (size_t)il;
+			*out_r = jj;
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t
+leia_scam_pair_stamp_gaps(const int64_t *l, size_t nl, const int64_t *r, size_t nr, int64_t period_ns)
+{
+	if (period_ns <= 0) {
+		return 0;
+	}
+	nl = nl > LEIA_SCAM_PAIR_ORDINAL_MAX ? LEIA_SCAM_PAIR_ORDINAL_MAX : nl;
+	nr = nr > LEIA_SCAM_PAIR_ORDINAL_MAX ? LEIA_SCAM_PAIR_ORDINAL_MAX : nr;
+	int64_t u[2 * LEIA_SCAM_PAIR_ORDINAL_MAX];
+	const size_t nu = merge_distinct(l, nl, r, nr, u);
+	uint32_t g = 0;
+	for (size_t i = 1; i < nu; i++) {
+		if ((u[i] - u[i - 1]) * 4 > period_ns * 7) {
+			g++;
+		}
+	}
+	return g;
+}
+
 void
 leia_scam_skew_reset(struct leia_scam_skew_window *w)
 {
@@ -812,7 +887,8 @@ leia_scam_phase_feed(struct leia_scam_phase_lock *l, int64_t gap_ns, int64_t per
 	if (l->cfg.repair && period_ns > 0) {
 		const double f = -(double)G / (double)period_ns;
 		shift = (int)floor(f + 0.5);
-		shift = shift > 1 ? 1 : (shift < -1 ? -1 : shift);
+		const int m = l->cfg.max_shift > 0 ? l->cfg.max_shift : 1;
+		shift = shift > m ? m : (shift < -m ? -m : shift);
 	}
 	l->shift = shift;
 	l->residual_ns = G + (int64_t)shift * period_ns;

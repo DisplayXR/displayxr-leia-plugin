@@ -10,14 +10,29 @@
 
 #include <string.h>
 
+int
+leia_scam_relock_max(const struct leia_scam_relock *r)
+{
+	return r->max_shift > 0 ? r->max_shift : LEIA_SCAM_RELOCK_MAX_SHIFT;
+}
+
+void
+leia_scam_relock_set_max(struct leia_scam_relock *r, int max_shift)
+{
+	r->max_shift = max_shift <= 0 ? 0 : (max_shift > LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT ? LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT : max_shift);
+}
+
 void
 leia_scam_relock_reset(struct leia_scam_relock *r, int shift)
 {
+	const int keep = r->max_shift;
 	memset(r, 0, sizeof(*r));
-	if (shift > LEIA_SCAM_RELOCK_MAX_SHIFT) {
-		shift = LEIA_SCAM_RELOCK_MAX_SHIFT;
-	} else if (shift < -LEIA_SCAM_RELOCK_MAX_SHIFT) {
-		shift = -LEIA_SCAM_RELOCK_MAX_SHIFT;
+	r->max_shift = keep;
+	const int m = leia_scam_relock_max(r);
+	if (shift > m) {
+		shift = m;
+	} else if (shift < -m) {
+		shift = -m;
 	}
 	r->shift = shift;
 	r->candidate = shift;
@@ -39,9 +54,25 @@ abs_i64(int64_t v)
 int
 leia_scam_relock_best_shift(int64_t gap_ns, int64_t period_ns, int prefer)
 {
+	return leia_scam_relock_best_shift_within(gap_ns, period_ns, prefer, LEIA_SCAM_RELOCK_MAX_SHIFT, NULL);
+}
+
+int
+leia_scam_relock_best_shift_within(int64_t gap_ns, int64_t period_ns, int prefer, int max_shift, bool *out_saturated)
+{
+	if (out_saturated != NULL) {
+		// The unbounded answer: the nearest whole number of periods to -gap.
+		bool sat = false;
+		if (period_ns > 0) {
+			const int64_t half = period_ns / 2;
+			const int64_t q = gap_ns >= 0 ? (gap_ns + half) / period_ns : -((-gap_ns + half) / period_ns);
+			sat = q > max_shift || q < -max_shift;
+		}
+		*out_saturated = sat;
+	}
 	int best = 0;
 	int64_t best_a = abs_i64(gap_ns);
-	for (int s = -LEIA_SCAM_RELOCK_MAX_SHIFT; s <= LEIA_SCAM_RELOCK_MAX_SHIFT; s++) {
+	for (int s = -max_shift; s <= max_shift; s++) {
 		const int64_t a = abs_i64(gap_ns + (int64_t)s * period_ns);
 		const bool tie = a == best_a;
 		if (a < best_a || (tie && s == prefer) || (tie && best != prefer && abs_i64(s) < abs_i64(best))) {
@@ -86,7 +117,12 @@ leia_scam_relock_feed(struct leia_scam_relock *r, int64_t t_ns, int64_t gap_ns, 
 	if (r->n < LEIA_SCAM_RELOCK_WINDOW) {
 		return false; // not a full window yet: no verdict on a handful of requests
 	}
-	const int best = leia_scam_relock_best_shift(r->gap_ns, period_ns, r->shift);
+	bool sat = false;
+	const int best = leia_scam_relock_best_shift_within(r->gap_ns, period_ns, r->shift, leia_scam_relock_max(r), &sat);
+	if (sat && !r->saturated) {
+		r->saturations++;
+	}
+	r->saturated = sat;
 	const int64_t gain = abs_i64(r->residual_ns) - abs_i64(r->gap_ns + (int64_t)best * period_ns);
 	if (best == r->shift || gain <= leia_scam_relock_margin_ns(period_ns)) {
 		r->candidate = r->shift; // not (or no longer) clearly better: the dwell starts over
@@ -139,6 +175,7 @@ leia_scam_follow_init(struct leia_scam_follow *f, const struct leia_scam_follow_
 {
 	memset(f, 0, sizeof(*f));
 	f->cfg = *cfg;
+	leia_scam_relock_set_max(&f->relock, f->cfg.max_shift);
 	leia_scam_relock_reset(&f->relock, 0);
 }
 
@@ -158,7 +195,15 @@ leia_scam_follow_active(const struct leia_scam_follow *f, const struct leia_scam
 	if (l->state != LEIA_SCAM_PHASE_LOCKED && l->state != LEIA_SCAM_PHASE_ACCEPTED) {
 		return false;
 	}
-	return f->kind != LEIA_SCAM_STAMPS_COPY;
+	return f->kind != LEIA_SCAM_STAMPS_COPY || f->estimating;
+}
+
+void
+leia_scam_follow_set_estimate(struct leia_scam_follow *f, bool usable, int64_t gap_ns, int64_t sigma_ns)
+{
+	f->est_usable = usable;
+	f->est_gap_ns = usable ? gap_ns : 0;
+	f->est_sigma_ns = usable ? sigma_ns : 0;
 }
 
 //! The lock decided on stamps that were all copies: shift 0, the gap unknown (reported as 0).
@@ -178,6 +223,15 @@ judge(struct leia_scam_phase_lock *l, int64_t gap_ns)
 	l->state = abs_i64(judged) <= l->cfg.threshold_ns ? LEIA_SCAM_PHASE_LOCKED : LEIA_SCAM_PHASE_ACCEPTED;
 }
 
+static uint32_t
+follow_feed(struct leia_scam_follow *f,
+            struct leia_scam_phase_lock *l,
+            bool have_stamps,
+            int64_t logical_ns,
+            int64_t left_ns,
+            int64_t right_ns,
+            int64_t period_ns);
+
 uint32_t
 leia_scam_follow_feed(struct leia_scam_follow *f,
                       struct leia_scam_phase_lock *l,
@@ -186,6 +240,23 @@ leia_scam_follow_feed(struct leia_scam_follow *f,
                       int64_t left_ns,
                       int64_t right_ns,
                       int64_t period_ns)
+{
+	uint32_t out = follow_feed(f, l, have_stamps, logical_ns, left_ns, right_ns, period_ns);
+	if (f->relock.saturated != f->sat_reported) {
+		f->sat_reported = f->relock.saturated;
+		out |= f->sat_reported ? LEIA_SCAM_FOLLOW_SATURATED : LEIA_SCAM_FOLLOW_UNSATURATED;
+	}
+	return out;
+}
+
+static uint32_t
+follow_feed(struct leia_scam_follow *f,
+            struct leia_scam_phase_lock *l,
+            bool have_stamps,
+            int64_t logical_ns,
+            int64_t left_ns,
+            int64_t right_ns,
+            int64_t period_ns)
 {
 	// Identical stamps on a pair without calibrated sync: no sample (copy_pin),
 	// or, the old way, a sample of 0.
@@ -245,34 +316,92 @@ leia_scam_follow_feed(struct leia_scam_follow *f,
 		return 0;
 	}
 	uint32_t out = 0;
+	const bool est = f->cfg.use_estimate && f->est_usable;
 	if (copy) {
-		if (f->kind != LEIA_SCAM_STAMPS_REAL || f->copy_run < LEIA_SCAM_FOLLOW_COPY_RUN) {
-			return 0; // no sample; a REAL session keeps its shift through a short run of copies
+		if (f->kind == LEIA_SCAM_STAMPS_REAL) {
+			if (f->copy_run < LEIA_SCAM_FOLLOW_COPY_RUN) {
+				return 0; // no sample; a REAL session keeps its shift through a short run of copies
+			}
+			f->kind = LEIA_SCAM_STAMPS_COPY;
+			f->to_copy++;
+			f->last_real_gap_ns = f->relock.gap_ns;
+			out |= LEIA_SCAM_FOLLOW_TO_COPY;
+			if (est) {
+				// The estimate takes the stamps' place: keep following from the shift in force.
+				f->estimating = true;
+				f->est_follows++;
+				leia_scam_relock_reset(&f->relock, l->shift);
+				return out | LEIA_SCAM_FOLLOW_EST_FOLLOW;
+			}
+			// No estimate: release to the request's pairing.
+			if (l->shift != 0) {
+				f->old_shift = l->shift;
+				out |= LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
+			}
+			decide_copy(l);
+			leia_scam_relock_reset(&f->relock, 0);
+			return out;
 		}
-		// The stamps turned into copies: release to the request's pairing.
-		f->kind = LEIA_SCAM_STAMPS_COPY;
-		f->to_copy++;
-		f->last_real_gap_ns = f->relock.gap_ns;
-		out |= LEIA_SCAM_FOLLOW_TO_COPY;
-		if (l->shift != 0) {
-			f->old_shift = l->shift;
-			out |= LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
+		if (f->kind != LEIA_SCAM_STAMPS_COPY) {
+			return 0;
 		}
-		decide_copy(l);
-		leia_scam_relock_reset(&f->relock, 0);
-		return out;
+		if (!est) {
+			if (!f->estimating) {
+				return 0; // no sample, nothing followed: the request's pairing
+			}
+			// The followed estimate is gone (the device was still too long): release.
+			f->estimating = false;
+			f->est_losses++;
+			out |= LEIA_SCAM_FOLLOW_EST_LOST;
+			if (l->shift != 0) {
+				f->old_shift = l->shift;
+				out |= LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
+			}
+			decide_copy(l);
+			leia_scam_relock_reset(&f->relock, 0);
+			return out;
+		}
+		if (!f->estimating) {
+			f->estimating = true;
+			f->est_follows++;
+			leia_scam_relock_reset(&f->relock, l->shift);
+			out |= LEIA_SCAM_FOLLOW_EST_FOLLOW;
+		}
+		f->est_samples++;
+		int old_e = l->shift;
+		if (!leia_scam_relock_feed(&f->relock, left_ns, f->est_gap_ns, period_ns, &old_e)) {
+			return out;
+		}
+		f->old_shift = old_e;
+		l->shift = f->relock.shift;
+		l->residual_ns = f->relock.residual_ns;
+		judge(l, f->relock.gap_ns);
+		return out | LEIA_SCAM_FOLLOW_SHIFT_CHANGED;
 	}
 	if (f->kind == LEIA_SCAM_STAMPS_COPY) {
 		// Differing stamps again: follow again, from the shift in force.
 		f->kind = LEIA_SCAM_STAMPS_REAL;
 		f->to_real++;
+		f->estimating = false;
 		leia_scam_relock_reset(&f->relock, l->shift);
 		out |= LEIA_SCAM_FOLLOW_TO_REAL;
 	} else if (f->kind == LEIA_SCAM_STAMPS_PENDING) {
 		f->kind = LEIA_SCAM_STAMPS_REAL;
 	}
 	int old = l->shift;
-	if (!leia_scam_relock_feed(&f->relock, left_ns, right_ns - left_ns, period_ns, &old)) {
+	const bool changed = leia_scam_relock_feed(&f->relock, left_ns, right_ns - left_ns, period_ns, &old);
+	if (est && !f->cfg.sync_calibrated && f->relock.n >= LEIA_SCAM_RELOCK_WINDOW) {
+		// Real stamps win; the estimate is only checked against them.
+		const int64_t d = f->relock.gap_ns - f->est_gap_ns;
+		const int64_t lim = 3 * f->est_sigma_ns > LEIA_SCAM_FOLLOW_DISAGREE_MIN_NS ? 3 * f->est_sigma_ns
+		                                                                         : LEIA_SCAM_FOLLOW_DISAGREE_MIN_NS;
+		if (abs_i64(d) > lim) {
+			f->est_disagrees++;
+			f->disagree_ns = d;
+			out |= LEIA_SCAM_FOLLOW_EST_DISAGREE;
+		}
+	}
+	if (!changed) {
 		return out;
 	}
 	f->old_shift = old;

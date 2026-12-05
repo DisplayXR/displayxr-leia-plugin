@@ -93,6 +93,27 @@ leia_tsp_path_str(enum leia_tsp_path p)
 	case LEIA_TSP_PATH_TIMEOUT: return "wait-ran-out";
 	case LEIA_TSP_PATH_IMAGE: return "image";
 	case LEIA_TSP_PATH_DROPPED: return "dropped";
+	case LEIA_TSP_PATH_GAP_CORRECTED: return "gap-corrected";
 	default: return "?";
 	}
+}
+
+enum leia_tsp_gap_verdict
+leia_tsp_gap_offset(bool copies, int tracking_eye, int owner, bool est_usable, int64_t gap_rl_ns, int64_t *out_offset_ns)
+{
+	*out_offset_ns = 0;
+	if (!copies) {
+		return LEIA_TSP_GAP_REAL;
+	}
+	if ((owner != 0 && owner != 1) || (tracking_eye != 0 && tracking_eye != 1)) {
+		return LEIA_TSP_GAP_UNKNOWN;
+	}
+	if (owner == tracking_eye) {
+		return LEIA_TSP_GAP_OWN;
+	}
+	if (!est_usable) {
+		return LEIA_TSP_GAP_UNKNOWN;
+	}
+	*out_offset_ns = tracking_eye == 1 ? gap_rl_ns : -gap_rl_ns;
+	return LEIA_TSP_GAP_CORRECT;
 }
