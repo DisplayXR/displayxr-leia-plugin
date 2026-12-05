@@ -987,9 +987,16 @@ write_small_file(const std::string &path, const std::string &data)
  *
  */
 
+//! ACAMERA_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE values (NDK camera metadata).
+constexpr int kSensorSyncApproximate = 0;
+constexpr int kSensorSyncCalibrated = 1;
+
 struct pair_desc
 {
 	char logical_id[16]{};
+	//! The logical camera's sensor sync type (kSensorSync*), -1 = not declared.
+	//! Decides what identical per-lens stamps mean (leia_scam_follow_*).
+	int sync_type{-1};
 	char lens_a[16]{}, lens_b[16]{}; //!< the physical lenses, in the HAL's order
 	//! #505: the factory block's read state. Until it is final (not PENDING)
 	//! nothing below is derived and no pair is listed.
@@ -1947,6 +1954,8 @@ describe_v8_locked(ACameraManager *m, pair_desc &p)
 				ACameraMetadata_free(x);
 			}
 		}
+		uint8_t sync = 0;
+		p.sync_type = get_u8(lm, ACAMERA_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE, &sync) ? (int)sync : -1;
 		std::vector<int32_t> v;
 		if (get_i32(lm, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, v)) {
 			h.manual_sensor = std::find(v.begin(), v.end(), (int32_t)ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) !=
@@ -2006,10 +2015,14 @@ describe_v8_locked(ACameraManager *m, pair_desc &p)
 		ml += buf;
 	}
 	const leia_scam_control_caps &cc = p.ctl_caps;
-	SCAM_LOG_W("leia stereo camera (android): %s pair v8: %u mode(s): %s; %zu YUV / %zu JPEG size(s) on both "
-	           "lenses; controls 0x%x (focus modes 0x%x, %s, default %.2f D, min focus %.2f D %s%s, EV %.2f..%.2f "
+	SCAM_LOG_W("leia stereo camera (android): %s pair v8: sensor sync %s; %u mode(s): %s; %zu YUV / %zu JPEG "
+	           "size(s) on both lenses; controls 0x%x (focus modes 0x%x, %s, default %.2f D, min focus %.2f D %s%s, EV %.2f..%.2f "
 	           "step %.3f)%s",
-	           p.front ? "front" : "rear", p.n_modes, ml.c_str(), sizes.size(), jpegs.size(), cc.supported_controls,
+	           p.front ? "front" : "rear",
+	           p.sync_type == kSensorSyncCalibrated    ? "CALIBRATED"
+	           : p.sync_type == kSensorSyncApproximate ? "APPROXIMATE"
+	                                                   : "not declared",
+	           p.n_modes, ml.c_str(), sizes.size(), jpegs.size(), cc.supported_controls,
 	           cc.supported_focus_modes,
 	           p.hal_af ? "HAL AF (debug.dxr.leia.scam_hal_af=1)"
 	                    : "AF off, one logical distance drives both lenses",
@@ -2909,13 +2922,20 @@ struct xrt_plugin_stereo_camera
 	int64_t phase_t0{0};
 	std::atomic<int> phase_shift{0};          //!< right eye taken this many frames after the left
 	/*!
-	 * Re-lock after the lock decided (leia_scam_relock_*, res_mu): the gap is
-	 * followed on every stream request and the shift re-picked when it moved
-	 * past half a period. debug.dxr.leia.scam_phase_relock=0 = decide once.
+	 * The session's pairing decision after the lock (leia_scam_follow_*,
+	 * res_mu): the re-lock follows the gap on every stream request and re-picks
+	 * the shift when it moved past half a period; bit-identical per-lens stamps
+	 * are no sample, and while they last the shift is 0 (the request's pairing).
+	 * debug.dxr.leia.scam_phase_relock=0 = decide once;
+	 * debug.dxr.leia.scam_phase_copy_pin=0 = identical stamps count as a gap of 0.
 	 */
 	bool phase_relock{true};
-	leia_scam_relock relock{};
+	bool phase_copy_pin{true};
+	leia_scam_follow follow{};
 	leia_scam_relock_log relock_log{}; //!< WARN rate limit of shift changes, per open
+	leia_scam_relock_log stamps_log{}; //!< WARN rate limit of mid-session stamp kind changes, per open
+	//! Image-stamp cadence of the stream (res_mu): a stamp that moved to another clock. Log only.
+	leia_scam_cadence cadence{};
 	// The pairing's side of a shift change (pair_mu): the shift and the two
 	// eyes' image stamps of the last published pair. A pair under a new shift
 	// is published only when both stamps are past those (else dropped, counted).
@@ -4602,79 +4622,91 @@ read_hal_result(const ACameraMetadata *m, leia_scam_hal_result *r, int64_t *ts)
  * lenses' stamps are ever different (leia_scam_eye_times_tracker).
  */
 /*!
- * Under res_mu, HAL thread: one stream request's result into the re-lock
- * (leia_scam_relock_*) of a decided lock. The gap of a session can move after
- * the lock measured it (a slew of a fraction of a millisecond per second, seen
- * for tens of seconds on a front pair): when it moved past half a period the
- * shift follows it. A change goes to the pairing through phase_shift, like the
- * lock's own decision, with one WARN (rate-limited per open).
- */
-void
-phase_relock_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
-{
-	leia_scam_phase_lock &l = c->phase;
-	if (!c->phase_relock || !c->phase_enabled || !l.cfg.repair ||
-	    (l.state != LEIA_SCAM_PHASE_LOCKED && l.state != LEIA_SCAM_PHASE_ACCEPTED)) {
-		return;
-	}
-	if (!rec.have_left || !rec.have_right || !rec.left.have_timestamp || !rec.right.have_timestamp) {
-		return;
-	}
-	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
-	int old = l.shift;
-	if (!leia_scam_relock_feed(&c->relock, rec.left.timestamp, rec.right.timestamp - rec.left.timestamp, period,
-	                           &old)) {
-		return;
-	}
-	const leia_scam_relock &r = c->relock;
-	const int64_t old_residual = r.gap_ns + (int64_t)old * period;
-	l.shift = r.shift;
-	l.residual_ns = r.residual_ns;
-	const int64_t judged = l.cfg.judge_raw_gap ? r.gap_ns : r.residual_ns;
-	const int64_t judged_abs = judged < 0 ? -judged : judged;
-	l.state = judged_abs <= l.cfg.threshold_ns ? LEIA_SCAM_PHASE_LOCKED : LEIA_SCAM_PHASE_ACCEPTED;
-	c->phase_shift.store(r.shift);
-	uint32_t unlogged = 0;
-	if (leia_scam_relock_log_due(&c->relock_log, clock_ns(CLOCK_MONOTONIC), &unlogged)) {
-		SCAM_LOG_W("leia stereo camera (android): lens phase RE-PAIRED: R-L gap now %.3f ms (median of %u "
-		           "requests, %.0f s into the session), right eye %+d -> %+d frame, residual %.3f -> %.3f ms "
-		           "(period %.3f ms; %u change(s) this session, %u earlier one(s) not logged)",
-		           (double)r.gap_ns / 1e6, r.n, (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e9, old,
-		           r.shift, (double)old_residual / 1e6, (double)r.residual_ns / 1e6, (double)period / 1e6,
-		           r.switches, unlogged);
-	}
-}
-
-/*!
- * Under res_mu, HAL thread: one stream request's result into the lens-phase
- * lock (leia_scam_phase_*). On a decision: the pairing shift takes effect,
- * frames are released (or a restart is due), and one WARN says what happened.
- * Once decided, the re-lock follows the gap (phase_relock_locked).
+ * Under res_mu, HAL thread: one stream request's result into the session's
+ * pairing decision (leia_scam_follow_*): the lens-phase lock until it decided,
+ * the re-lock after. On the lock's decision the pairing shift takes effect,
+ * frames are released (or a restart is due), and one WARN says what happened
+ * (plus one when the session's per-lens stamps are copies of one stamp). On a
+ * re-lock change the shift goes to the pairing through phase_shift the same
+ * way, with one WARN (rate-limited per open).
  */
 void
 phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 {
 	const leia_scam_phase_action before = c->phase.state;
-	if (before != LEIA_SCAM_PHASE_MEASURING) {
-		phase_relock_locked(c, rec);
+	if (before == LEIA_SCAM_PHASE_MEASURING) {
+		c->phase_results++;
+	} else if (!c->phase_enabled) {
 		return;
 	}
-	c->phase_results++;
 	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
-	leia_scam_phase_action after;
-	if (rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp) {
-		after = leia_scam_phase_feed(&c->phase, rec.right.timestamp - rec.left.timestamp, period);
-	} else {
-		after = leia_scam_phase_pair_without_sample(&c->phase);
+	const bool have = rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp;
+	const int64_t logical = rec.have_logical && rec.logical.have_timestamp ? rec.logical.timestamp : rec.ts;
+	const uint32_t ev = leia_scam_follow_feed(&c->follow, &c->phase, have, logical, have ? rec.left.timestamp : 0,
+	                                          have ? rec.right.timestamp : 0, period);
+	const leia_scam_phase_lock &l = c->phase;
+	const double since_s = (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e9;
+	if ((ev & LEIA_SCAM_FOLLOW_DECIDED) == 0 && (ev & (LEIA_SCAM_FOLLOW_TO_COPY | LEIA_SCAM_FOLLOW_TO_REAL)) != 0) {
+		// The stamps changed kind mid-session: one WARN per change (rate-limited per open).
+		uint32_t unlogged = 0;
+		if (leia_scam_relock_log_due(&c->stamps_log, clock_ns(CLOCK_MONOTONIC), &unlogged)) {
+			if ((ev & LEIA_SCAM_FOLLOW_TO_COPY) != 0) {
+				SCAM_LOG_W("leia stereo camera (android): lens phase: the per-lens result stamps turned into COPIES "
+				           "of one stamp (%u identical in a row, %.0f s into the session; last measured R-L gap "
+				           "%.3f ms): the gap is UNKNOWN from here; pairing RELEASED to the request (right eye %+d "
+				           "-> +0 frame, not extrapolated); the tracking feed's stamps may be off by up to the gap "
+				           "(%u change(s) of kind this session, %u earlier one(s) not logged)",
+				           c->follow.copy_run, since_s, (double)c->follow.last_real_gap_ns / 1e6,
+				           (ev & LEIA_SCAM_FOLLOW_SHIFT_CHANGED) != 0 ? c->follow.old_shift : 0,
+				           c->follow.to_copy + c->follow.to_real, unlogged);
+			} else {
+				SCAM_LOG_W("leia stereo camera (android): lens phase: the per-lens result stamps DIFFER again (%.0f s "
+				           "into the session, R-L %.3f ms): the gap is followed again from right eye %+d frame (%u "
+				           "change(s) of kind this session, %u earlier one(s) not logged)",
+				           since_s, (double)(rec.right.timestamp - rec.left.timestamp) / 1e6, l.shift,
+				           c->follow.to_copy + c->follow.to_real, unlogged);
+			}
+		}
+		if ((ev & LEIA_SCAM_FOLLOW_SHIFT_CHANGED) != 0 && (ev & LEIA_SCAM_FOLLOW_TO_COPY) != 0) {
+			c->phase_shift.store(l.shift);
+			return;
+		}
 	}
-	if (after == LEIA_SCAM_PHASE_MEASURING) {
+	if ((ev & LEIA_SCAM_FOLLOW_SHIFT_CHANGED) != 0) {
+		const leia_scam_relock &r = c->follow.relock;
+		const int64_t old_residual = r.gap_ns + (int64_t)c->follow.old_shift * period;
+		c->phase_shift.store(r.shift);
+		uint32_t unlogged = 0;
+		if (leia_scam_relock_log_due(&c->relock_log, clock_ns(CLOCK_MONOTONIC), &unlogged)) {
+			SCAM_LOG_W("leia stereo camera (android): lens phase RE-PAIRED: R-L gap now %.3f ms (median of %u "
+			           "requests, %.0f s into the session), right eye %+d -> %+d frame, residual %.3f -> %.3f ms "
+			           "(period %.3f ms; %u change(s) this session, %u earlier one(s) not logged)",
+			           (double)r.gap_ns / 1e6, r.n, since_s, c->follow.old_shift, r.shift,
+			           (double)old_residual / 1e6, (double)r.residual_ns / 1e6, (double)period / 1e6, r.switches,
+			           unlogged);
+		}
 		return;
 	}
-	const leia_scam_phase_lock &l = c->phase;
+	if ((ev & LEIA_SCAM_FOLLOW_DECIDED) == 0) {
+		return;
+	}
+	const leia_scam_phase_action after = l.state;
 	const double ms = (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e6;
-	if (leia_scam_phase_stamps_identical(&l)) {
-		SCAM_LOG_W("leia stereo camera (android): lens phase: identical stamps on all %u samples: hardware sync or "
-		           "a shared stamp, not distinguishable",
+	if (c->follow.kind == LEIA_SCAM_STAMPS_COPY) {
+		SCAM_LOG_W("leia stereo camera (android): lens phase: the two lenses' result stamps are COPIES of one "
+		           "stamp (%s; %u identical, %u real sample(s)), and the pair does not declare calibrated sensor "
+		           "sync: the R-L capture gap is UNKNOWN; pairing %s; the tracking feed's stamps may be off by up "
+		           "to that gap",
+		           c->follow.copy_of_logical ? "= the shared image stamp" : "equal to each other, not to the image",
+		           c->follow.copies, l.n,
+		           c->phase_copy_pin && c->phase_relock
+		               ? "PINNED to the request (right eye +0 frame) until the stamps differ again "
+		                 "(debug.dxr.leia.scam_phase_copy_pin=0: identical stamps count as a gap of 0)"
+		               : "on identical stamps as a gap of 0 (debug.dxr.leia.scam_phase_copy_pin=0 or "
+		                 "scam_phase_relock=0)");
+	} else if (c->follow.kind == LEIA_SCAM_STAMPS_SYNCED) {
+		SCAM_LOG_W("leia stereo camera (android): lens phase: identical stamps on all %u samples on a pair that "
+		           "declares calibrated sensor sync: the lenses start together",
 		           l.n);
 	}
 	switch (after) {
@@ -4693,14 +4725,17 @@ phase_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 		break;
 	default:
 		SCAM_LOG_W("leia stereo camera (android): lens phase %s: R-L gap %.3f ms, right eye %+d frame -> accepted "
-		           "%.3f ms after %u restart(s) (threshold %.2f ms, best seen %.3f ms, %.0f ms this session)",
+		           "%.3f ms after %u restart(s) (threshold %.2f ms, best seen %.3f ms, %.0f ms this session); %s",
 		           after == LEIA_SCAM_PHASE_LOCKED ? "LOCKED" : "ACCEPTED over the threshold",
 		           (double)l.gap_ns / 1e6, l.shift, (double)l.residual_ns / 1e6, l.reopens,
-		           (double)l.cfg.threshold_ns / 1e6, (double)l.best_abs_ns / 1e6, ms);
+		           (double)l.cfg.threshold_ns / 1e6, (double)l.best_abs_ns / 1e6, ms,
+		           leia_scam_follow_active(&c->follow, &l)
+		               ? "the shift now FOLLOWS the gap (nearest frame, hysteresis)"
+		               : (!c->phase_relock ? "decided once (debug.dxr.leia.scam_phase_relock=0)"
+		                                   : "not followed"));
 		break;
 	}
 	c->phase_shift.store(after == LEIA_SCAM_PHASE_REOPEN ? 0 : l.shift);
-	leia_scam_relock_reset(&c->relock, after == LEIA_SCAM_PHASE_REOPEN ? 0 : l.shift);
 	if (after != LEIA_SCAM_PHASE_REOPEN) {
 		c->phase_hold.store(false);
 		c->phase_settling.store(false);
@@ -5053,6 +5088,39 @@ capture_completed(xrt_plugin_stereo_camera *c,
 	}
 }
 
+/*!
+ * Under res_mu, HAL thread: one stream request's image stamp into the cadence
+ * check (leia_scam_cadence_*). The first jump of the stamp clock in a session
+ * gets one WARN; every one is counted in the 10 s pairing line. Log only.
+ */
+void
+cadence_feed_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
+{
+	if (rec.ts == 0) {
+		return;
+	}
+	const int64_t period = c->period_atomic.load(std::memory_order_relaxed);
+	int64_t off = 0;
+	const leia_scam_cadence_event ev = leia_scam_cadence_feed(&c->cadence, rec.ts, period, &off);
+	if (ev == LEIA_SCAM_CADENCE_NONE || c->cadence.steps + c->cadence.paired != 1) {
+		return;
+	}
+	const leia_scam_cadence &cd = c->cadence;
+	char iv[64];
+	if (ev == LEIA_SCAM_CADENCE_STEP) {
+		snprintf(iv, sizeof(iv), "interval %.3f ms", (double)cd.last_intervals_ns[0] / 1e6);
+	} else {
+		snprintf(iv, sizeof(iv), "intervals %.3f / %.3f ms", (double)cd.last_intervals_ns[0] / 1e6,
+		         (double)cd.last_intervals_ns[1] / 1e6);
+	}
+	SCAM_LOG_W("leia stereo camera (android): image stamps: the stamp clock %s by %.3f ms (%s at a period of %.3f "
+	           "ms, %.0f s into the session; per-lens stamps %s): the shared stamp was taken from another clock. "
+	           "Pairing unchanged; later ones are counted in the 10 s pairing line",
+	           ev == LEIA_SCAM_CADENCE_STEP ? "STEPPED" : "jumped and came back", (double)off / 1e6, iv,
+	           (double)period / 1e6, (double)(clock_ns(CLOCK_MONOTONIC) - c->phase_t0) / 1e9,
+	           leia_scam_stamp_kind_str(c->follow.kind));
+}
+
 //! Under res_mu: @p rec into the lens-phase lock, the statistics and the ring.
 void
 store_result_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
@@ -5060,6 +5128,7 @@ store_result_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 	const bool from_still = rec.from_still;
 	if (!from_still) {
 		phase_feed_locked(c, rec);
+		cadence_feed_locked(c, rec);
 	}
 	if (!from_still && rec.have_left && rec.have_right && rec.left.have_timestamp && rec.right.have_timestamp) {
 		leia_scam_eye_times_observe(&c->eye_times, rec.left.timestamp, rec.right.timestamp);
@@ -6096,9 +6165,11 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 	c->phase_results = 0;
 	c->phase_pairs_held.store(0);
 	c->phase_shift.store(0);
-	leia_scam_relock_reset(&c->relock, 0); // a new session, a new phase: follow it once its lock decided
+	leia_scam_follow_session(&c->follow); // a new session, a new phase: follow it once its lock decided
+	leia_scam_cadence_reset(&c->cadence);
 	if (kind == phase_start::START) {
 		c->relock_log = leia_scam_relock_log{};
+		c->stamps_log = leia_scam_relock_log{};
 	}
 	c->phase_reopen_due.store(false);
 	if (!c->phase_enabled) {
@@ -6378,9 +6449,19 @@ report_pairing(xrt_plugin_stereo_camera *c)
 	bool indep;
 	char phase[160];
 	char relock[200];
+	char cadence[160];
 	{
 		std::lock_guard<std::mutex> lk(c->res_mu);
 		const leia_scam_phase_lock &l = c->phase;
+		const leia_scam_cadence &cd = c->cadence;
+		snprintf(cadence, sizeof(cadence),
+		         "image stamps: per-lens %s, %u step(s) / %u paired jump(s) of the stamp clock this session%s",
+		         leia_scam_stamp_kind_str(c->follow.kind), cd.steps, cd.paired,
+		         cd.steps + cd.paired > 0 ? " (last offset" : "");
+		if (cd.steps + cd.paired > 0) {
+			const size_t used = strlen(cadence);
+			snprintf(cadence + used, sizeof(cadence) - used, " %.3f ms)", (double)cd.last_offset_ns / 1e6);
+		}
 		snprintf(phase, sizeof(phase), "lens phase %s, right eye %+d frame, accepted R-L %.3f ms (session gap %.3f ms, "
 		         "%u restart(s))",
 		         l.state == LEIA_SCAM_PHASE_MEASURING  ? "measuring"
@@ -6389,8 +6470,12 @@ report_pairing(xrt_plugin_stereo_camera *c)
 		         : l.state == LEIA_SCAM_PHASE_UNKNOWN   ? "unknown (no per-lens stamps)"
 		                                                : "restarting",
 		         l.shift, (double)l.residual_ns / 1e6, (double)l.gap_ns / 1e6, l.reopens);
-		const leia_scam_relock &r = c->relock;
-		if (!c->phase_relock) {
+		const leia_scam_relock &r = c->follow.relock;
+		if (c->follow.kind == LEIA_SCAM_STAMPS_COPY && c->phase_copy_pin) {
+			snprintf(relock, sizeof(relock), "per-lens stamps are COPIES: gap unknown, shift pinned at 0 (%u "
+			         "identical this session, %u real->copy / %u copy->real)", c->follow.copies, c->follow.to_copy,
+			         c->follow.to_real);
+		} else if (!c->phase_relock) {
 			snprintf(relock, sizeof(relock), "re-lock off (decided once)");
 		} else if (r.n == 0) {
 			snprintf(relock, sizeof(relock), "re-lock idle");
@@ -6411,10 +6496,10 @@ report_pairing(xrt_plugin_stereo_camera *c)
 	}
 	SCAM_LOG_W("leia stereo camera (android): pairing (10 s): R-L image stamp min/med/max %s; R-L physical result "
 	           "stamp %s; image-physical L %s, R %s; tolerance %.2f ms (period %.3f ms); %llu rejected over "
-	           "tolerance; dropped unpaired L %llu R %llu; per-eye times %s; %s; %s",
+	           "tolerance; dropped unpaired L %llu R %llu; per-eye times %s; %s; %s; %s",
 	           img.c_str(), phys.c_str(), ivp_l.c_str(), ivp_r.c_str(), (double)tol / 1e6, (double)period / 1e6,
 	           (unsigned long long)rej, (unsigned long long)un_l, (unsigned long long)un_r,
-	           indep ? "REPORTED (independent stamps)" : "withheld (stamps not independent)", phase, relock);
+	           indep ? "REPORTED (independent stamps)" : "withheld (stamps not independent)", phase, relock, cadence);
 }
 
 //! Before a still: the medians the still is compared against.
@@ -7429,6 +7514,14 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 #ifdef LEIA_SCAM_V8
 		c->phase_enabled = prop_bool("debug.dxr.leia.scam_phase", true);
 		c->phase_relock = prop_bool("debug.dxr.leia.scam_phase_relock", true);
+		c->phase_copy_pin = prop_bool("debug.dxr.leia.scam_phase_copy_pin", true);
+		{
+			leia_scam_follow_cfg fc{};
+			fc.follow = c->phase_relock;
+			fc.copy_pin = c->phase_copy_pin;
+			fc.sync_calibrated = c->desc.sync_type == kSensorSyncCalibrated;
+			leia_scam_follow_init(&c->follow, &fc);
+		}
 		c->early_preview = prop_bool("debug.dxr.leia.scam_early_preview", true);
 		{
 			const std::string r = prop_str("debug.dxr.leia.scam_still_rephase", "repair");

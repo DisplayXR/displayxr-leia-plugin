@@ -491,9 +491,30 @@ add_test(NAME test_camera_access_gate COMMAND test_camera_access_gate)
 # gap), with hysteresis: margin, dwell, hold-off; reset per session.
 add_executable(test_stereo_camera_android_relock
     ../drv_leia_android/tests/test_stereo_camera_android_relock.c
-    ../drv_leia_android/leia_stereo_camera_android_relock.c)
+    ../drv_leia_android/leia_stereo_camera_android_relock.c
+    ../drv_leia_android/leia_stereo_camera_android_modes.c
+    ../drv_leia_android/leia_stereo_camera_android_calib.c)
 target_include_directories(test_stereo_camera_android_relock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+target_link_libraries(test_stereo_camera_android_relock PRIVATE m)
 add_test(NAME test_stereo_camera_android_relock COMMAND test_stereo_camera_android_relock)
+
+# --- Host unit test: Android stereo camera, the session's pairing decision ---
+# Whole simulated sessions (start-up transient, a gap crossing 0 either way, a
+# sawtooth wrap, a lens timing step, noise, per-lens stamps that are copies
+# from the start or turn into copies mid-session) through lock + re-lock.
+# The DECIDE_ONCE build runs the same profiles with the old decide-once
+# behaviour and must FAIL: it is built (not run) so it keeps compiling.
+foreach(_variant follow follow_decide_once)
+    add_executable(test_stereo_camera_android_${_variant}
+        ../drv_leia_android/tests/test_stereo_camera_android_follow.c
+        ../drv_leia_android/leia_stereo_camera_android_relock.c
+        ../drv_leia_android/leia_stereo_camera_android_modes.c
+        ../drv_leia_android/leia_stereo_camera_android_calib.c)
+    target_include_directories(test_stereo_camera_android_${_variant} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+    target_link_libraries(test_stereo_camera_android_${_variant} PRIVATE m)
+endforeach()
+target_compile_definitions(test_stereo_camera_android_follow_decide_once PRIVATE TEST_DECIDE_ONCE)
+add_test(NAME test_stereo_camera_android_follow COMMAND test_stereo_camera_android_follow)
 
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.

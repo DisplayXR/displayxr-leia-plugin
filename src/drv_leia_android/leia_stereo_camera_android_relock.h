@@ -22,9 +22,9 @@
  *    distance of the gap from their midpoint, so the switch happens P / 16
  *    past half a period (2.1 ms at 30 fps, 1.0 ms at 60, 0.7 ms at 90; the
  *    1 ms floor only binds above 125 fps). That is well above the scatter of
- *    a module's physical stamps (tens of microseconds), and the median absorbs
- *    the odd request whose two lenses carry one shared stamp (a gap of
- *    exactly 0) as long as they are fewer than half the window.
+ *    a module's physical stamps (tens of microseconds). A request whose two
+ *    lenses carry one shared stamp is not fed at all (leia_scam_follow_*,
+ *    below): it says nothing about the gap.
  *  - dwell: the other shift must stay better by that margin for
  *    LEIA_SCAM_RELOCK_DWELL_NS (1 s, 30 to 90 consecutive requests) of sensor
  *    time. At the slew seen (about 0.3 ms/s) that delays a due switch by about
@@ -46,6 +46,8 @@
  */
 
 #pragma once
+
+#include "leia_stereo_camera_android_modes.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -131,6 +133,170 @@ struct leia_scam_relock_log
  */
 bool
 leia_scam_relock_log_due(struct leia_scam_relock_log *g, int64_t now_ns, uint32_t *out_unlogged);
+
+
+/*
+ *
+ * The session's pairing decision, start to end (leia_scam_follow_*).
+ *
+ * One stream request's result at a time: until the lock decided it goes to the
+ * lock (leia_scam_phase_*), and the lock's choice is where the pairing starts;
+ * from then on it goes to the re-lock above, so the shift is the nearest frame
+ * in capture time for the whole session, with the hysteresis above. Nothing
+ * assumes the gap is monotonic, settles, or stays within its start-up value:
+ * it may cross 0 and keep going, in either direction, and the shift follows
+ * it through -1, 0, +1 (a gap that moves past +-1.5 periods leaves the range
+ * of the pending queue; the residual is then over half a period until the
+ * HAL's own request pairing brings it back). That is the default;
+ * cfg.follow = false is the old behaviour (decide once).
+ *
+ * The gap is only known from requests whose two lenses' results carry their
+ * OWN start of exposure. Some HALs, on a pair whose sync type is not
+ * CALIBRATED, report one stamp for both lenses (usually the shared, logical
+ * one) for a whole session, or from some point in a session on: the two
+ * per-lens stamps are then bit-identical while the lenses' frames still start
+ * apart. A request whose two stamps are identical therefore says NOTHING about
+ * the gap (cfg.copy_pin, the default): it is not a sample of 0, it is no
+ * sample. Two stamps that differ, by however little, are a real sample. On a
+ * pair that declares CALIBRATED sync, identical stamps are a real gap of 0.
+ *
+ *  - A session whose first cfg.samples stamped requests are all copies is
+ *    COPY from the start: the lock decides shift 0 (pairs as the requests
+ *    deliver them), the gap unknown.
+ *  - A REAL session that sees LEIA_SCAM_FOLLOW_COPY_RUN copies in a row turns
+ *    COPY: the shift is RELEASED to 0, not held. The last real gap is not
+ *    extrapolated: its drift is not known to be steady (a lens can step its
+ *    timing by several ms) and a held shift that went stale is a whole frame
+ *    wrong, while 0 is the HAL's own pairing, the same as a session that was
+ *    COPY from the start.
+ *  - A COPY session whose stamps differ again is REAL again: the re-lock
+ *    starts over from the shift in force and follows once it has a window.
+ *
+ * Until a live estimate of the gap exists (from the image content and the
+ * device's rotation, not from stamps), a COPY session's gap is unknown and
+ * its pairing is the request's.
+ *
+ */
+
+//! What the per-lens stamps of a session are, now.
+enum leia_scam_stamp_kind
+{
+	LEIA_SCAM_STAMPS_PENDING = 0, //!< the lock has not decided yet (or the HAL gives no per-lens stamps)
+	LEIA_SCAM_STAMPS_REAL = 1,    //!< the lenses' own start-of-exposure stamps: the gap is measured
+	LEIA_SCAM_STAMPS_COPY = 2,    //!< one stamp copied to both lenses, sync not CALIBRATED: the gap is unknown
+	LEIA_SCAM_STAMPS_SYNCED = 3,  //!< identical stamps on a pair that declares CALIBRATED sync: the gap is 0
+};
+
+//! Identical-stamp requests in a row that turn a REAL session COPY (0.5 s at 30 fps).
+#define LEIA_SCAM_FOLLOW_COPY_RUN 15u
+
+struct leia_scam_follow_cfg
+{
+	bool follow;          //!< keep following the gap after the lock decided (debug.dxr.leia.scam_phase_relock)
+	bool copy_pin;        //!< identical stamps are no sample (debug.dxr.leia.scam_phase_copy_pin; off: a gap of 0)
+	bool sync_calibrated; //!< the logical camera declares CALIBRATED sensor sync
+};
+
+//! leia_scam_follow_feed() result bits.
+#define LEIA_SCAM_FOLLOW_DECIDED (1u << 0)       //!< the lock decided on this request (l->state is no longer MEASURING)
+#define LEIA_SCAM_FOLLOW_SHIFT_CHANGED (1u << 1) //!< the shift moved (f->old_shift: from what)
+#define LEIA_SCAM_FOLLOW_TO_COPY (1u << 2)       //!< the stamps are COPY now (from the start with DECIDED, else mid-session)
+#define LEIA_SCAM_FOLLOW_TO_REAL (1u << 3)       //!< the stamps were COPY and differ again: followed again
+
+struct leia_scam_follow
+{
+	struct leia_scam_follow_cfg cfg;
+	struct leia_scam_relock relock;
+	enum leia_scam_stamp_kind kind;
+	bool copy_of_logical; //!< the last identical pair of stamps also equalled the logical stamp
+	uint32_t copy_run;    //!< identical-stamp requests in a row
+	uint32_t copies;      //!< identical-stamp requests this session
+	uint32_t to_copy;     //!< REAL -> COPY transitions this session (the start not counted)
+	uint32_t to_real;     //!< COPY -> REAL transitions this session
+	int64_t last_real_gap_ns; //!< the re-lock's gap when the stamps last turned COPY (log only)
+	int old_shift;        //!< with LEIA_SCAM_FOLLOW_SHIFT_CHANGED: the shift before
+};
+
+//! A fresh follower (an open): nothing known.
+void
+leia_scam_follow_init(struct leia_scam_follow *f, const struct leia_scam_follow_cfg *cfg);
+
+//! A new capture session (its lock starts over, leia_scam_phase_init / _restart): forget the old one.
+void
+leia_scam_follow_session(struct leia_scam_follow *f);
+
+/*!
+ * One stream request's result. @p have_stamps: both lenses' results carry a
+ * SENSOR_TIMESTAMP (@p left_ns, @p right_ns, BOOTTIME); @p logical_ns is the
+ * logical result's (the image stamp; 0 = none). @p period_ns: the frame period
+ * now (<= 0 = unknown). Drives @p l while it measures and the re-lock after;
+ * on a change l->shift / l->residual_ns / l->state follow it, as the lock's
+ * own decision would have set them. Returns LEIA_SCAM_FOLLOW_* bits.
+ */
+uint32_t
+leia_scam_follow_feed(struct leia_scam_follow *f,
+                      struct leia_scam_phase_lock *l,
+                      bool have_stamps,
+                      int64_t logical_ns,
+                      int64_t left_ns,
+                      int64_t right_ns,
+                      int64_t period_ns);
+
+//! True when the re-lock is following this session's gap now (on, the lock decided, the stamps not COPY).
+bool
+leia_scam_follow_active(const struct leia_scam_follow *f, const struct leia_scam_phase_lock *l);
+
+//! Short name of a stamp kind, for logs.
+const char *
+leia_scam_stamp_kind_str(enum leia_scam_stamp_kind k);
+
+/*
+ *
+ * Image-stamp cadence (leia_scam_cadence_*): a stamp that moved to another
+ * clock. The image stamps of a stream are periodic. When the HAL takes the
+ * shared stamp from the other lens, mid-session, the stamps move by up to the
+ * lenses' gap: one interval off the period by d (the stamps stay moved: a
+ * STEP of d), or two in a row off by d and -d (one stamp, or a short run,
+ * taken from the other lens: PAIRED, as 5 / 61 ms at a 33 ms period). Either
+ * is evidence about the stamps, not the lenses. A dropped frame (an interval
+ * of 2, 3 ... periods) is neither. Log only: the pairing does not use it.
+ *
+ */
+
+enum leia_scam_cadence_event
+{
+	LEIA_SCAM_CADENCE_NONE = 0,
+	LEIA_SCAM_CADENCE_STEP = 1,   //!< the stamps moved by out_offset and stayed there
+	LEIA_SCAM_CADENCE_PAIRED = 2, //!< an interval off by out_offset, the next off by about -out_offset
+};
+
+struct leia_scam_cadence
+{
+	int64_t last_ns;    //!< the last stamp (0 = none)
+	bool pending;       //!< the last interval was off the period (not a drop)
+	int64_t pending_dev_ns; //!< by how much (interval - period)
+	int64_t pending_interval_ns;
+	uint32_t steps, paired; //!< this session
+	int64_t last_offset_ns; //!< the last event's offset
+	int64_t last_intervals_ns[2]; //!< the last event's two intervals (the second 0 for a STEP)
+};
+
+//! A new session: forget the stamps.
+void
+leia_scam_cadence_reset(struct leia_scam_cadence *c);
+
+//! max(@p period_ns / 8, 1 ms): how far off the period an interval may be and still be regular.
+int64_t
+leia_scam_cadence_tolerance_ns(int64_t period_ns);
+
+/*!
+ * One stream request's image stamp @p ts_ns (in order; a repeated or older one
+ * is ignored), at frame period @p period_ns (<= 0: unknown, the stamp is only
+ * remembered). Returns the event the stamp completes; @p out_offset_ns (may be
+ * NULL) gets its offset.
+ */
+enum leia_scam_cadence_event
+leia_scam_cadence_feed(struct leia_scam_cadence *c, int64_t ts_ns, int64_t period_ns, int64_t *out_offset_ns);
 
 #ifdef __cplusplus
 }
