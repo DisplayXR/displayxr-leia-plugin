@@ -29,6 +29,7 @@
 #include "leia_vk_weaver.h"
 
 #include "util/u_logging.h"
+#include "leia_sr_serialize.h"
 
 #include <sr/weaver/vkweaver.h>
 
@@ -75,8 +76,10 @@ impl_create(void *create_fn,
 	// The SR SDK throws from construction paths on some failures rather than
 	// returning an error code; never let that cross the plug-in's C ABI.
 	try {
-		rc = reinterpret_cast<create_vulkan_weaver_fn>(create_fn)(
-		    *context, device, physical_device, graphics_queue, command_pool, window, &weaver);
+		rc = leia_sr_serialized([&] {
+			return reinterpret_cast<create_vulkan_weaver_fn>(create_fn)(
+			    *context, device, physical_device, graphics_queue, command_pool, window, &weaver);
+		});
 	} catch (...) {
 		if (out_err != nullptr) {
 			*out_err = -1;
@@ -98,7 +101,7 @@ void
 impl_destroy(void *raw)
 {
 	if (raw != nullptr) {
-		as_weaver(raw)->destroy();
+		leia_sr_serialized([&] { as_weaver(raw)->destroy(); });
 	}
 }
 

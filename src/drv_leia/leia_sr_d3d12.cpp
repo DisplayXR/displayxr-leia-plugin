@@ -16,6 +16,7 @@
 #include "leia_sr_presence_win.h" // per-display user presence (SR event 20)
 #include "util/u_logging.h"
 #include "os/os_time.h"
+#include "leia_sr_serialize.h"
 
 #include <sr/weaver/dx12weaver.h>
 #include <sr/world/display/display.h>
@@ -229,7 +230,7 @@ create_sr_context(double max_time, leiasr_d3d12 &sr)
 	// Create SR context.
 	while (sr.context == nullptr) {
 		try {
-			sr.context = SR::SRContext::create();
+			sr.context = leia_sr_serialized([&] { return SR::SRContext::create(); });
 			break;
 		} catch (SR::ServerNotAvailableException &e) {
 			(void)e;
@@ -377,7 +378,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d12 &sr)
 		sr.bind_display_id = plan.display_id;
 	}
 	if (!queried) {
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -435,7 +436,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d12 &sr)
 			head = &routing;
 		}
 		ci.pNext = head;
-		wr = srCreateWeaverDX12(sr.instance_v2, &ci, &sr.weaver_v2);
+		wr = leia_sr_serialized([&] { return srCreateWeaverDX12(sr.instance_v2, &ci, &sr.weaver_v2); });
 		if (SR_SUCCEEDED(wr) && sr.weaver_v2 != nullptr) {
 			break;
 		}
@@ -454,7 +455,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d12 &sr)
 		}
 	}
 #else
-	wr = srCreateWeaverDX12(sr.instance_v2, &ci, &sr.weaver_v2);
+	wr = leia_sr_serialized([&] { return srCreateWeaverDX12(sr.instance_v2, &ci, &sr.weaver_v2); });
 #endif
 	sr.external_routed = plan.routing_external;
 	// The SDK can only subclass a window of THIS process. A window owned by
@@ -481,7 +482,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d12 &sr)
 	if (!SR_SUCCEEDED(wr) || sr.weaver_v2 == nullptr) {
 		U_LOG_E("srCreateWeaverDX12 failed: %s (%d)", leia_sr_v2_result_str(wr), (int)wr);
 		sr.weaver_v2 = nullptr;
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -511,9 +512,9 @@ create_v2(double max_time, void *hwnd, leiasr_d3d12 &sr)
 	}
 	if (!pin_viewer && !leia_sr_v2_initialize(sr.instance_v2)) {
 		leia_sr_presence_monitor_destroy(&sr.presence);
-		srDestroyWeaver(sr.weaver_v2);
+		leia_sr_serialized([&] { return srDestroyWeaver(sr.weaver_v2); });
 		sr.weaver_v2 = nullptr;
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -1216,7 +1217,7 @@ leiasr_d3d12_create_impl(double max_time,
 		}
 		if (result != WeaverErrorCode::WeaverSuccess) {
 			U_LOG_E("Failed to create SR D3D12 weaver: %d", (int)result);
-			SR::SRContext::deleteSRContext(sr->context);
+			leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(sr->context); });
 			delete sr;
 			return XRT_ERROR_DEVICE_CREATION_FAILED;
 		}
@@ -1429,17 +1430,17 @@ leiasr_d3d12_destroy(struct leiasr_d3d12 **leiasr_ptr)
 			if (sr->lens_bound) {
 				(void)srLensDisable(sr->lens_v2);
 			}
-			srDestroyLens(sr->lens_v2);
+			leia_sr_serialized([&] { return srDestroyLens(sr->lens_v2); });
 			sr->lens_v2 = nullptr;
 			sr->lens_bound = false;
 		}
 		// A sense on instance_v2: before the instance.
 		leia_sr_presence_monitor_destroy(&sr->presence);
-		srDestroyWeaver(sr->weaver_v2);
+		leia_sr_serialized([&] { return srDestroyWeaver(sr->weaver_v2); });
 		sr->weaver_v2 = nullptr;
 
 		if (sr->instance_v2 != nullptr) {
-			srDestroyInstance(sr->instance_v2);
+			leia_sr_serialized([&] { return srDestroyInstance(sr->instance_v2); });
 			sr->instance_v2 = nullptr;
 		}
 
@@ -1455,13 +1456,13 @@ leiasr_d3d12_destroy(struct leiasr_d3d12 **leiasr_ptr)
 
 	// Destroy weaver
 	if (sr->weaver != nullptr) {
-		sr->weaver->destroy();
+		leia_sr_serialized([&] { sr->weaver->destroy(); });
 		sr->weaver = nullptr;
 	}
 
 	// Destroy context
 	if (sr->context != nullptr) {
-		SR::SRContext::deleteSRContext(sr->context);
+		leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(sr->context); });
 		sr->context = nullptr;
 	}
 

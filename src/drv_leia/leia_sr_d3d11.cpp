@@ -19,6 +19,7 @@
 #include "leia_sr_lens_gate.h"   // #541: the lens belongs to its instance
 #include "util/u_logging.h"
 #include "os/os_time.h"
+#include "leia_sr_serialize.h"
 
 #include <sr/weaver/dx11weaver.h>
 #include <sr/world/display/display.h>
@@ -452,7 +453,7 @@ create_sr_context(double max_time, leiasr_d3d11 &sr)
 	// Create SR context.
 	while (sr.context == nullptr) {
 		try {
-			sr.context = SR::SRContext::create();
+			sr.context = leia_sr_serialized([&] { return SR::SRContext::create(); });
 			break;
 		} catch (SR::ServerNotAvailableException &e) {
 			// Ignore errors because SR may be starting-up.
@@ -611,7 +612,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 		sr.bind_display_id = plan.display_id;
 	}
 	if (!queried) {
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -672,7 +673,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 			head = &routing;
 		}
 		ci.pNext = head;
-		wr = srCreateWeaverDX11(sr.instance_v2, &ci, &sr.weaver_v2);
+		wr = leia_sr_serialized([&] { return srCreateWeaverDX11(sr.instance_v2, &ci, &sr.weaver_v2); });
 		if (SR_SUCCEEDED(wr) && sr.weaver_v2 != nullptr) {
 			break;
 		}
@@ -691,7 +692,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 		}
 	}
 #else
-	wr = srCreateWeaverDX11(sr.instance_v2, &ci, &sr.weaver_v2);
+	wr = leia_sr_serialized([&] { return srCreateWeaverDX11(sr.instance_v2, &ci, &sr.weaver_v2); });
 #endif
 	sr.external_routed = plan.routing_external;
 	// The SDK can only subclass a window of THIS process. A window owned by
@@ -720,7 +721,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 	if (!SR_SUCCEEDED(wr) || sr.weaver_v2 == nullptr) {
 		U_LOG_E("srCreateWeaverDX11 failed: %s (%d)", leia_sr_v2_result_str(wr), (int)wr);
 		sr.weaver_v2 = nullptr;
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -805,9 +806,9 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 		// before it, never after.
 		leia_sr_predict_trace_destroy(&sr.trace);
 		leia_sr_presence_monitor_destroy(&sr.presence);
-		srDestroyWeaver(sr.weaver_v2);
+		leia_sr_serialized([&] { return srDestroyWeaver(sr.weaver_v2); });
 		sr.weaver_v2 = nullptr;
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -1477,7 +1478,7 @@ lens_v2_switch_locked(leiasr_d3d11 *sr, leia::lens_gate &gate, bool enable)
 		// the wrapper alone and the hint stays the live instance's (a bound
 		// lens's vote is context-owned and survives it).
 		const bool was_bound = sr->lens_bound;
-		srDestroyLens(sr->lens_v2);
+		leia_sr_serialized([&] { return srDestroyLens(sr->lens_v2); });
 		sr->lens_v2 = nullptr;
 		sr->lens_bound = false;
 		leia_sr_v2_create_lens(sr->instance_v2, sr->lens_bind_display_id, &sr->lens_v2);
@@ -1623,7 +1624,7 @@ lens_retire(leiasr_d3d11 *sr)
 			if (sr->lens_bound) {
 				(void)srLensDisable(sr->lens_v2);
 			}
-			srDestroyLens(sr->lens_v2);
+			leia_sr_serialized([&] { return srDestroyLens(sr->lens_v2); });
 			sr->lens_v2 = nullptr;
 			sr->lens_bound = false;
 		}
@@ -1943,7 +1944,7 @@ create_weaver_attempt(leiasr_d3d11 *sr, double max_time, void *hwnd)
 			// create_sr_context can fail AFTER the context exists (display
 			// never became ready) — clean the partial so a retry starts fresh.
 			if (sr->context != nullptr) {
-				SR::SRContext::deleteSRContext(sr->context);
+				leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(sr->context); });
 				sr->context = nullptr;
 			}
 			return false;
@@ -1954,16 +1955,15 @@ create_weaver_attempt(leiasr_d3d11 *sr, double max_time, void *hwnd)
 		// HWND. See LeiaInc/LeiaSR@a8a9fb9 for the pattern.
 		DPI_AWARENESS_CONTEXT oldDpiCtx =
 		    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-		WeaverErrorCode result = SR::CreateDX11Weaver(sr->context,
-		                                               sr->d3d11_context,
-		                                               static_cast<HWND>(hwnd),
-		                                               &sr->weaver);
+		WeaverErrorCode result = leia_sr_serialized([&] {
+			return SR::CreateDX11Weaver(sr->context, sr->d3d11_context, static_cast<HWND>(hwnd), &sr->weaver);
+		});
 		if (oldDpiCtx != NULL) {
 			SetThreadDpiAwarenessContext(oldDpiCtx);
 		}
 		if (result != WeaverErrorCode::WeaverSuccess) {
 			U_LOG_E("Failed to create SR D3D11 weaver: %d", (int)result);
-			SR::SRContext::deleteSRContext(sr->context);
+			leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(sr->context); });
 			sr->context = nullptr;
 			sr->weaver = nullptr;
 			return false;
@@ -2101,7 +2101,7 @@ destroy_sdk_objects(leiasr_d3d11 *sr)
 	// #625: tear down the phase-snap probe (weaver restores the probe window's
 	// WndProc) before the SRContext goes away.
 	if (sr->snap_probe_weaver != nullptr) {
-		sr->snap_probe_weaver->destroy();
+		leia_sr_serialized([&] { sr->snap_probe_weaver->destroy(); });
 		sr->snap_probe_weaver = nullptr;
 	}
 	if (sr->snap_probe_hwnd != nullptr) {
@@ -2112,11 +2112,11 @@ destroy_sdk_objects(leiasr_d3d11 *sr)
 #ifdef DXR_LEIA_HAS_SR_V2
 	if (sr->weaver_v2 != nullptr) {
 		// The lens (srDestroyLens) already went in lens_retire() at the top.
-		srDestroyWeaver(sr->weaver_v2);
+		leia_sr_serialized([&] { return srDestroyWeaver(sr->weaver_v2); });
 		sr->weaver_v2 = nullptr;
 
 		if (sr->instance_v2 != nullptr) {
-			srDestroyInstance(sr->instance_v2);
+			leia_sr_serialized([&] { return srDestroyInstance(sr->instance_v2); });
 			sr->instance_v2 = nullptr;
 		}
 		return;
@@ -2128,13 +2128,13 @@ destroy_sdk_objects(leiasr_d3d11 *sr)
 
 	// Destroy weaver (SR SDK restores the app's original WndProc)
 	if (sr->weaver != nullptr) {
-		sr->weaver->destroy();
+		leia_sr_serialized([&] { sr->weaver->destroy(); });
 		sr->weaver = nullptr;
 	}
 
 	// Destroy context
 	if (sr->context != nullptr) {
-		SR::SRContext::deleteSRContext(sr->context);
+		leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(sr->context); });
 		sr->context = nullptr;
 	}
 }
@@ -3013,7 +3013,8 @@ leiasr_d3d11_snap_probe_ensure(struct leiasr_d3d11 *leiasr)
 	// phase-snap WndProc (SetWindowLongPtr on GA_ROOT of hwnd), in-process.
 	DPI_AWARENESS_CONTEXT oldDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	SR::IDX11Weaver1 *probe = nullptr;
-	WeaverErrorCode result = SR::CreateDX11Weaver(leiasr->context, leiasr->d3d11_context, hwnd, &probe);
+	WeaverErrorCode result = leia_sr_serialized(
+	    [&] { return SR::CreateDX11Weaver(leiasr->context, leiasr->d3d11_context, hwnd, &probe); });
 	if (oldDpi != NULL) {
 		SetThreadDpiAwarenessContext(oldDpi);
 	}
@@ -3732,7 +3733,7 @@ leiasr_query_recommended_view_dimensions(double max_time,
 		// Create temporary SR context
 		while (context == nullptr) {
 			try {
-				context = SR::SRContext::create();
+				context = leia_sr_serialized([&] { return SR::SRContext::create(); });
 				break;
 			} catch (...) {
 				context = nullptr;
@@ -3817,7 +3818,7 @@ leiasr_query_recommended_view_dimensions(double max_time,
 	// Clean up temporary context
 	if (context != nullptr) {
 		try {
-			SR::SRContext::deleteSRContext(context);
+			leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(context); });
 		} catch (...) {
 		}
 	}
@@ -3896,7 +3897,7 @@ leiasr_static_get_display_dimensions(struct leiasr_display_dimensions *out_dims)
 	SR::SRContext *context = nullptr;
 
 	try {
-		context = SR::SRContext::create();
+		context = leia_sr_serialized([&] { return SR::SRContext::create(); });
 	} catch (...) {
 		return false;
 	}
@@ -3960,7 +3961,7 @@ leiasr_static_get_display_dimensions(struct leiasr_display_dimensions *out_dims)
 	// Clean up temporary context
 	if (context != nullptr) {
 		try {
-			SR::SRContext::deleteSRContext(context);
+			leia_sr_serialized([&] { return SR::SRContext::deleteSRContext(context); });
 		} catch (...) {
 		}
 	}

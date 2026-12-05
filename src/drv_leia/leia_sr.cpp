@@ -20,6 +20,7 @@
 #include "leia_sr_v2_common.h"
 #include "leia_multi_viewer.h" // leia_multi_viewer_wanted (#446)
 #include "leia_sr_liveness.h"
+#include "leia_sr_serialize.h"
 #include "leia_sr_multi_win.h" // multi-screen M6 per-screen weaver plan (plain C)
 #include "leia_sr_presence_win.h" // per-display user presence (SR event 20)
 
@@ -287,7 +288,7 @@ CreateSRContext(double maxTime, leiasr &sr)
 	// Create SR context.
 	while (sr.context == nullptr) {
 		try {
-			sr.context = SR::SRContext::create();
+			sr.context = leia_sr_serialized([&] { return SR::SRContext::create(); });
 			break;
 		} catch (SR::ServerNotAvailableException e) {
 			// Ignore errors because SR may be starting-up.
@@ -462,7 +463,7 @@ create_v2(double max_time,
 		sr.bind_display_id = plan.display_id;
 	}
 	if (!queried) {
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -530,7 +531,7 @@ create_v2(double max_time,
 			head = &routing;
 		}
 		ci.pNext = head;
-		wr = srCreateWeaverVulkan(sr.instance_v2, &ci, &weaver);
+		wr = leia_sr_serialized([&] { return srCreateWeaverVulkan(sr.instance_v2, &ci, &weaver); });
 		if (SR_SUCCEEDED(wr) && weaver != nullptr) {
 			break;
 		}
@@ -549,7 +550,7 @@ create_v2(double max_time,
 		}
 	}
 #else
-	wr = srCreateWeaverVulkan(sr.instance_v2, &ci, &weaver);
+	wr = leia_sr_serialized([&] { return srCreateWeaverVulkan(sr.instance_v2, &ci, &weaver); });
 #endif
 	sr.external_routed = plan.routing_external;
 	// The SDK can only subclass a window of THIS process. A window owned by
@@ -578,7 +579,7 @@ create_v2(double max_time,
 		} else {
 			U_LOG_E("srCreateWeaverVulkan failed: %s (%d)", leia_sr_v2_result_str(wr), (int)wr);
 		}
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		if (out_unsupported != nullptr) {
 			*out_unsupported = (wr == SR_ERROR_FUNCTION_UNSUPPORTED);
@@ -613,8 +614,8 @@ create_v2(double max_time,
 	}
 	if (!pin_viewer && !leia_sr_v2_initialize(sr.instance_v2)) {
 		leia_sr_presence_monitor_destroy(&sr.presence);
-		srDestroyWeaver(weaver);
-		srDestroyInstance(sr.instance_v2);
+		leia_sr_serialized([&] { return srDestroyWeaver(weaver); });
+		leia_sr_serialized([&] { return srDestroyInstance(sr.instance_v2); });
 		sr.instance_v2 = nullptr;
 		return false;
 	}
@@ -1324,13 +1325,13 @@ leiasr_destroy(struct leiasr *leiasr)
 				(void)srLensDisable(leiasr->lens_v2);
 			}
 			// Frees the caller-owned handle wrapper only; see leia_sr_d3d11.cpp.
-			srDestroyLens(leiasr->lens_v2);
+			leia_sr_serialized([&] { return srDestroyLens(leiasr->lens_v2); });
 			leiasr->lens_v2 = nullptr;
 			leiasr->lens_bound = false;
 		}
 		// The presence monitor is a sense on instance_v2: before it.
 		leia_sr_presence_monitor_destroy(&leiasr->presence);
-		srDestroyInstance(leiasr->instance_v2);
+		leia_sr_serialized([&] { return srDestroyInstance(leiasr->instance_v2); });
 		leiasr->instance_v2 = nullptr;
 
 		// NOTE: this arm's destroy takes `struct leiasr *`, not a
