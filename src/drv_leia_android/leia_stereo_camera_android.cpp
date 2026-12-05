@@ -77,6 +77,7 @@
 #include "leia_gyro_android.h"
 #include "leia_scam_frame_motion.h"
 #include "leia_scam_gap_engine.h"
+#include "leia_scam_separate.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_gpu.h"
 #include "leia_stereo_camera_android_modes.h"
@@ -2708,6 +2709,7 @@ struct sbs_buf
 	int64_t period_ns{0};
 	bool stamps_shared{false}; //!< one image stamp per request (the eyes' stamps are requests, not exposures)
 	bool saturated{false};  //!< the pairing was at its bound and the gap needed more
+	bool separate{false};   //!< the two lenses ran as separate sessions: each eye's stamp is its own lens's start
 };
 
 struct pending_img
@@ -2750,6 +2752,10 @@ struct hal_rec
 	//! from the per-eye-time and skew statistics).
 	bool from_still{false};
 	int64_t arrive_boot{0}; //!< when the result reached us (BOOTTIME)
+	//! Separate sessions (sep_active): the eye whose own session reported it
+	//! (0 = left: logical + left are its result; 1 = right: right is). -1 = a
+	//! request of the logical camera (both lenses in one result).
+	int8_t lens{-1};
 	leia_scam_hal_result logical{}, left{}, right{};
 };
 constexpr size_t kResultRing = 16;
@@ -2846,6 +2852,7 @@ struct xrt_plugin_stereo_camera
 	hal_rec res_ring[kResultRing];
 	size_t res_next{0};
 	char left_id[16]{}; //!< physical id of the SBS left eye's lens
+	char sep_right_id[16]{}; //!< physical id of the right eye's lens (separate sessions)
 
 	// Spec v8 still (state under pair_mu).
 	still_state still{still_state::IDLE};
@@ -2875,6 +2882,36 @@ struct xrt_plugin_stereo_camera
 	AImageReader *rd_l{nullptr}, *rd_r{nullptr};
 	ACameraDevice_StateCallbacks dev_cb{};
 	ACameraCaptureSession_stateCallbacks ses_cb{};
+	/*
+	 * Separate sessions (leia_scam_separate.h): a front pair whose sync is not
+	 * CALIBRATED opens its two lenses as cameras of their own, one session
+	 * each. Then dev / session / outputs / req are the LEFT lens's (its plain
+	 * output out_l, target tgt_l) and these the RIGHT lens's (out_r, tgt_r).
+	 * debug.dxr.leia.scam_front_separate=0 keeps the logical camera.
+	 */
+	bool sep_cfg{false};               //!< the switch, and the pair qualifies (open)
+	bool sep_fell_back{false};         //!< a lens could not be used alone: the logical camera for the rest of the open
+	std::atomic<bool> sep_active{false}; //!< the running session is the separate route
+	ACameraDevice *dev_r{nullptr};
+	ACameraCaptureSession *session_r{nullptr};
+	ACaptureSessionOutputContainer *outputs_r{nullptr};
+	ACaptureRequest *req_r{nullptr};
+	ACameraCaptureSession_stateCallbacks ses_cb_r{};
+	ACameraCaptureSession_captureCallbacks sep_cb[2]{}; //!< each lens session's results (eye 0, eye 1)
+	/*
+	 * Exposure following (separate sessions): the tracking lens leads with its
+	 * own AE / AWB; the other lens's request carries the leader's exposure,
+	 * sensitivity and colour gains (AE and AWB off) when it lists the manual
+	 * controls. debug.dxr.leia.scam_front_separate_follow=0: both run their own.
+	 * res_mu: what the leader reported and what the follower carries.
+	 */
+	bool sep_follow_cfg{true};
+	bool sep_follow_ok{false}; //!< the follower lens lists MANUAL_SENSOR + MANUAL_POST_PROCESSING
+	leia_scam_sep_ae sep_ae_now{}, sep_ae_applied{};
+	std::atomic<bool> sep_ae_due{false};
+	int64_t sep_ae_last_ns{0};       //!< camera thread: the follower's request last re-issued
+	uint32_t sep_ae_updates{0};      //!< res_mu: follower updates this status window
+	uint32_t sep_ae_failed{0};       //!< res_mu: failed re-issues this status window
 	std::atomic<bool> device_failed{false};
 	std::atomic<int> device_error{0};
 
@@ -2982,6 +3019,18 @@ struct xrt_plugin_stereo_camera
 	// is published only when both stamps are past those (else dropped, counted).
 	int pair_shift_last{0};
 	int64_t pair_last_ts[2]{};
+	//! Separate sessions (pair_mu): the pairing of the two free-running streams,
+	//! each lens's own period, images per lens, the status line's window.
+	leia_scam_sep_follow sep_follow{};
+	int64_t sep_period[2]{};
+	uint64_t sep_imgs[2]{};
+	uint64_t sep_steps_logged{0};
+	int64_t sep_status_ns{0};
+	uint64_t sep_status_imgs[2]{}, sep_status_pairs{0}, sep_status_drops{0}, sep_status_unpaired{0};
+	//! Both routes (pair_mu): mean Y / U / V of each eye's centre, about once a second, for the mismatch.
+	int64_t luma_ns{0};
+	double luma_sum[2][3]{}; //!< [eye][Y, U, V]
+	uint32_t luma_n{0};
 	uint64_t relock_pair_drops{0};
 	std::atomic<bool> phase_hold{false};      //!< hold pairs back (WAITING) while locking a start
 	/*!
@@ -3341,12 +3390,23 @@ constexpr int64_t kTrackWaitDefaultNs = 8 * kNsPerMs;
 //! The offset moved by more than this since the last line about it: say so (at most every 10 s).
 constexpr int64_t kTrackOffMoveNs = 500 * 1000;
 
-//! Under res_mu: the stream result whose logical stamp is the image stamp @p ts.
+//! A result of @p r's kind for eye @p lens (-1 = any): the separate sessions' results are each one lens's.
+bool
+rec_of_lens(const hal_rec &r, int lens)
+{
+	return lens < 0 || r.lens < 0 || r.lens == lens;
+}
+
+/*!
+ * Under res_mu: the stream result whose logical stamp is the image stamp @p ts
+ * (separate sessions: the result of eye @p lens's own session, whose stamp is
+ * its image's; the two lenses' stamps can be within the tolerance).
+ */
 const hal_rec *
-find_stream_result_locked(const xrt_plugin_stereo_camera *c, int64_t ts)
+find_stream_result_locked(const xrt_plugin_stereo_camera *c, int64_t ts, int lens = -1)
 {
 	for (const hal_rec &r : c->res_ring) {
-		if (r.ts != 0 && !r.from_still && std::llabs(r.ts - ts) <= kPairToleranceNs) {
+		if (r.ts != 0 && !r.from_still && rec_of_lens(r, lens) && std::llabs(r.ts - ts) <= kPairToleranceNs) {
 			return &r;
 		}
 	}
@@ -3531,6 +3591,50 @@ note_published_locked(xrt_plugin_stereo_camera *c, bool unlocked)
 	c->cv.notify_all();
 }
 
+//! Mean Y, U, V of every 16th pixel of the centre half of @p v, into @p out.
+void
+yuv_centre(const yuv_view &v, double out[3])
+{
+	const int32_t x0 = v.w / 4, x1 = v.w - v.w / 4, y0 = v.h / 4, y1 = v.h - v.h / 4;
+	const int32_t ps = v.uv_pixel > 0 ? v.uv_pixel : 1;
+	uint64_t sum[3] = {0, 0, 0}, n = 0;
+	for (int32_t y = y0; y < y1; y += 16) {
+		const uint8_t *row = v.y + (size_t)y * v.y_stride;
+		const size_t uv_row = (size_t)(y / 2) * v.uv_stride;
+		for (int32_t x = x0; x < x1; x += 16) {
+			sum[0] += row[x];
+			sum[1] += v.u[uv_row + (size_t)(x / 2) * ps];
+			sum[2] += v.v[uv_row + (size_t)(x / 2) * ps];
+			n++;
+		}
+	}
+	for (int k = 0; k < 3; k++) {
+		out[k] = n > 0 ? (double)sum[k] / (double)n : 0.0;
+	}
+}
+
+/*!
+ * Under pair_mu, both routes: about once a second, each eye's mean centre
+ * luma, for the exposure / white-balance mismatch in the status line.
+ */
+void
+luma_sample_locked(xrt_plugin_stereo_camera *c, const yuv_view &vl, const yuv_view &vr)
+{
+	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	if (now - c->luma_ns < 1000 * kNsPerMs) {
+		return;
+	}
+	c->luma_ns = now;
+	double l[3], r[3];
+	yuv_centre(vl, l);
+	yuv_centre(vr, r);
+	for (int k = 0; k < 3; k++) {
+		c->luma_sum[0][k] += l[k];
+		c->luma_sum[1][k] += r[k];
+	}
+	c->luma_n++;
+}
+
 //! Under pair_mu: pack the matched pair (left, right) and publish it.
 void
 pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l, int64_t ts_r, int shift)
@@ -3603,6 +3707,8 @@ pack_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, AImage *r, int64_t ts_l
 	b.period_ns = c->frame_period_ns;
 	b.stamps_shared = c->img_stamps_shared.load(std::memory_order_relaxed);
 	b.saturated = c->phase_saturated.load(std::memory_order_relaxed);
+	b.separate = c->sep_active.load(std::memory_order_relaxed);
+	luma_sample_locked(c, vl, vr);
 	if (c->gap_tap.load(std::memory_order_relaxed) && leia_scam_gap_engine_want_sample(c->gap)) {
 		// Phase 2: the capture-gap estimator's sample (about every 80 ms): two
 		// small bands of the Y planes, copied for the worker; nothing else here.
@@ -3728,6 +3834,97 @@ publish_gpu_pair_locked(xrt_plugin_stereo_camera *c, AImage *l, int lf, AImage *
 }
 
 /*!
+ * Under pair_mu, separate sessions (CPU delivery): image @p img of eye @p eye
+ * at its own lens's stamp @p ts. The two lenses free-run, each on its own
+ * session: the image pairs with the other lens's queued image nearest the gap
+ * being followed (leia_scam_sep_follow_*), within half a period; a pair goes
+ * out only when both its eyes are newer than the last pair's. No lens-phase
+ * lock, no shift, no ordinal counting: the stamps are each lens's own.
+ */
+void
+on_eye_sep_locked(xrt_plugin_stereo_camera *c, AImage *img, int64_t ts, int eye, int64_t arrived_boot)
+{
+	auto &mine = c->pend[eye];
+	auto &other = c->pend[1 - eye];
+	leia_scam_skew_push(&c->lat_arrive[eye], arrived_boot - ts);
+	if (c->last_img_ts[eye] != 0 && ts > c->last_img_ts[eye]) {
+		c->sep_period[eye] = leia_scam_sep_period_update(c->sep_period[eye], ts - c->last_img_ts[eye]);
+	}
+	c->last_img_ts[eye] = ts;
+	if (c->sep_period[eye] > 0) {
+		c->frame_period_ns = c->sep_period[eye];
+		c->period_atomic.store(c->frame_period_ns, std::memory_order_relaxed);
+	}
+	const int64_t period = c->frame_period_ns;
+	int64_t target = 0, tol = 0;
+	leia_scam_sep_follow_target(&c->sep_follow, ts, eye == 0, period, c->pair_tol_cfg_ns, &target, &tol);
+	int64_t cand[LEIA_SCAM_PAIR_ORDINAL_MAX];
+	size_t nc = 0;
+	for (const pending_img &q : other) {
+		if (nc < sizeof(cand) / sizeof(cand[0])) {
+			cand[nc++] = q.ts;
+		}
+	}
+	const int pick = leia_scam_pair_pick(cand, nc, target, tol);
+	if (pick < 0) {
+		if (!other.empty() && other.back().ts > target + tol) {
+			c->rejected++; // the partner can no longer come: the other lens is already past it
+		}
+		mine.push_back({img, ts, -1});
+		for (int side = 0; side < 2; side++) {
+			auto &q = c->pend[side];
+			while (q.size() > c->pend_depth) {
+				c->singles++;
+				c->unpaired[side]++;
+				drop_image(q.front().img, q.front().fence);
+				q.pop_front();
+			}
+		}
+		return;
+	}
+	const pending_img &partner = other[(size_t)pick];
+	const int64_t pts = partner.ts;
+	AImage *l = eye == 0 ? img : partner.img;
+	AImage *r = eye == 0 ? partner.img : img;
+	const int64_t lt = eye == 0 ? ts : pts, rt = eye == 0 ? pts : ts;
+	// When the followed gap moves by a period, the pair it first picks can
+	// reuse an eye: it does not go out (a consumer never sees an eye repeat or
+	// go back).
+	if (lt > c->pair_last_ts[0] && rt > c->pair_last_ts[1]) {
+		pack_pair_locked(c, l, r, lt, rt, 0);
+		c->pair_last_ts[0] = lt;
+		c->pair_last_ts[1] = rt;
+		const int step = leia_scam_sep_follow_feed(&c->sep_follow, lt, rt, period);
+		if (step != 0) {
+			uint32_t unlogged = 0;
+			if (leia_scam_relock_log_due(&c->relock_log, clock_ns(CLOCK_MONOTONIC), &unlogged)) {
+				SCAM_LOG_W("leia stereo camera (android): separate sessions: the lenses drifted past half a frame: "
+				           "the right eye now pairs one frame %s (R-L followed %.3f ms, last pair %.3f ms, period "
+				           "%.3f ms; %u step(s) this session, %u earlier one(s) not logged)",
+				           step > 0 ? "later" : "earlier", (double)c->sep_follow.gap_ns / 1e6,
+				           (double)c->sep_follow.last_gap_ns / 1e6, (double)period / 1e6, c->sep_follow.steps,
+				           unlogged);
+			}
+		}
+	} else {
+		c->relock_pair_drops++;
+	}
+	drop_image(img, -1);
+	// The partner and everything older on each side, each against its own image of the pair.
+	const int64_t cut[2] = {lt, rt};
+	for (int side = 0; side < 2; side++) {
+		auto &q = c->pend[side];
+		while (!q.empty() && q.front().ts <= cut[side]) {
+			if (!(side == 1 - eye && q.front().ts == pts)) {
+				c->unpaired[side]++;
+			}
+			drop_image(q.front().img, q.front().fence);
+			q.pop_front();
+		}
+	}
+}
+
+/*!
  * A lens image arrived on reader @p reader (eye @p eye). @p gpu: a GPU-delivery
  * reader (its images go to the runtime by reference, with their acquire fence,
  * and nothing here reads their pixels); else a CPU one (acquired synchronously,
@@ -3777,6 +3974,11 @@ on_eye(xrt_plugin_stereo_camera *c, AImageReader *reader, int eye, bool gpu)
 		// still): its images are no longer this source's.
 		if (c->closing.load() || reader != (eye == 0 ? c->rd_l : c->rd_r)) {
 			drop_image(img, fence);
+			continue;
+		}
+		c->sep_imgs[eye]++; // both routes: the status line's per-lens rate
+		if (!gpu && c->sep_active.load(std::memory_order_relaxed)) {
+			on_eye_sep_locked(c, img, ts, eye, arrived_boot);
 			continue;
 		}
 		auto &mine = c->pend[eye];
@@ -4260,7 +4462,7 @@ stamp_for_tracker(xrt_plugin_stereo_camera *c, int64_t ts_boot)
 }
 
 [[maybe_unused]] bool
-lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still);
+lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still = false, int lens = -1);
 
 /*!
  * One frame to the tracker. With a CNSDK that has the timed sink call
@@ -4296,6 +4498,17 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 {
 	*out_path = LEIA_TSP_PATH_IMAGE;
 	if (!c->trk_stamp_phys) {
+		return ts_img;
+	}
+	if (c->sep_active.load()) {
+		// Separate sessions: the tracking lens is a camera of its own, and its
+		// image stamp IS its capture result's SENSOR_TIMESTAMP (that lens's own
+		// start of exposure). Nothing to hold or estimate.
+		(void)arrived_boot;
+		std::lock_guard<std::mutex> lk(c->trk_mu);
+		*out_path = LEIA_TSP_PATH_PHYSICAL;
+		c->trk_n_path[*out_path]++;
+		c->trk_n_exact++;
 		return ts_img;
 	}
 	int64_t stamp = 0, held = 0;
@@ -4446,8 +4659,9 @@ feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int6
 	bool have_result = false;
 #ifdef LEIA_SCAM_V8
 	hal_rec rec;
-	if (lookup_result(c, ts_img, &rec, false)) {
-		const leia_scam_hal_result &hr = strcmp(c->trk_lens, c->left_id) == 0 ? rec.left : rec.right;
+	const bool trk_left = strcmp(c->trk_lens, c->left_id) == 0;
+	if (lookup_result(c, ts_img, &rec, false, c->sep_active.load() ? (trk_left ? 0 : 1) : -1)) {
+		const leia_scam_hal_result &hr = trk_left ? rec.left : rec.right;
 		if (hr.have_exposure && hr.exposure_ns > 0) {
 			t.exposure_ns = hr.exposure_ns;
 			have_result = true;
@@ -4483,6 +4697,25 @@ lens_timestamp_source(const char *lens_id)
 		ACameraMetadata_free(m);
 	}
 	return src;
+}
+
+//! The lens lists MANUAL_SENSOR and MANUAL_POST_PROCESSING (exposure following needs both).
+bool
+lens_has_manual(const char *lens_id)
+{
+	bool sensor = false, post = false;
+	ACameraMetadata *m = nullptr;
+	if (ACameraManager_getCameraCharacteristics(mgr(), lens_id, &m) == ACAMERA_OK && m != nullptr) {
+		ACameraMetadata_const_entry e{};
+		if (ACameraMetadata_getConstEntry(m, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, &e) == ACAMERA_OK) {
+			for (uint32_t i = 0; i < e.count; i++) {
+				sensor = sensor || e.data.u8[i] == ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR;
+				post = post || e.data.u8[i] == ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING;
+			}
+		}
+		ACameraMetadata_free(m);
+	}
+	return sensor && post;
 }
 
 /*!
@@ -4741,23 +4974,35 @@ fast_fps_strike(xrt_plugin_stereo_camera *c, const char *what, int code)
 	return false;
 }
 
+//! The id of @p d for the logs (separate sessions: the lens's; else the logical camera's).
+const char *
+dev_id_of(const xrt_plugin_stereo_camera *c, const ACameraDevice *d)
+{
+	const char *id = d != nullptr ? ACameraDevice_getId(d) : nullptr;
+	return id != nullptr ? id : c->desc.logical_id;
+}
+
+// Either lens's device lost on the separate route fails the pair: the watchdog
+// tears both down and re-opens them (supervise).
 void
-dev_disconnected(void *ctx, ACameraDevice *)
+dev_disconnected(void *ctx, ACameraDevice *d)
 {
 	auto *c = (xrt_plugin_stereo_camera *)ctx;
 	c->device_disconnected = true;
 	c->device_failed = true;
-	SCAM_LOG_W("leia stereo camera (android): camera %s DISCONNECTED", c->desc.logical_id);
+	SCAM_LOG_W("leia stereo camera (android): camera %s DISCONNECTED%s", dev_id_of(c, d),
+	           c->sep_active.load() ? " (separate sessions: the pair's other lens goes down with it)" : "");
 	c->cv.notify_all();
 }
 
 void
-dev_error(void *ctx, ACameraDevice *, int error)
+dev_error(void *ctx, ACameraDevice *d, int error)
 {
 	auto *c = (xrt_plugin_stereo_camera *)ctx;
 	c->device_failed = true;
 	c->device_error = error;
-	SCAM_LOG_W("leia stereo camera (android): camera %s ERROR %d", c->desc.logical_id, error);
+	SCAM_LOG_W("leia stereo camera (android): camera %s ERROR %d%s", dev_id_of(c, d), error,
+	           c->sep_active.load() ? " (separate sessions: the pair's other lens goes down with it)" : "");
 	c->cv.notify_all();
 }
 
@@ -5108,16 +5353,54 @@ track_stamp_session_reset(xrt_plugin_stereo_camera *c)
 	c->trk_sess_logged = false;
 }
 
+/*!
+ * HAL thread, separate sessions: the leading lens's result @p m. What it
+ * exposed with goes to the following lens's request (wait_frame applies it,
+ * sep_ae_apply) when it moved by enough (leia_scam_sep_ae_changed).
+ */
+void
+sep_ae_observe(xrt_plugin_stereo_camera *c, const ACameraMetadata *m)
+{
+	leia_scam_sep_ae a{};
+	ACameraMetadata_const_entry e{};
+	if (ACameraMetadata_getConstEntry(m, ACAMERA_SENSOR_EXPOSURE_TIME, &e) == ACAMERA_OK && e.count > 0) {
+		a.have_exposure = true;
+		a.exposure_ns = e.data.i64[0];
+	}
+	if (ACameraMetadata_getConstEntry(m, ACAMERA_SENSOR_SENSITIVITY, &e) == ACAMERA_OK && e.count > 0) {
+		a.have_iso = true;
+		a.iso = e.data.i32[0];
+	}
+	if (ACameraMetadata_getConstEntry(m, ACAMERA_COLOR_CORRECTION_GAINS, &e) == ACAMERA_OK && e.count >= 4) {
+		a.have_gains = true;
+		memcpy(a.gains, e.data.f, sizeof(a.gains));
+	}
+	if (ACameraMetadata_getConstEntry(m, ACAMERA_COLOR_CORRECTION_TRANSFORM, &e) == ACAMERA_OK && e.count >= 9) {
+		a.have_xform = true;
+		for (int i = 0; i < 9; i++) {
+			a.xform[2 * i] = e.data.r[i].numerator;
+			a.xform[2 * i + 1] = e.data.r[i].denominator;
+		}
+	}
+	std::lock_guard<std::mutex> lk(c->res_mu);
+	c->sep_ae_now = a;
+	if (leia_scam_sep_ae_changed(&c->sep_ae_applied, &a)) {
+		c->sep_ae_due.store(true);
+	}
+}
+
 void
 capture_completed(xrt_plugin_stereo_camera *c,
                   bool from_still,
                   const ACameraMetadata *result,
                   size_t n,
                   const char **ids,
-                  const ACameraMetadata **phys)
+                  const ACameraMetadata **phys,
+                  int lens = -1)
 {
 	hal_rec rec;
 	rec.from_still = from_still;
+	rec.lens = (int8_t)lens;
 	rec.arrive_boot = clock_ns(CLOCK_BOOTTIME);
 	int64_t ts = 0;
 	// The tracking lens's part of a stream result: its own stamp, and the
@@ -5278,8 +5561,12 @@ capture_completed(xrt_plugin_stereo_camera *c,
 		return;
 	}
 	rec.ts = ts;
-	if (trk_seen && logical_ts) {
+	if (trk_seen && logical_ts && lens < 0) {
 		track_offset(c, ts, trk_pts);
+	}
+	if (lens >= 0 && !from_still && c->sep_follow_ok && lens == c->trk_eye.load(std::memory_order_relaxed) &&
+	    n > 0 && phys != nullptr && phys[0] != nullptr) {
+		sep_ae_observe(c, phys[0]);
 	}
 	int64_t x_key = c->trk_stamp_phys && trk_pts != 0 ? trk_pts : ts;
 	{
@@ -5391,7 +5678,8 @@ void
 store_result_locked(xrt_plugin_stereo_camera *c, const hal_rec &rec)
 {
 	const bool from_still = rec.from_still;
-	if (!from_still) {
+	if (!from_still && rec.lens < 0) {
+		// A separate session's result is one lens's: no lens phase, no shared stamp.
 		phase_feed_locked(c, rec);
 		cadence_feed_locked(c, rec);
 	}
@@ -5436,15 +5724,40 @@ on_still_capture_completed(void *ctx,
 void
 on_capture_failed(void *, ACameraCaptureSession *, ACaptureRequest *, ALogicalCameraCaptureFailure *)
 {}
+
+//! Separate sessions: one lens's own session reported its result (the left lens's stands for the logical one).
+void
+sep_capture_completed(xrt_plugin_stereo_camera *c, int eye, const ACameraMetadata *result)
+{
+	if (result == nullptr) {
+		return;
+	}
+	const char *id = eye == 0 ? c->left_id : c->sep_right_id;
+	const ACameraMetadata *phys[1] = {result};
+	capture_completed(c, false, eye == 0 ? result : nullptr, 1, &id, phys, eye);
+}
+
+void
+on_sep_completed_l(void *ctx, ACameraCaptureSession *, ACaptureRequest *, const ACameraMetadata *result)
+{
+	sep_capture_completed((xrt_plugin_stereo_camera *)ctx, 0, result);
+}
+
+void
+on_sep_completed_r(void *ctx, ACameraCaptureSession *, ACaptureRequest *, const ACameraMetadata *result)
+{
+	sep_capture_completed((xrt_plugin_stereo_camera *)ctx, 1, result);
+}
 #endif
 
-//! The result of the pair at @p ts: a still's own result when @p still, else a stream request's.
+//! The result of the pair at @p ts: a still's own result when @p still, else a
+//! stream request's; of eye @p lens's own session on the separate route (-1 = any).
 [[maybe_unused]] bool
-lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still = false)
+lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still, int lens)
 {
 	std::lock_guard<std::mutex> lk(c->res_mu);
 	for (const hal_rec &r : c->res_ring) {
-		if (r.ts != 0 && r.from_still == still && std::llabs(r.ts - ts) <= kPairToleranceNs) {
+		if (r.ts != 0 && r.from_still == still && rec_of_lens(r, lens) && std::llabs(r.ts - ts) <= kPairToleranceNs) {
 			*out = r;
 			return true;
 		}
@@ -5478,13 +5791,18 @@ capture_state_of(xrt_plugin_stereo_camera *c,
 	// right eye's image is of another request than the left's (its image stamp
 	// is that request's); the logical fields (focus) follow the left eye.
 	hal_rec rl, rr;
-	const bool have_l = lookup_result(c, img_ts != nullptr ? img_ts[0] : ts_boot, &rl, still);
-	const bool have_r = img_ts != nullptr && img_ts[1] != img_ts[0] ? lookup_result(c, img_ts[1], &rr, still)
-	                                                                : (rr = rl, have_l);
+	// Separate sessions: each eye's result is its own lens session's, looked up
+	// by its own image stamp (= that result's), whatever the other eye's is.
+	const bool sep = !still && c->sep_active.load();
+	const bool have_l = lookup_result(c, img_ts != nullptr ? img_ts[0] : ts_boot, &rl, still, sep ? 0 : -1);
+	const bool have_r = sep && img_ts != nullptr ? lookup_result(c, img_ts[1], &rr, still, 1)
+	                    : img_ts != nullptr && img_ts[1] != img_ts[0] ? lookup_result(c, img_ts[1], &rr, still)
+	                                                                  : (rr = rl, have_l);
 	bool indep;
 	{
 		std::lock_guard<std::mutex> lk(c->res_mu);
-		indep = leia_scam_eye_times_independent(&c->eye_times);
+		// Separate sessions: two sensors, two clocks' worth of starts, each stamped by its own camera.
+		indep = sep || leia_scam_eye_times_independent(&c->eye_times);
 		// Diagnostics: each lens's IMAGE stamp against its own PHYSICAL result
 		// stamp. Equal image stamps beside different physical ones = the HAL
 		// synthesizes the image stamps, and pairing by them cannot see a slip.
@@ -5501,7 +5819,7 @@ capture_state_of(xrt_plugin_stereo_camera *c,
 	    rl.left.timestamp != rl.right.timestamp) {
 		indep = true; // a still's own two stamps differ: its eye times are real, report them
 	}
-	if (indep && !still && img_ts != nullptr && img_ts[1] != img_ts[0]) {
+	if (indep && !sep && !still && img_ts != nullptr && img_ts[1] != img_ts[0]) {
 		// A re-paired pair (lens-phase shift): the right eye is of another
 		// request than the left. This HAL stamps both lenses of SOME requests
 		// with one shared time; from such a request the right lens's own time
@@ -5649,6 +5967,9 @@ apply_controls_to_request_locked(xrt_plugin_stereo_camera *c, bool force_trigger
 		c->cmd_focus_d = p.focus_distance;
 	}
 	write_plan(c->req, c->tmpl, p);
+	if (c->req_r != nullptr) {
+		write_plan(c->req_r, c->tmpl, p); // separate sessions: the right lens's own request
+	}
 	if (c->still_req != nullptr) {
 		leia_scam_request_plan ps = p;
 		ps.af_trigger_start = false;
@@ -5672,6 +5993,29 @@ apply_controls_to_request_locked(xrt_plugin_stereo_camera *c, bool force_trigger
 camera_status_t
 repeat_locked(xrt_plugin_stereo_camera *c, bool trigger)
 {
+	if (c->sep_active.load() && c->session_r != nullptr) {
+		// Separate sessions: each lens's own request on its own session.
+		for (int e = 0; e < 2; e++) {
+			ACameraCaptureSession *ses = e == 0 ? c->session : c->session_r;
+			ACaptureRequest *rq = e == 0 ? c->req : c->req_r;
+			if (trigger) {
+				const uint8_t start = ACAMERA_CONTROL_AF_TRIGGER_START;
+				ACaptureRequest_setEntry_u8(rq, ACAMERA_CONTROL_AF_TRIGGER, 1, &start);
+				const camera_status_t st = ACameraCaptureSession_capture(ses, &c->sep_cb[e], 1, &rq, nullptr);
+				const uint8_t idle = ACAMERA_CONTROL_AF_TRIGGER_IDLE;
+				ACaptureRequest_setEntry_u8(rq, ACAMERA_CONTROL_AF_TRIGGER, 1, &idle);
+				if (st != ACAMERA_OK) {
+					SCAM_LOG_W("leia stereo camera (android): AF trigger capture failed on the %s lens (%d)",
+					           e == 0 ? "left" : "right", (int)st);
+				}
+			}
+			const camera_status_t st = ACameraCaptureSession_setRepeatingRequest(ses, &c->sep_cb[e], 1, &rq, nullptr);
+			if (st != ACAMERA_OK) {
+				return st;
+			}
+		}
+		return ACAMERA_OK;
+	}
 #ifdef LEIA_SCAM_V8
 	if (trigger) {
 		const uint8_t start = ACAMERA_CONTROL_AF_TRIGGER_START;
@@ -5755,6 +6099,10 @@ struct session_objs
 	ACaptureSessionOutput *out_l{nullptr}, *out_r{nullptr};
 	ACameraOutputTarget *tgt_l{nullptr}, *tgt_r{nullptr};
 	AImageReader *rd_l{nullptr}, *rd_r{nullptr};
+	// Separate sessions: the right lens's session, request and output container (out_r is in it).
+	ACameraCaptureSession *session_r{nullptr};
+	ACaptureRequest *req_r{nullptr};
+	ACaptureSessionOutputContainer *outputs_r{nullptr};
 	// The still outputs (rear): one JPEG reader per lens + the still request.
 	ACaptureRequest *still_req{nullptr};
 	ACaptureSessionOutput *out_jl{nullptr}, *out_jr{nullptr};
@@ -5790,6 +6138,12 @@ take_session_locked(xrt_plugin_stereo_camera *c)
 	o.rd_jl = c->rd_jl;
 	o.rd_jr = c->rd_jr;
 	o.gpu_set = c->gpu_set_id;
+	o.session_r = c->session_r;
+	o.req_r = c->req_r;
+	o.outputs_r = c->outputs_r;
+	c->session_r = nullptr;
+	c->req_r = nullptr;
+	c->outputs_r = nullptr;
 	c->session = nullptr;
 	c->req = nullptr;
 	c->still_req = nullptr;
@@ -5856,7 +6210,21 @@ free_session_objs(xrt_plugin_stereo_camera *c, session_objs &o)
 		ACameraCaptureSession_close(o.session);
 		o.session = nullptr;
 	}
-	for (ACaptureRequest **q : {&o.req, &o.still_req}) {
+	if (o.session_r != nullptr) {
+		ACameraCaptureSession_close(o.session_r);
+		o.session_r = nullptr;
+	}
+	if (o.outputs_r != nullptr) {
+		// Separate sessions: the right lens's output is in its own container.
+		if (o.out_r != nullptr) {
+			ACaptureSessionOutputContainer_remove(o.outputs_r, o.out_r);
+			ACaptureSessionOutput_free(o.out_r);
+			o.out_r = nullptr;
+		}
+		ACaptureSessionOutputContainer_free(o.outputs_r);
+		o.outputs_r = nullptr;
+	}
+	for (ACaptureRequest **q : {&o.req, &o.req_r, &o.still_req}) {
 		if (*q != nullptr) {
 			ACaptureRequest_free(*q);
 			*q = nullptr;
@@ -5984,18 +6352,24 @@ void
 teardown_locked(xrt_plugin_stereo_camera *c)
 {
 	session_objs o = take_session_locked(c);
-	if (o.session != nullptr) {
-		ACameraCaptureSession_stopRepeating(o.session);
-		ACameraCaptureSession_close(o.session);
-		o.session = nullptr;
+	for (ACameraCaptureSession **ses : {&o.session, &o.session_r}) {
+		if (*ses != nullptr) {
+			ACameraCaptureSession_stopRepeating(*ses);
+			ACameraCaptureSession_close(*ses);
+			*ses = nullptr;
+		}
 	}
-	if (c->dev != nullptr) {
-		ACameraDevice_close(c->dev); // waits for in-flight callbacks
-		c->dev = nullptr;
-		dev_count(-1); // a pair waiting for this close opens now (start_locked)
+	// Separate sessions: both lens devices (either one's loss tears down both).
+	for (ACameraDevice **d : {&c->dev, &c->dev_r}) {
+		if (*d != nullptr) {
+			ACameraDevice_close(*d); // waits for in-flight callbacks
+			*d = nullptr;
+			dev_count(-1); // a pair waiting for this close opens now (start_locked)
+		}
 	}
 	swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
 	free_session_objs(c, o);
+	c->sep_active.store(false); // the next start picks the route again
 	// Phase 2: the gyroscope and the estimator stop with the stream.
 	c->gap_tap.store(false);
 	leia_scam_gap_engine_stop(c->gap);
@@ -6085,6 +6459,162 @@ add_output(xrt_plugin_stereo_camera *c,
 	return true;
 }
 
+//! Pending images per eye on the separate route: the two lenses' images arrive out of step.
+constexpr size_t kSepPendingPerEye = 4;
+
+/*!
+ * Under cam_mu, separate sessions (both lens devices open, CPU delivery): one
+ * capture session per lens, each ONE plain YUV_420_888 output at @p cap_w x
+ * @p cap_h and its own TEMPLATE_PREVIEW request at the front rate, both
+ * repeating. A rebuild (mode switch) replaces both. @p out_st: the status of
+ * the call that failed (ACAMERA_OK on success), for start_locked's verdict on
+ * the route. False = no session runs now (everything freed).
+ */
+bool
+build_sep_session_locked(xrt_plugin_stereo_camera *c,
+                         uint32_t cap_w,
+                         uint32_t cap_h,
+                         bool force_trigger,
+                         camera_status_t *out_st)
+{
+	const size_t depth = kSepPendingPerEye;
+	const int max_images = std::max(kEyeMaxImages, (int)depth + 2);
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		c->pend_depth = depth;
+		leia_scam_sep_follow_reset(&c->sep_follow);
+		c->sep_period[0] = c->sep_period[1] = 0;
+		c->pair_last_ts[0] = c->pair_last_ts[1] = 0;
+		c->last_img_ts[0] = c->last_img_ts[1] = 0;
+	}
+	session_objs old = take_session_locked(c);
+	camera_status_t st = ACAMERA_OK;
+	AImageReader *nl = nullptr, *nr = nullptr;
+	ANativeWindow *wl = nullptr, *wr = nullptr;
+	bool ok = c->dev != nullptr && c->dev_r != nullptr && make_reader(c, cap_w, cap_h, max_images, on_eye_l, &nl) &&
+	          make_reader(c, cap_w, cap_h, max_images, on_eye_r, &nr) &&
+	          AImageReader_getWindow(nl, &wl) == AMEDIA_OK && wl != nullptr &&
+	          AImageReader_getWindow(nr, &wr) == AMEDIA_OK && wr != nullptr;
+	auto step = [&](camera_status_t s) {
+		if (ok && s != ACAMERA_OK) {
+			ok = false;
+			st = s;
+		}
+	};
+	if (ok) {
+		step(ACaptureSessionOutputContainer_create(&c->outputs));
+		step(ok ? ACaptureSessionOutputContainer_create(&c->outputs_r) : ACAMERA_OK);
+		step(ok ? ACameraDevice_createCaptureRequest(c->dev, TEMPLATE_PREVIEW, &c->req) : ACAMERA_OK);
+		step(ok ? ACameraDevice_createCaptureRequest(c->dev_r, TEMPLATE_PREVIEW, &c->req_r) : ACAMERA_OK);
+		step(ok ? ACaptureSessionOutput_create(wl, &c->out_l) : ACAMERA_OK);
+		step(ok ? ACaptureSessionOutputContainer_add(c->outputs, c->out_l) : ACAMERA_OK);
+		step(ok ? ACaptureSessionOutput_create(wr, &c->out_r) : ACAMERA_OK);
+		step(ok ? ACaptureSessionOutputContainer_add(c->outputs_r, c->out_r) : ACAMERA_OK);
+		step(ok ? ACameraOutputTarget_create(wl, &c->tgt_l) : ACAMERA_OK);
+		step(ok ? ACaptureRequest_addTarget(c->req, c->tgt_l) : ACAMERA_OK);
+		step(ok ? ACameraOutputTarget_create(wr, &c->tgt_r) : ACAMERA_OK);
+		step(ok ? ACaptureRequest_addTarget(c->req_r, c->tgt_r) : ACAMERA_OK);
+		if (!ok) {
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: could not build the lens outputs (%d)",
+			           (int)st);
+		}
+	}
+	int32_t fps[2] = {30, 30};
+	const bool fallback = c->fast_fps_why != xrt_plugin_stereo_camera::fps_why::NONE;
+	if (!fallback) {
+		fps[0] = fps[1] = c->fast_fps;
+	}
+	c->sess_fps = fps[1];
+	{
+		// Each lens's period starts at the requested rate's, so a lost first
+		// image cannot pass for a period (and widen the pairing to a frame).
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		c->sep_period[0] = c->sep_period[1] = 1000000000LL / std::max(1, fps[1]);
+		c->frame_period_ns = c->sep_period[0];
+	}
+	if (ok) {
+		read_defaults(c->req, &c->tmpl);
+		ACaptureRequest_setEntry_i32(c->req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
+		ACaptureRequest_setEntry_i32(c->req_r, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
+		SCAM_LOG_W("leia stereo camera (android): front pair request (separate sessions, each lens its own "
+		           "TEMPLATE_PREVIEW request): %d fps%s%s%s, exposure auto%s",
+		           fps[1], fallback ? " instead of the faster rate (reason: " : "",
+		           fallback ? fps_why_str(c->fast_fps_why) : "", fallback ? ")" : "",
+		           c->sep_follow_ok ? ", the non-tracking lens follows the tracking lens's exposure and colour gains"
+		           : c->sep_follow_cfg ? ", each lens its own (the follower lists no manual sensor / post-processing "
+		                                 "control)"
+		                               : ", each lens its own (debug.dxr.leia.scam_front_separate_follow=0)");
+	}
+	const bool trigger = ok && apply_controls_to_request_locked(c, force_trigger);
+	for (ACameraCaptureSession *ses : {old.session, old.session_r}) {
+		if (ses != nullptr) {
+			ACameraCaptureSession_stopRepeating(ses);
+		}
+	}
+	swap_readers_locked(c, ok ? nl : nullptr, ok ? nr : nullptr, nullptr, nullptr, ok ? cap_w : 0, ok ? cap_h : 0, 0);
+	c->sess_images.store(0);
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		c->wb_have = false;
+		for (auto &a : c->sens_seen) {
+			for (auto &b : a) {
+				b = {};
+			}
+		}
+		// The follower runs its own AE until the leader's first result.
+		c->sep_ae_now = leia_scam_sep_ae{};
+		c->sep_ae_applied = leia_scam_sep_ae{};
+		c->sep_ae_due.store(false);
+	}
+	c->sep_ae_last_ns = 0;
+#ifdef LEIA_SCAM_V8
+	track_stamp_session_reset(c);
+#endif
+	if (ok) {
+		c->ses_cb = {c, ses_noop, ses_noop, ses_noop};
+		c->ses_cb_r = {c, ses_noop, ses_noop, ses_noop};
+		step(ACameraDevice_createCaptureSessionWithSessionParameters(c->dev, c->outputs, c->req, &c->ses_cb,
+		                                                             &c->session));
+		step(ok ? ACameraDevice_createCaptureSessionWithSessionParameters(c->dev_r, c->outputs_r, c->req_r,
+		                                                                  &c->ses_cb_r, &c->session_r)
+		        : ACAMERA_OK);
+		if (ok && (c->session == nullptr || c->session_r == nullptr)) {
+			ok = false;
+			st = ACAMERA_ERROR_UNKNOWN;
+		}
+		if (!ok) {
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: createCaptureSession (%ux%u YUV, lens %s / "
+			           "%s) failed (%d)",
+			           cap_w, cap_h, c->left_id, c->sep_right_id, (int)st);
+		}
+	}
+	if (ok) {
+		step(repeat_locked(c, trigger));
+		if (!ok) {
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: setRepeatingRequest failed (%d)", (int)st);
+		}
+	}
+	free_session_objs(c, old);
+	if (ok) {
+		rec_session(c);
+	} else {
+		session_objs mine = take_session_locked(c);
+		for (ACameraCaptureSession *ses : {mine.session, mine.session_r}) {
+			if (ses != nullptr) {
+				ACameraCaptureSession_stopRepeating(ses);
+			}
+		}
+		swap_readers_locked(c, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+		mine.rd_l = nl;
+		mine.rd_r = nr;
+		free_session_objs(c, mine);
+	}
+	if (out_st != nullptr) {
+		*out_st = ok ? ACAMERA_OK : (st != ACAMERA_OK ? st : ACAMERA_ERROR_UNKNOWN);
+	}
+	return ok;
+}
+
 /*!
  * Under cam_mu, device open: build a capture session of ONE YUV_420_888
  * output per physical lens at @p cap_w x @p cap_h (the HAL aborts on a second
@@ -6109,6 +6639,9 @@ add_output(xrt_plugin_stereo_camera *c,
 bool
 build_session_locked(xrt_plugin_stereo_camera *c, uint32_t cap_w, uint32_t cap_h, bool force_trigger)
 {
+	if (c->sep_active.load()) {
+		return build_sep_session_locked(c, cap_w, cap_h, force_trigger, nullptr);
+	}
 	const char *left = c->lsub ? c->desc.sub_id : c->desc.main_id;
 	const char *right = c->lsub ? c->desc.main_id : c->desc.sub_id;
 	const bool large = (uint64_t)cap_w * cap_h >= kLargeCapturePixels;
@@ -6470,7 +7003,9 @@ gap_session_started(xrt_plugin_stereo_camera *c, bool fresh)
 		leia_scam_gap_engine_session(c->gap);
 	}
 	const bool cpu = c->delivery == kDeliveryCpu;
-	c->gap_tap.store(c->gap_est_cfg && cpu);
+	// Separate sessions: the gap is measured from the stamps; the gyroscope
+	// runs for the frame motion's rotation only, the estimator gets no sample.
+	c->gap_tap.store(c->gap_est_cfg && cpu && !c->sep_active.load());
 	if (c->gap_est_cfg && !cpu && !c->gap_gpu_logged.exchange(true)) {
 		SCAM_LOG_W("leia stereo camera (android): phase 2: GPU delivery has no CPU-readable plane on the pairing "
 		           "path: the capture-gap estimate is OFF for this stream (pairing as phase 1 while the stamps are "
@@ -6509,7 +7044,8 @@ phase_session_started(xrt_plugin_stereo_camera *c, phase_start kind)
 		c->stamps_log = leia_scam_relock_log{};
 	}
 	c->phase_reopen_due.store(false);
-	if (!c->phase_enabled) {
+	if (!c->phase_enabled || c->sep_active.load()) {
+		// Separate sessions: no shared stamp to lock on; the pairing follows the measured gap.
 		c->phase.state = LEIA_SCAM_PHASE_LOCKED;
 		c->phase_hold.store(false);
 		c->phase_settling.store(false);
@@ -6585,6 +7121,89 @@ access_gate_holds(xrt_plugin_stereo_camera *c)
 	return false;
 }
 
+/*!
+ * The route this start takes (leia_scam_separate.h): the separate sessions for
+ * a front pair whose sync is not CALIBRATED, unless switched off or a lens
+ * could not be used alone earlier in this open.
+ */
+bool
+sep_route_wanted(const xrt_plugin_stereo_camera *c, enum leia_scam_route_why *out_why)
+{
+	leia_scam_route_in in{};
+	in.front = c->desc.front;
+	in.sync_calibrated = c->desc.sync_type == kSensorSyncCalibrated;
+	in.switch_on = c->sep_cfg;
+	in.have_lens_ids = c->left_id[0] != '\0' && c->sep_right_id[0] != '\0' && strcmp(c->left_id, c->sep_right_id) != 0;
+	in.fell_back = c->sep_fell_back;
+	return leia_scam_route_pick(&in, out_why) == LEIA_SCAM_ROUTE_SEPARATE;
+}
+
+//! What a failed status on the separate route means (leia_scam_sep_on_failure).
+leia_scam_sep_fail
+sep_fail_of(const xrt_plugin_stereo_camera *c, camera_status_t st, bool waited_own)
+{
+	if (st == ACAMERA_ERROR_CAMERA_DISABLED) {
+		return LEIA_SCAM_SEP_FAIL_REFUSED;
+	}
+	if (st == ACAMERA_ERROR_CAMERA_DISCONNECTED || st == ACAMERA_ERROR_CAMERA_IN_USE ||
+	    st == ACAMERA_ERROR_SESSION_CLOSED || c->device_disconnected.load()) {
+		return LEIA_SCAM_SEP_FAIL_TAKEN;
+	}
+	if (st == ACAMERA_ERROR_MAX_CAMERA_IN_USE) {
+		// Behind our other pair's close that did not come in time: as before, a
+		// retry. Refused with nothing of ours open: two lenses alone do not fit.
+		return waited_own ? LEIA_SCAM_SEP_FAIL_OURS_BUSY : LEIA_SCAM_SEP_FAIL_TOO_MANY;
+	}
+	if (st == ACAMERA_ERROR_INVALID_PARAMETER || st == ACAMERA_ERROR_STREAM_CONFIGURE_FAIL ||
+	    st == ACAMERA_ERROR_UNSUPPORTED_OPERATION || st == ACAMERA_ERROR_INVALID_OPERATION) {
+		return LEIA_SCAM_SEP_FAIL_CONFIG;
+	}
+	return LEIA_SCAM_SEP_FAIL_OTHER;
+}
+
+/*!
+ * Under cam_mu, separate route: open the left lens into c->dev and the right
+ * lens into c->dev_r (not counted in g_devs_open yet: the caller counts both
+ * once both are open). On failure neither is left open; @p out_fail says what
+ * it means.
+ */
+camera_status_t
+open_sep_locked(xrt_plugin_stereo_camera *c, leia_scam_sep_fail *out_fail)
+{
+	const char *ids[2] = {c->left_id, c->sep_right_id};
+	ACameraDevice **devs[2] = {&c->dev, &c->dev_r};
+	for (int e = 0; e < 2; e++) {
+		camera_status_t st = ACameraManager_openCamera(mgr(), ids[e], &c->dev_cb, devs[e]);
+		bool waited_own = false;
+		if (st == ACAMERA_ERROR_MAX_CAMERA_IN_USE) {
+			// Our other pair still closing (g_devs_open counts only it here): open behind it.
+			*devs[e] = nullptr;
+			const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
+			std::unique_lock<std::mutex> g(g_dev_mu);
+			waited_own = g_devs_open > 0;
+			g.unlock();
+			if (wait_own_devices_closed(kOtherPairCloseNs, c->closing)) {
+				st = ACameraManager_openCamera(mgr(), ids[e], &c->dev_cb, devs[e]);
+				waited_own = false; // the other pair is closed now: a refusal from here is ours alone
+				SCAM_LOG_W("leia stereo camera (android): openCamera(%s) was refused while the other pair was still "
+				           "open (too many cameras in use); tried again %.1f ms later, behind its close: %s",
+				           ids[e], (double)(clock_ns(CLOCK_MONOTONIC) - t0) / 1e6,
+				           st == ACAMERA_OK ? "through" : "refused again");
+			}
+		}
+		if (st != ACAMERA_OK || *devs[e] == nullptr) {
+			*devs[e] = nullptr;
+			*out_fail = sep_fail_of(c, st != ACAMERA_OK ? st : ACAMERA_ERROR_UNKNOWN, waited_own);
+			for (int k = 0; k < e; k++) {
+				ACameraDevice_close(*devs[k]);
+				*devs[k] = nullptr;
+			}
+			return st != ACAMERA_OK ? st : ACAMERA_ERROR_UNKNOWN;
+		}
+	}
+	return ACAMERA_OK;
+}
+
 //! Under cam_mu: open the device and start the repeating request of the running mode.
 bool
 start_locked(xrt_plugin_stereo_camera *c)
@@ -6647,8 +7266,24 @@ start_locked(xrt_plugin_stereo_camera *c)
 		}
 	}
 	c->dev_cb = {c, dev_disconnected, dev_error};
-	camera_status_t st = ACameraManager_openCamera(mgr(), c->desc.logical_id, &c->dev_cb, &c->dev);
-	if (st == ACAMERA_ERROR_MAX_CAMERA_IN_USE) {
+	enum leia_scam_route_why route_why = LEIA_SCAM_ROUTE_WHY_REAR;
+	bool sep = sep_route_wanted(c, &route_why);
+	camera_status_t st = ACAMERA_OK;
+	if (sep) {
+		leia_scam_sep_fail fail = LEIA_SCAM_SEP_FAIL_OTHER;
+		st = open_sep_locked(c, &fail);
+		if (st != ACAMERA_OK && leia_scam_sep_on_failure(fail) == LEIA_SCAM_SEP_FALL_BACK) {
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: lens %s / %s could not be opened alone "
+			           "(%d): the logical camera %s for the rest of this open",
+			           c->left_id, c->sep_right_id, (int)st, c->desc.logical_id);
+			c->sep_fell_back = true;
+			sep = false;
+		}
+	}
+	if (!sep) {
+		st = ACameraManager_openCamera(mgr(), c->desc.logical_id, &c->dev_cb, &c->dev);
+	}
+	if (!sep && st == ACAMERA_ERROR_MAX_CAMERA_IN_USE) {
 		// The other pair of this process is still open: the app switched pairs
 		// and its close is under way on the other camera thread (g_devs_open).
 		// Open right behind that close, not at the watchdog's next try.
@@ -6662,7 +7297,7 @@ start_locked(xrt_plugin_stereo_camera *c)
 			           st == ACAMERA_OK ? "through" : "refused again");
 		}
 	}
-	const bool opened = st == ACAMERA_OK && c->dev != nullptr;
+	const bool opened = st == ACAMERA_OK && c->dev != nullptr && (!sep || c->dev_r != nullptr);
 	if (leia_cag_after_open(&c->gate, opened, c->gate_answer)) {
 		SCAM_LOG_W("leia stereo camera (android): openCamera(%s) got through although camera access read \"not "
 		           "allowed yet\"; that answer no longer holds opens of this camera",
@@ -6694,11 +7329,16 @@ start_locked(xrt_plugin_stereo_camera *c)
 		}
 		c->open_refused = refused;
 		c->dev = nullptr;
+		c->dev_r = nullptr;
 		teardown_locked(c);
 		handover_locked(c, false);
 		return false;
 	}
 	dev_count(+1);
+	if (sep) {
+		dev_count(+1); // the right lens's device
+	}
+	c->sep_active.store(sep);
 	c->opened_ok_ns = clock_ns(CLOCK_MONOTONIC);
 	if (c->open_refused) {
 		SCAM_LOG_W("leia stereo camera (android): openCamera(%s) let through after %d refusal(s) over %.0f ms "
@@ -6714,19 +7354,42 @@ start_locked(xrt_plugin_stereo_camera *c)
 	}
 	// The device was (re)opened: its lens position is gone, so an AUTO_ONCE in
 	// force searches again (force_trigger).
-	if (!build_session_locked(c, c->cap_w, c->cap_h, true)) {
+	camera_status_t build_st = ACAMERA_OK;
+	if (!(sep ? build_sep_session_locked(c, c->cap_w, c->cap_h, true, &build_st)
+	          : build_session_locked(c, c->cap_w, c->cap_h, true))) {
 		teardown_locked(c);
+		if (sep && leia_scam_sep_on_failure(sep_fail_of(c, build_st, false)) == LEIA_SCAM_SEP_FALL_BACK) {
+			// The lenses opened alone but would not stream alone: the logical
+			// camera, now (once: sep_fell_back holds for the rest of the open).
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: lens %s / %s opened alone but their "
+			           "sessions did not start (%d): the logical camera %s for the rest of this open",
+			           c->left_id, c->sep_right_id, (int)build_st, c->desc.logical_id);
+			c->sep_fell_back = true;
+			return start_locked(c);
+		}
 		handover_locked(c, false);
 		return false;
 	}
 	phase_session_started(c, c->phase_restarting ? phase_start::RESTART : phase_start::START);
 	c->opened_ns = clock_ns(CLOCK_MONOTONIC);
 	c->last_pair_ns.store(0);
-	SCAM_LOG_W("leia stereo camera (android): %s pair streaming: logical %s, L=%s R=%s, %ux%u YUV per lens -> %ux%u "
-	           "eyes (mode %u, turned %u deg cw), tracking %s; pairing by image stamp, tolerance %.2f ms "
-	           "(debug.dxr.leia.scam_pair_tol_ms; capped at 0.3 frame period, so never across frames)",
-	           c->desc.front ? "front" : "rear", c->desc.logical_id, left, right, c->cap_w, c->cap_h, c->w, c->h,
-	           c->mode_index, c->rot, c->track ? "640x480 from the tracking lens (unturned)" : "not handed over",
+	if (sep) {
+		SCAM_LOG_W("leia stereo camera (android): %s pair streaming on SEPARATE SESSIONS (%s; "
+		           "debug.dxr.leia.scam_front_separate=0 = the logical camera): lens L=%s and R=%s each opened as a "
+		           "camera of its own, %ux%u YUV per lens -> %ux%u eyes (mode %u, turned %u deg cw), tracking %s; "
+		           "each image carries its own lens's start of exposure, pairs = nearest frames (R-L gap MEASURED, "
+		           "followed with hysteresis)",
+		           c->desc.front ? "front" : "rear", leia_scam_route_why_str(route_why), left, right, c->cap_w,
+		           c->cap_h, c->w, c->h, c->mode_index, c->rot,
+		           c->track ? "640x480 from the tracking lens (unturned)" : "not handed over");
+		return true;
+	}
+	SCAM_LOG_W("leia stereo camera (android): %s pair streaming: logical %s (route: %s), L=%s R=%s, %ux%u YUV per "
+	           "lens -> %ux%u eyes (mode %u, turned %u deg cw), tracking %s; pairing by image stamp, tolerance %.2f "
+	           "ms (debug.dxr.leia.scam_pair_tol_ms; capped at 0.3 frame period, so never across frames)",
+	           c->desc.front ? "front" : "rear", c->desc.logical_id, leia_scam_route_why_str(route_why), left, right,
+	           c->cap_w, c->cap_h, c->w, c->h, c->mode_index, c->rot,
+	           c->track ? "640x480 from the tracking lens (unturned)" : "not handed over",
 	           (double)c->pair_tol_cfg_ns / 1e6);
 	return true;
 }
@@ -7450,6 +8113,145 @@ still_worker(xrt_plugin_stereo_camera *c, leia_scam_mode m, uint64_t request_id)
  * The watchdog, run from wait_frame (the runtime's camera thread for this
  * camera). Returns false while the source is down.
  */
+/*!
+ * Camera thread (wait_frame), separate sessions: the leading lens reported
+ * an exposure that moved (sep_ae_observe): the following lens's request
+ * carries it from now on, AE and AWB off, at most every 100 ms.
+ */
+void
+sep_ae_apply(xrt_plugin_stereo_camera *c)
+{
+	if (!c->sep_ae_due.load()) {
+		return;
+	}
+	const int64_t now = clock_ns(CLOCK_MONOTONIC);
+	if (now - c->sep_ae_last_ns < 100 * kNsPerMs) {
+		return;
+	}
+	c->sep_ae_due.store(false);
+	leia_scam_sep_ae a{};
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		a = c->sep_ae_now;
+	}
+	if (!a.have_exposure || !a.have_iso) {
+		return; // nothing to carry: the follower keeps its own AE
+	}
+	std::lock_guard<std::mutex> lk(c->cam_mu);
+	const int f = 1 - c->trk_eye.load(std::memory_order_relaxed); // the follower
+	ACameraCaptureSession *ses = f == 0 ? c->session : c->session_r;
+	ACaptureRequest *rq = f == 0 ? c->req : c->req_r;
+	if (!c->sep_active.load() || ses == nullptr || rq == nullptr || c->device_failed.load()) {
+		return;
+	}
+	const uint8_t ae_off = ACAMERA_CONTROL_AE_MODE_OFF;
+	const int64_t dur_ns = 1000000000LL / std::max(1, c->sess_fps);
+	const int64_t exp_ns = std::min(a.exposure_ns, dur_ns);
+	ACaptureRequest_setEntry_u8(rq, ACAMERA_CONTROL_AE_MODE, 1, &ae_off);
+	ACaptureRequest_setEntry_i64(rq, ACAMERA_SENSOR_EXPOSURE_TIME, 1, &exp_ns);
+	ACaptureRequest_setEntry_i64(rq, ACAMERA_SENSOR_FRAME_DURATION, 1, &dur_ns);
+	ACaptureRequest_setEntry_i32(rq, ACAMERA_SENSOR_SENSITIVITY, 1, &a.iso);
+	if (a.have_gains && a.have_xform) {
+		const uint8_t awb_off = ACAMERA_CONTROL_AWB_MODE_OFF;
+		const uint8_t cc = ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX;
+		ACameraMetadata_rational x[9];
+		for (int i = 0; i < 9; i++) {
+			x[i].numerator = a.xform[2 * i];
+			x[i].denominator = a.xform[2 * i + 1];
+		}
+		ACaptureRequest_setEntry_u8(rq, ACAMERA_CONTROL_AWB_MODE, 1, &awb_off);
+		ACaptureRequest_setEntry_u8(rq, ACAMERA_COLOR_CORRECTION_MODE, 1, &cc);
+		ACaptureRequest_setEntry_float(rq, ACAMERA_COLOR_CORRECTION_GAINS, 4, a.gains);
+		ACaptureRequest_setEntry_rational(rq, ACAMERA_COLOR_CORRECTION_TRANSFORM, 9, x);
+	}
+	const camera_status_t st = ACameraCaptureSession_setRepeatingRequest(ses, &c->sep_cb[f], 1, &rq, nullptr);
+	c->sep_ae_last_ns = now;
+	std::lock_guard<std::mutex> rl(c->res_mu);
+	if (st == ACAMERA_OK) {
+		c->sep_ae_applied = a;
+		c->sep_ae_updates++;
+	} else {
+		c->sep_ae_failed++;
+	}
+}
+
+/*!
+ * Camera thread, every 5 s while streaming: one INFO line with the route,
+ * the R-L gap, pairs delivered / dropped, each lens's rate, and each eye's
+ * mean centre Y / U / V (the exposure and white-balance mismatch).
+ */
+void
+sep_status(xrt_plugin_stereo_camera *c, int64_t now)
+{
+	if (!c->desc.front || now - c->sep_status_ns < 5000 * kNsPerMs) {
+		return;
+	}
+	const bool sep = c->sep_active.load();
+	const double dt = c->sep_status_ns != 0 ? (double)(now - c->sep_status_ns) / 1e9 : 0.0;
+	c->sep_status_ns = now;
+	uint64_t imgs[2], unpaired, steps;
+	int64_t gap, last_gap, per[2];
+	double luma[2][3] = {};
+	uint32_t ln;
+	{
+		std::lock_guard<std::mutex> lk(c->pair_mu);
+		for (int e = 0; e < 2; e++) {
+			imgs[e] = c->sep_imgs[e] - c->sep_status_imgs[e];
+			c->sep_status_imgs[e] = c->sep_imgs[e];
+			per[e] = c->sep_period[e];
+		}
+		// The 10 s pairing report resets these: a smaller sum means it did.
+		const uint64_t un = c->unpaired[0] + c->unpaired[1] + c->relock_pair_drops;
+		unpaired = un >= c->sep_status_unpaired ? un - c->sep_status_unpaired : un;
+		c->sep_status_unpaired = un;
+		gap = c->sep_follow.gap_ns;
+		last_gap = c->sep_follow.last_gap_ns;
+		steps = c->sep_follow.steps;
+		ln = c->luma_n;
+		for (int e = 0; e < 2; e++) {
+			for (int k = 0; k < 3; k++) {
+				luma[e][k] = ln > 0 ? c->luma_sum[e][k] / ln : 0.0;
+				c->luma_sum[e][k] = 0.0;
+			}
+		}
+		c->luma_n = 0;
+	}
+	const uint64_t p = c->pairs.load(), d = c->drops.load();
+	const uint64_t pairs = p - c->sep_status_pairs, drops = d - c->sep_status_drops;
+	c->sep_status_pairs = p;
+	c->sep_status_drops = d;
+	uint32_t upd = 0, fail = 0;
+	leia_scam_sep_ae ae{};
+	{
+		std::lock_guard<std::mutex> lk(c->res_mu);
+		upd = c->sep_ae_updates;
+		fail = c->sep_ae_failed;
+		c->sep_ae_updates = c->sep_ae_failed = 0;
+		ae = c->sep_ae_applied;
+	}
+	if (dt <= 0.0) {
+		return; // the first call opens the window
+	}
+	char lens[200];
+	if (sep) {
+		snprintf(lens, sizeof(lens), "L %.2f / R %.2f img/s (period %.3f / %.3f ms), R-L gap followed %.3f ms, last "
+		         "pair %.3f ms, %llu step(s) this session",
+		         (double)imgs[0] / dt, (double)imgs[1] / dt, (double)per[0] / 1e6, (double)per[1] / 1e6,
+		         (double)gap / 1e6, (double)last_gap / 1e6, (unsigned long long)steps);
+	} else {
+		snprintf(lens, sizeof(lens), "L %.2f / R %.2f img/s, per-lens stamps from the logical camera's requests",
+		         (double)imgs[0] / dt, (double)imgs[1] / dt);
+	}
+	SCAM_LOG_I("leia stereo camera (android): STATUS route %s: %.2f pairs/s (%llu), %llu dropped (latest-wins), %llu "
+	           "unpaired/out-of-order; %s; centre Y/U/V L %.1f/%.1f/%.1f R %.1f/%.1f/%.1f (R/L luma %.3f, %u sample(s)); "
+	           "exposure follow %s: %u update(s), %u failed, carries %.3f ms ISO %d",
+	           sep ? "SEPARATE" : "LOGICAL", (double)pairs / dt, (unsigned long long)pairs, (unsigned long long)drops,
+	           (unsigned long long)unpaired, lens, luma[0][0], luma[0][1], luma[0][2], luma[1][0], luma[1][1],
+	           luma[1][2], luma[0][0] > 0.0 ? luma[1][0] / luma[0][0] : 0.0, ln,
+	           !sep ? "n/a" : c->sep_follow_ok ? "ON" : "OFF", upd, fail,
+	           ae.have_exposure ? (double)ae.exposure_ns / 1e6 : 0.0, ae.have_iso ? ae.iso : 0);
+}
+
 bool
 supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 {
@@ -7498,6 +8300,7 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 			c->stats_pairs = p;
 			report_pairing(c);
 		}
+		sep_status(c, now);
 		check_still_watch(c);
 		return true;
 	}
@@ -7885,7 +8688,32 @@ leia_stereo_camera_android_open(struct xrt_plugin_instance *inst,
 	// Every camera opens in CPU delivery (spec v9 §9c); the budget is fixed for the open.
 	leia_scam_gpu_ledger_init(&c->gpu, gpu_offered(c->desc.front) ? gpu_cfg().max_out : 0);
 	snprintf(c->left_id, sizeof(c->left_id), "%s", c->lsub ? c->desc.sub_id : c->desc.main_id);
+	snprintf(c->sep_right_id, sizeof(c->sep_right_id), "%s", c->lsub ? c->desc.main_id : c->desc.sub_id);
 #ifdef LEIA_SCAM_V8
+	for (int e = 0; e < 2; e++) {
+		c->sep_cb[e].context = c;
+		c->sep_cb[e].onCaptureCompleted = e == 0 ? on_sep_completed_l : on_sep_completed_r;
+	}
+	/*
+	 * Separate sessions (leia_scam_separate.h): a front pair whose sync is not
+	 * CALIBRATED, CPU delivery, no JPEG still outputs. Default on;
+	 * debug.dxr.leia.scam_front_separate=0 keeps the logical camera.
+	 */
+	c->sep_cfg = c->desc.front && c->desc.sync_type != kSensorSyncCalibrated && c->desc.still_out < 0 &&
+	             prop_bool("debug.dxr.leia.scam_front_separate", true);
+	if (c->sep_cfg) {
+		c->sep_follow_cfg = prop_bool("debug.dxr.leia.scam_front_separate_follow", true);
+		// The follower is the lens that does not feed the tracker (pick_tracking_lens, below):
+		// both lenses are checked, either may end up following.
+		c->sep_follow_ok = c->sep_follow_cfg && lens_has_manual(c->desc.main_id) && lens_has_manual(c->desc.sub_id);
+		SCAM_LOG_W("leia stereo camera (android): front pair %s: SEPARATE SESSIONS (lens %s left, %s right, each a "
+		           "camera of its own; debug.dxr.leia.scam_front_separate=0 = the logical camera); exposure "
+		           "following %s",
+		           c->desc.logical_id, c->left_id, c->sep_right_id,
+		           c->sep_follow_ok    ? "ON (the non-tracking lens carries the tracking lens's exposure, ISO, gains)"
+		           : c->sep_follow_cfg ? "OFF: a lens lists no MANUAL_SENSOR + MANUAL_POST_PROCESSING"
+		                               : "OFF (debug.dxr.leia.scam_front_separate_follow=0)");
+	}
 	c->cap_cb.context = c;
 	c->cap_cb.onLogicalCameraCaptureCompleted = on_capture_completed;
 	c->cap_cb.onLogicalCameraCaptureFailed = on_capture_failed;
@@ -8053,6 +8881,7 @@ leia_stereo_camera_android_wait_frame(struct xrt_plugin_stereo_camera *c,
 		const int64_t now = clock_ns(CLOCK_MONOTONIC);
 		bool gave_up = false;
 		const bool up = supervise(c, now, &gave_up);
+		sep_ae_apply(c);
 		if (gave_up) {
 			c->consumer_waiting.store(false);
 			return XRT_PLUGIN_STEREO_CAMERA_WAIT_ERROR; // supervise logged why, once
@@ -8506,7 +9335,10 @@ leia_stereo_camera_android_get_capture_result(struct xrt_plugin_stereo_camera *c
 		// of the first ~0.4 s of a session are unlocked.
 		const int64_t until = clock_ns(CLOCK_MONOTONIC) + kUnlockedResultWaitNs;
 		hal_rec r;
-		while (!(lookup_result(c, img_ts[0], &r) && lookup_result(c, img_ts[1], &r)) && !c->closing.load() &&
+		const bool sep = c->sep_active.load();
+		while (!(lookup_result(c, img_ts[0], &r, false, sep ? 0 : -1) &&
+		         lookup_result(c, img_ts[1], &r, false, sep ? 1 : -1)) &&
+		       !c->closing.load() &&
 		       clock_ns(CLOCK_MONOTONIC) < until) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
@@ -8533,13 +9365,14 @@ leia_stereo_camera_android_get_frame_motion(struct xrt_plugin_stereo_camera *c,
 	int64_t img_ts[2] = {0, 0};
 	int shift = 0;
 	int64_t period = 0;
-	bool shared = false, saturated = false;
+	bool shared = false, saturated = false, separate = false;
 	{
 		std::lock_guard<std::mutex> lk(c->pair_mu);
 		if (c->held < 0) {
 			return XRT_ERROR_FEATURE_NOT_SUPPORTED; // GPU delivery (rear only) or nothing held
 		}
 		const sbs_buf &b = c->bufs[c->held];
+		separate = b.separate;
 		img_ts[0] = b.eye_ts_boot[0];
 		img_ts[1] = b.eye_ts_boot[1];
 		shift = b.shift;
@@ -8561,7 +9394,13 @@ leia_stereo_camera_android_get_frame_motion(struct xrt_plugin_stereo_camera *c,
 			return r != nullptr && r->have_left && r->have_right && r->left.have_timestamp &&
 			       r->right.have_timestamp && r->left.timestamp != r->right.timestamp;
 		};
-		if (real(rl) && real(rr)) {
+		if (separate) {
+			// Separate sessions: each eye's image stamp is its own lens's start
+			// of exposure (its session's SENSOR_TIMESTAMP): the gap is measured.
+			in.source = LEIA_SCAM_FM_MEASURED;
+			in.eye_ns[0] = img_ts[0];
+			in.eye_ns[1] = img_ts[1];
+		} else if (real(rl) && real(rr)) {
 			in.source = LEIA_SCAM_FM_MEASURED;
 			in.eye_ns[0] = rl->left.timestamp;
 			in.eye_ns[1] = rr->right.timestamp;
