@@ -151,6 +151,23 @@ set(DRV_LEIA_ANDROID_SOURCES
     # mirror latency rig's input for a take whose camera is the front pair).
     leia_stereo_camera_android_rec.cpp
     leia_stereo_camera_android_rec.h
+    # Phase 2 of the front pair's pairing: the capture-gap estimate (gyroscope
+    # ring, the eyes' band shift, the estimator, frame motion). The pure-C
+    # halves are host-tested (tests/test_gyro_ring.c, test_scam_eye_shift.c,
+    # test_scam_gap_est.c, test_scam_phase_gap.c, Linux CI); the two .cpp are
+    # the sensor thread and the worker.
+    leia_gyro_ring.c
+    leia_gyro_ring.h
+    leia_scam_eye_shift.c
+    leia_scam_eye_shift.h
+    leia_scam_gap_est.c
+    leia_scam_gap_est.h
+    leia_scam_frame_motion.c
+    leia_scam_frame_motion.h
+    leia_gyro_android.cpp
+    leia_gyro_android.h
+    leia_scam_gap_engine.cpp
+    leia_scam_gap_engine.h
 )
 
 # Post-weave alpha-gate (#568) + pre-weave compose-under-bg (runtime#1073 T0)
@@ -242,6 +259,8 @@ list(APPEND DRV_LEIA_ANDROID_SOURCES
 # paired with a Debug runtime) it took seconds. Optimise this one file in every
 # build type; it holds no struct the runtime's ABI checks see.
 set_source_files_properties(leia_stereo_camera_android_still.c PROPERTIES COMPILE_OPTIONS "-O2")
+# The band shift (phase 2) runs about 12 times a second on its worker: same reason.
+set_source_files_properties(leia_scam_eye_shift.c PROPERTIES COMPILE_OPTIONS "-O2")
 
 add_library(dxrp050_leia_cnsdk SHARED ${DRV_LEIA_ANDROID_SOURCES})
 

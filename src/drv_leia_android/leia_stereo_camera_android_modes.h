@@ -575,6 +575,40 @@ leia_scam_pair_tolerance_ns(int64_t configured_ns, int64_t frame_period_ns);
 int
 leia_scam_pair_pick(const int64_t *ts, size_t n, int64_t t, int64_t tol_ns);
 
+//! Images per eye the ordinal picker looks at, at most (bound LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT + 2, rounded up).
+#define LEIA_SCAM_PAIR_ORDINAL_MAX 16
+
+/*!
+ * Ordinal pairing, for a HAL that stamps both lenses' images of one request
+ * with ONE stamp (seen as an exact equality across the two eyes): a request
+ * is then its stamp, and request n + k is the k-th distinct stamp after it,
+ * whatever the stamps' spacing. Stamp arithmetic (t + k P within a
+ * tolerance) breaks exactly where such a HAL's shared stamp jumps between
+ * the lenses' clocks or steps (intervals of 12 / 56 ms at 30 fps were seen),
+ * which is where a shift of k != 0 is needed.
+ *
+ * @p l, @p r: the two eyes' pending stamps, oldest first (ascending), at most
+ * LEIA_SCAM_PAIR_ORDINAL_MAX each. With @p shift k the left image of request
+ * m pairs with the right image of request m + k. Requests are numbered by
+ * the distinct stamps of both queues together, so a request either eye still
+ * holds keeps the count right; a request NEITHER eye holds (both images lost)
+ * makes the next pairs one request off until it leaves the window: counted
+ * by the caller from leia_scam_pair_stamp_gaps().
+ *
+ * Returns true with the newest right image (index *out_r) whose partner is
+ * pending (index *out_l): the freshest pair, published as soon as its newer
+ * image arrives (no added wait).
+ */
+bool
+leia_scam_pair_pick_ordinal(const int64_t *l, size_t nl, const int64_t *r, size_t nr, int shift, size_t *out_l, size_t *out_r);
+
+/*!
+ * Intervals between consecutive distinct stamps of @p l and @p r together
+ * that are longer than 1.75 periods: a request both eyes lost (diagnostic).
+ */
+uint32_t
+leia_scam_pair_stamp_gaps(const int64_t *l, size_t nl, const int64_t *r, size_t nr, int64_t period_ns);
+
 //! Samples one skew window keeps (the last ones win).
 #define LEIA_SCAM_SKEW_WINDOW 512u
 
@@ -626,6 +660,8 @@ struct leia_scam_phase_cfg
 	//! stills whose two eyes come from ONE request (the rear pair's JPEG
 	//! outputs), which no re-pairing can shift. Streams still re-pair.
 	bool judge_raw_gap;
+	//! |shift| bound of the decision, frames (0 = 1). The driver's pending depth must cover it.
+	int max_shift;
 };
 
 enum leia_scam_phase_action
@@ -648,7 +684,7 @@ struct leia_scam_phase_lock
 	uint32_t pairs;     //!< pairs seen this session (samples or not)
 	int64_t g[LEIA_SCAM_PHASE_MAX_SAMPLES];
 	int64_t gap_ns;      //!< this session's measured gap G (R - L, same request), median
-	int shift;           //!< frames the right eye is taken later than the left (-1, 0, +1)
+	int shift;           //!< frames the right eye is taken later than the left (within +-cfg.max_shift)
 	int64_t residual_ns; //!< R - L real exposure gap of a pair after the shift
 	bool have_best;
 	int64_t best_abs_ns; //!< smallest |residual| seen over the sessions (log only: a restart re-rolls it)

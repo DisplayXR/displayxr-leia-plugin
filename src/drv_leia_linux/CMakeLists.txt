@@ -516,6 +516,34 @@ endforeach()
 target_compile_definitions(test_stereo_camera_android_follow_decide_once PRIVATE TEST_DECIDE_ONCE)
 add_test(NAME test_stereo_camera_android_follow COMMAND test_stereo_camera_android_follow)
 
+# --- Host unit tests: Android stereo camera phase 2, the capture-gap estimate ---
+# The gyroscope ring, the band shift, the estimator (synthetic sessions + the
+# recorded fixtures under tests/fixtures), and the pairing / frame-motion /
+# tracker-stamp parts around it. Each group carries mutations that must fail.
+set(_scam_dir ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_executable(test_gyro_ring ../drv_leia_android/tests/test_gyro_ring.c ../drv_leia_android/leia_gyro_ring.c)
+add_executable(test_scam_eye_shift ../drv_leia_android/tests/test_scam_eye_shift.c ../drv_leia_android/leia_scam_eye_shift.c)
+add_executable(test_scam_gap_est
+    ../drv_leia_android/tests/test_scam_gap_est.c
+    ../drv_leia_android/leia_scam_gap_est.c
+    ../drv_leia_android/leia_gyro_ring.c)
+target_compile_definitions(test_scam_gap_est PRIVATE LEIA_TEST_FIXTURE_DIR="${_scam_dir}/tests/fixtures")
+target_include_directories(test_scam_gap_est PRIVATE ${_scam_dir}/tests)
+add_executable(test_scam_phase_gap
+    ../drv_leia_android/tests/test_scam_phase_gap.c
+    ../drv_leia_android/leia_scam_frame_motion.c
+    ../drv_leia_android/leia_gyro_ring.c
+    ../drv_leia_android/leia_scam_gap_est.c
+    ../drv_leia_android/leia_stereo_camera_android_relock.c
+    ../drv_leia_android/leia_stereo_camera_android_modes.c
+    ../drv_leia_android/leia_stereo_camera_android_calib.c
+    ../drv_leia_android/leia_track_stamp_policy.c)
+foreach(_t test_gyro_ring test_scam_eye_shift test_scam_gap_est test_scam_phase_gap)
+    target_include_directories(${_t} PRIVATE ${_scam_dir})
+    target_link_libraries(${_t} PRIVATE m)
+    add_test(NAME ${_t} COMMAND ${_t})
+endforeach()
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness

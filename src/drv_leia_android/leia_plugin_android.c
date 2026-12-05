@@ -461,6 +461,14 @@ static struct xrt_plugin_iface g_leia_android_iface = {
     .stereo_camera_take_gpu_frame = leia_stereo_camera_android_take_gpu_frame,
     .stereo_camera_release_gpu_frame = leia_stereo_camera_android_release_gpu_frame,
 #endif
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION
+    /*
+     * Per-frame capture gap + late-eye rotation (phase 2): the front pair's
+     * lenses run free, and this says how far apart in time a delivered pair's
+     * eyes are and how the device turned in between.
+     */
+    .stereo_camera_get_frame_motion = leia_stereo_camera_android_get_frame_motion,
+#endif
 };
 
 

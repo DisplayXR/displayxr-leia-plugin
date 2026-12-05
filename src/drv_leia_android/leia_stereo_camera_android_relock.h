@@ -64,8 +64,13 @@ extern "C" {
 #define LEIA_SCAM_RELOCK_HOLDOFF_NS (5000LL * 1000 * 1000)
 //! The margin's floor.
 #define LEIA_SCAM_RELOCK_MARGIN_MIN_NS (1000LL * 1000)
-//! The shift's range: -LEIA_SCAM_RELOCK_MAX_SHIFT .. +LEIA_SCAM_RELOCK_MAX_SHIFT.
+//! The shift's range when none is configured (r->max_shift 0): -1 .. +1, phase 1's.
 #define LEIA_SCAM_RELOCK_MAX_SHIFT 1
+/*!
+ * The largest configurable bound (leia_scam_relock_set_max). Each frame of
+ * bound costs one more image held per eye (the driver's pending depth).
+ */
+#define LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT 8
 
 //! Shift changes logged per camera open before the log is rate-limited.
 #define LEIA_SCAM_RELOCK_LOG_FREE 4u
@@ -86,14 +91,32 @@ struct leia_scam_relock
 	int64_t gap_ns;                     //!< the gap now (window median; 0 until the first sample)
 	int64_t residual_ns;                //!< gap_ns + shift x period, at the last sample
 	int64_t period_ns;                  //!< the period at the last sample
+	int max_shift;                      //!< |shift| bound (0 = LEIA_SCAM_RELOCK_MAX_SHIFT)
+	//! The gap now needs more than max_shift frames: the shift stays at the bound (the pair is not consistent).
+	bool saturated;
+	uint32_t saturations;               //!< times it became saturated this session
 };
 
 /*!
  * The lock decided @p shift for a session (or a session was rebuilt and its
- * lock decided again): forget everything, follow the gap from @p shift.
+ * lock decided again): forget everything, follow the gap from @p shift
+ * (clamped to phase 1's bound, LEIA_SCAM_RELOCK_MAX_SHIFT). Reads nothing of
+ * @p r: it may be uninitialised.
  */
 void
 leia_scam_relock_reset(struct leia_scam_relock *r, int shift);
+
+//! The same with the bound @p max_shift (as leia_scam_relock_set_max; 0 = phase 1's).
+void
+leia_scam_relock_reset_within(struct leia_scam_relock *r, int shift, int max_shift);
+
+//! The |shift| bound: 1 .. LEIA_SCAM_RELOCK_MAX_SHIFT_LIMIT (0 = LEIA_SCAM_RELOCK_MAX_SHIFT).
+void
+leia_scam_relock_set_max(struct leia_scam_relock *r, int max_shift);
+
+//! The bound in force (LEIA_SCAM_RELOCK_MAX_SHIFT when none was set).
+int
+leia_scam_relock_max(const struct leia_scam_relock *r);
 
 //! max(@p period_ns / 8, LEIA_SCAM_RELOCK_MARGIN_MIN_NS).
 int64_t
@@ -106,6 +129,13 @@ leia_scam_relock_margin_ns(int64_t period_ns);
  */
 int
 leia_scam_relock_best_shift(int64_t gap_ns, int64_t period_ns, int prefer);
+
+/*!
+ * The same within -@p max_shift..+@p max_shift. @p out_saturated (may be
+ * NULL): the unbounded best lies outside the bound (the answer is the bound).
+ */
+int
+leia_scam_relock_best_shift_within(int64_t gap_ns, int64_t period_ns, int prefer, int max_shift, bool *out_saturated);
 
 /*!
  * One stream request's R - L physical gap @p gap_ns at sample time @p t_ns
@@ -172,9 +202,25 @@ leia_scam_relock_log_due(struct leia_scam_relock_log *g, int64_t now_ns, uint32_
  *  - A COPY session whose stamps differ again is REAL again: the re-lock
  *    starts over from the shift in force and follows once it has a window.
  *
- * Until a live estimate of the gap exists (from the image content and the
- * device's rotation, not from stamps), a COPY session's gap is unknown and
- * its pairing is the request's.
+ * A live estimate of the gap (leia_scam_gap_est.h: from the image shift
+ * between the eyes and the device's rotation, not from stamps) takes the
+ * stamps' place while they are copies (cfg.use_estimate, the default;
+ * debug.dxr.leia.scam_phase_gap_estimate=0 is the behaviour above). The
+ * driver hands the newest estimate in before each request
+ * (leia_scam_follow_set_estimate); while it is usable:
+ *
+ *  - a COPY session follows the estimated gap with the same re-lock,
+ *    margin, dwell and hold-off (EST_FOLLOW when that starts);
+ *  - a REAL session that turns COPY keeps following, from the shift in
+ *    force, on the estimate instead of being released to 0;
+ *  - an estimate that turns unusable (UNKNOWN: the device was still too long)
+ *    while it was followed releases the shift to 0 (EST_LOST), exactly as
+ *    copies without an estimate do.
+ *
+ * While the stamps are real the estimate is only a cross-check: a gap
+ * median (full window) that differs from it by more than
+ * max(3 sigma, LEIA_SCAM_FOLLOW_DISAGREE_MIN_NS) sets EST_DISAGREE (the
+ * driver logs it, throttled). Stamps always win while they are real.
  *
  */
 
@@ -189,12 +235,17 @@ enum leia_scam_stamp_kind
 
 //! Identical-stamp requests in a row that turn a REAL session COPY (0.5 s at 30 fps).
 #define LEIA_SCAM_FOLLOW_COPY_RUN 15u
+//! The cross-check flags a real-stamp gap this far from the estimate at least.
+#define LEIA_SCAM_FOLLOW_DISAGREE_MIN_NS (2000LL * 1000)
 
 struct leia_scam_follow_cfg
 {
 	bool follow;          //!< keep following the gap after the lock decided (debug.dxr.leia.scam_phase_relock)
 	bool copy_pin;        //!< identical stamps are no sample (debug.dxr.leia.scam_phase_copy_pin; off: a gap of 0)
 	bool sync_calibrated; //!< the logical camera declares CALIBRATED sensor sync
+	bool use_estimate;    //!< follow the live estimate while the stamps are copies (debug.dxr.leia.scam_phase_gap_estimate)
+	//! |shift| bound in frames (debug.dxr.leia.scam_phase_max_shift; 0 = 1, phase 1's range).
+	int max_shift;
 };
 
 //! leia_scam_follow_feed() result bits.
@@ -202,6 +253,11 @@ struct leia_scam_follow_cfg
 #define LEIA_SCAM_FOLLOW_SHIFT_CHANGED (1u << 1) //!< the shift moved (f->old_shift: from what)
 #define LEIA_SCAM_FOLLOW_TO_COPY (1u << 2)       //!< the stamps are COPY now (from the start with DECIDED, else mid-session)
 #define LEIA_SCAM_FOLLOW_TO_REAL (1u << 3)       //!< the stamps were COPY and differ again: followed again
+#define LEIA_SCAM_FOLLOW_EST_FOLLOW (1u << 4)    //!< copies: the shift follows the estimated gap from here
+#define LEIA_SCAM_FOLLOW_EST_LOST (1u << 5)      //!< the followed estimate turned unusable: released to the request
+#define LEIA_SCAM_FOLLOW_EST_DISAGREE (1u << 6)  //!< real stamps: their gap and the estimate's disagree (f->disagree_ns)
+#define LEIA_SCAM_FOLLOW_SATURATED (1u << 7)      //!< the gap now needs more than max_shift frames (f->relock.saturated)
+#define LEIA_SCAM_FOLLOW_UNSATURATED (1u << 8)    //!< it fits within the bound again
 
 struct leia_scam_follow
 {
@@ -215,6 +271,15 @@ struct leia_scam_follow
 	uint32_t to_real;     //!< COPY -> REAL transitions this session
 	int64_t last_real_gap_ns; //!< the re-lock's gap when the stamps last turned COPY (log only)
 	int old_shift;        //!< with LEIA_SCAM_FOLLOW_SHIFT_CHANGED: the shift before
+	//! The newest estimate the driver handed in (leia_scam_follow_set_estimate).
+	bool est_usable;
+	int64_t est_gap_ns, est_sigma_ns;
+	//! COPY and the re-lock follows the estimate.
+	bool estimating;
+	uint32_t est_samples;  //!< requests fed with the estimate this session
+	uint32_t est_follows, est_losses, est_disagrees; //!< this session
+	int64_t disagree_ns;   //!< with EST_DISAGREE: real-stamp gap - estimate
+	bool sat_reported;     //!< the saturation last reported (SATURATED / UNSATURATED)
 };
 
 //! A fresh follower (an open): nothing known.
@@ -242,7 +307,15 @@ leia_scam_follow_feed(struct leia_scam_follow *f,
                       int64_t right_ns,
                       int64_t period_ns);
 
-//! True when the re-lock is following this session's gap now (on, the lock decided, the stamps not COPY).
+/*!
+ * The newest estimate of one request's R - L gap: @p usable (the estimator
+ * says VALID or HELD within its acceptance), @p gap_ns, @p sigma_ns. Kept
+ * until replaced; a new session forgets it.
+ */
+void
+leia_scam_follow_set_estimate(struct leia_scam_follow *f, bool usable, int64_t gap_ns, int64_t sigma_ns);
+
+//! True when the re-lock is following this session's gap now (on, the lock decided, the stamps real, or copies with a usable estimate).
 bool
 leia_scam_follow_active(const struct leia_scam_follow *f, const struct leia_scam_phase_lock *l);
 

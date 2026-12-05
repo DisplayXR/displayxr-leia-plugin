@@ -275,6 +275,14 @@ jobs:
           fi
           tail -n 1 decide_once.log
 
+      - name: Unit test — Android stereo camera phase 2, the capture-gap estimate (gyro, band shift, estimator, pairing)
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: |
+          ./build/src/drv_leia_linux/test_gyro_ring
+          ./build/src/drv_leia_linux/test_scam_eye_shift
+          ./build/src/drv_leia_linux/test_scam_gap_est
+          ./build/src/drv_leia_linux/test_scam_phase_gap
+
       - name: Unit test — EDID panel list + per-monitor claims (multi-screen M0)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_display_claims_linux

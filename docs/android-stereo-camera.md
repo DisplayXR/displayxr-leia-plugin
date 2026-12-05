@@ -874,7 +874,87 @@ without a restart, ~1.6–1.7 s with one, 3.3 s with three.
    dropped frame, not a jump. The first jump of a session gets one WARN
    (`the stamp clock STEPPED | jumped and came back by d ms`); the 10 s
    pairing WARN counts them (`image stamps: per-lens ..., n step(s) / m
-   paired jump(s)`).
+   paired jump(s)`). Since phase 2 a jump also makes the shared stamp's
+   lens UNKNOWN until a request with real stamps shows it again (step 8).
+8. **Capture-gap estimate (phase 2)**, on a front pair whose sensor sync is
+   not CALIBRATED, CPU delivery, and a camera clock the gyroscope shares
+   (`ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE` = REALTIME). Default on;
+   `debug.dxr.leia.scam_phase_gap_estimate=0` is phase 1 (step 6). The rear
+   pair and a CALIBRATED pair are not touched by anything in this step.
+   - **What it measures.** Two eyes that start their frames G apart see the
+     same scene turned by the device's rotation over G. The plug-in takes a
+     2x-reduced centre band of both eyes' Y planes about 12 times a second
+     (the packer copies the two bands, ~150 KB, and returns), and a worker
+     thread measures the band's shift between the eyes and, on the left eye,
+     between consecutive samples. With the gyroscope (its own ALooper thread,
+     200 Hz, started and stopped with the stream) the shift is
+     `c + kappa * rate * (G + dt)`: c is the stereo parallax (constant over
+     the 4 s window), kappa the image gain (pixels per radian, self-calibrated
+     from the left eye's motion against the gyroscope's integrated angle;
+     the intrinsics' fx / 2 is the starting value and a sign or scale
+     disagreement gets one WARN), dt the pair's request distance (k frames
+     x the period when both eyes' images carry one stamp per request). A
+     weighted fit over the window gives G and its sigma: VALID, then HELD
+     (aged) while the device is too still to measure, UNKNOWN once sigma
+     passes P / 8. G is not folded into one period: a gap that drifts for
+     minutes (one recorded take ramps from +23 ms to -45 ms at -0.29 ms/s)
+     is measured as it is (tests: `test_scam_gap_est`, against three short
+     takes and a 4-minute one, `tests/fixtures/`).
+   - **Copies: the estimate drives the pairing.** While the per-lens stamps
+     are copies the re-lock (step 5) follows the estimate instead of
+     releasing to 0 (`... FOLLOWS the capture-gap ESTIMATE`); an estimate that
+     turns UNKNOWN releases it (`... turned UNKNOWN ... RELEASED`). With real
+     stamps the stamps drive it and the estimate is a cross-check only
+     (`capture-gap estimate DISAGREES with the per-lens stamps`, at most one
+     line per 10 s, when they differ by more than the larger of 2 ms and 3 sigma).
+   - **k-frame pairing.** The shift is an integer k in
+     `+-debug.dxr.leia.scam_phase_max_shift` (default 3; 1 = phase 1's
+     range): the left image of request m pairs with the right image of
+     request m + k, the k nearest the gap. Each eye then keeps up to k + 2
+     images pending and its reader two more (5 instead of 2 pending, 7
+     instead of 4 reader images at the default bound: about +5.5 MB per eye
+     at 1280x960 NV12). A pair is published the moment its newer image
+     arrives (no wait is added): the older eye's frames are held, so the
+     delivered pair's older eye is |k| x P older than the newest frame
+     (at k = 3, 30 fps: +100 ms on that eye). With one stamp per request the
+     partner is counted ordinally (request m + k = the k-th distinct stamp
+     after m), not by stamp arithmetic, because the shared stamp moves
+     between the lenses' clocks exactly where k != 0 is needed
+     (`debug.dxr.leia.scam_pair_ordinal=0` restores the arithmetic). A gap
+     past the bound keeps the bound (`needs more than the pairing's bound
+     ... SATURATED`, then `fits ... again`) and the pairs are reported
+     UNKNOWN in the frame motion below.
+   - **Frame motion** (`stereo_camera_get_frame_motion`, when the runtime
+     has the slot; `debug.dxr.leia.scam_frame_motion=0` = none): for the
+     frame the last wait_frame returned, the delivered pair's own gap (the
+     residual G + k P; MEASURED from the two lenses' own stamps when they are
+     real, else ESTIMATED with the estimate's sigma) and the late eye's
+     rotation over that residual only, from the gyroscope ring, in the late
+     eye's camera frame after the crop and turn. The rotation is given only
+     when real gyroscope samples cover the whole span (never extrapolated)
+     and the shared stamp's lens is known; a saturated pairing reports
+     nothing. The call copies what the pairing recorded and reads the ring
+     under its short lock.
+   - **Tracking stamps** (`debug.dxr.leia.scam_track_gap_correct=0` = as
+     before). While a request's per-lens stamps are copies, the tracking
+     lens's physical stamp is the other lens's start when the shared clock
+     is not its own: the fed stamp becomes that stamp + the estimated gap
+     (either sign, any size; path `gap-corrected` in the `tracking stamp
+     paths` line). Whose clock the shared stamp is comes from requests with
+     real stamps (one equals the image stamp), is assumed to be the first
+     listed lens until then, and is UNKNOWN after any stamp-clock jump
+     (step 7) until observed again; unknown owner or estimate = the stamp is
+     left as it is, counted, one line per 10 s at most.
+   - The 10 s `phase 2` line gives the estimate (state, gap, sigma,
+     observations, gain, worker cost), the pairing (k, bound, pending depth,
+     residual, the older eye's added age), the stamp kind, ordinal pairs and
+     requests lost on both eyes, the shared stamp's lens and the tracking
+     stamps corrected / left unknown. One `phase 2:` WARN at open gives the
+     configuration.
+   - Every input is per-eye capture times, known (real stamps) or estimated
+     (shared stamp + gap): two separately opened lenses with truthful stamps
+     would feed the same estimator with k = 0 and dt = their stamps'
+     difference.
 
 **Early preview** (default; `debug.dxr.leia.scam_early_preview=0` restores
 the wait). A start publishes its pairs as they arrive, while the lock still
@@ -1163,6 +1243,11 @@ above.
 | `debug.dxr.leia.scam_phase_repair=0` | no nearest-frame re-pairing (and no re-lock) |
 | `debug.dxr.leia.scam_phase_relock=0` | decide the shift once per session, as the lock did before the re-lock (default 1: the shift follows the gap; see *Lens phase*, step 5) |
 | `debug.dxr.leia.scam_phase_copy_pin=0` | per-lens stamps that are bit-identical count as a gap of 0, as before (default 1: they are no sample, a session of copies pairs at shift 0; see *Lens phase*, step 6) |
+| `debug.dxr.leia.scam_phase_gap_estimate=0` | no capture-gap estimate: copied stamps release the pairing to the request as in phase 1 (default 1 on a front pair not in calibrated sync with a REALTIME camera clock; see *Lens phase*, step 8) |
+| `debug.dxr.leia.scam_phase_max_shift=<k>` | the pairing shift's bound in frames, 1..8 (default 3; 1 = phase 1's -1..+1 and its pending depth); k + 2 images pending per eye |
+| `debug.dxr.leia.scam_pair_ordinal=0` | pair by stamp arithmetic (t + k P within the tolerance) even when both eyes carry one stamp per request (default 1: ordinal) |
+| `debug.dxr.leia.scam_frame_motion=0` | report no per-frame capture gap / rotation to the runtime (default 1 on the same pairs as the estimate) |
+| `debug.dxr.leia.scam_track_gap_correct=0` | leave a copied tracking stamp as it is (default 1: + the estimated gap when the shared clock is the other lens's) |
 | `debug.dxr.leia.scam_phase_restart_rear=0` / `_front=1` | restarts on the rear (default on) / front (default off) pair |
 | `debug.cnsdk.record=<path>` + `debug.cnsdk.cam.stats=1` (CNSDK's own recorder properties) | while both are set when the front pair opens, every tracking frame fed to the in-app tracker is recorded in CNSDK's camera-trace formats beside the trace CNSDK writes in the same process: `<take>.cam.csv` (rows F, A, E, X and the `H,cam.*` headers) and `<take>.cam.csv.img` (160x120 block-mean thumbnails), `<take>` being the record path with `%P` = the runtime package and without `.csv`. This is the camera half the mirror latency rig (CNSDK `tools/camstat/mirror_latency.py`) needs for a take on the front pair, where CNSDK does not own the camera. `debug.cnsdk.cam.exposure_us` / `.iso` then set a manual exposure on the stereo stream (white balance pinned to daylight), as they do on CNSDK's camera. Clearing `debug.cnsdk.record` ends the recording. `mirror_app.sh` does not pull these two files: pull them from the runtime package's files dir before its clean-up (`NOCLEAN=1`) and run `mirror_app.sh - analyse <session>` |
 | `debug.dxr.leia.scam_front_fps=auto\|30\|60\|<n>` | the front pair's capture rate. `auto` (default) = 60 when both lenses list the capture size at 60 fps in the HAL's custom high-frame-rate table (the tablet: 1280x960 and 1280x720), else 30. At 60 the sensors run their binned mode: a frame reaches the plug-in ~40 ms after its stamp instead of 90-130 ms, exposure is at most 16.4 ms and the readout 7.8 ms (33.1 ms / 31.2 ms at 30), and the fed tracker gets 60 samples a second. The rate falls back to 30 only on evidence against the rate itself, for that open of the stream, and the log names the reason: the camera rejects the session configuration or the repeating request at the fast rate as such, or two sessions in a row at it deliver no image (one does not: the reopen asks for the fast rate again). A refused open ("disabled by policy"), a disconnected device (an eviction) and a loss after images flowed never change the rate; every camera open (flip, resume) starts at the fast rate. Whenever the pair runs at 30 while the HAL lists 60, one WARN says so: `FRONT PAIR AT 30 FPS WHILE THE HAL LISTS 60: <reason>` |

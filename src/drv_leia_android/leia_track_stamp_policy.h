@@ -78,6 +78,8 @@ enum leia_tsp_path
 	LEIA_TSP_PATH_TIMEOUT = 4,      //!< a wait of either kind ran out: image stamp - last offset
 	LEIA_TSP_PATH_IMAGE = 5,        //!< no result and no offset (or image stamps asked for): the image stamp
 	LEIA_TSP_PATH_DROPPED = 6,      //!< no result and no offset at the start of a session: not fed
+	//! The per-lens stamps are copies of the other lens's start: its stamp + the estimated R - L gap (leia_tsp_gap_offset).
+	LEIA_TSP_PATH_GAP_CORRECTED = 7,
 	LEIA_TSP_PATH_COUNT
 };
 
@@ -107,6 +109,38 @@ leia_tsp_path_of(bool got_result, bool waited, bool for_drift, bool have_offset,
 //! Short name of a path, for logs.
 const char *
 leia_tsp_path_str(enum leia_tsp_path p);
+
+/*
+ * A copied stamp (the HAL reports one stamp for both lenses of a pair that
+ * does not declare calibrated sync): the tracking lens's "own" stamp is then
+ * the stamp of the lens that owns the shared clock (leia_scam_owner_*), wrong
+ * by the R - L gap when the tracking lens is the other one. With a usable
+ * estimate of the gap (leia_scam_gap_est.h) it is corrected:
+ *
+ *   tracking right, owner left:   stamp + gap   (the right lens starts gap after the left)
+ *   tracking left,  owner right:  stamp - gap
+ *   tracking lens = owner:        stamp         (already its own start)
+ *
+ * Owner unknown, or no usable estimate: not corrected (UNKNOWN; the driver
+ * counts it and logs, throttled). Never a guess in the other direction.
+ */
+enum leia_tsp_gap_verdict
+{
+	LEIA_TSP_GAP_REAL = 0,    //!< the stamps are not copies: nothing to do
+	LEIA_TSP_GAP_OWN = 1,     //!< copies, and the tracking lens owns the shared clock: its stamp is right
+	LEIA_TSP_GAP_CORRECT = 2, //!< copies: add *out_offset_ns
+	LEIA_TSP_GAP_UNKNOWN = 3, //!< copies, and the owner or the gap is not known: left as it is
+};
+
+/*!
+ * @param copies        the session's per-lens stamps are copies now
+ * @param tracking_eye  the tracking lens's eye (0 left, 1 right)
+ * @param owner         the shared clock's owner (0 left, 1 right, -1 unknown)
+ * @param est_usable    a usable estimate of the R - L gap exists
+ * @param gap_rl_ns     that estimate (right minus left start of one request)
+ */
+enum leia_tsp_gap_verdict
+leia_tsp_gap_offset(bool copies, int tracking_eye, int owner, bool est_usable, int64_t gap_rl_ns, int64_t *out_offset_ns);
 
 #ifdef __cplusplus
 }

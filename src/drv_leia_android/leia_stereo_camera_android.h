@@ -150,6 +150,18 @@ void
 leia_stereo_camera_android_release_gpu_frame(struct xrt_plugin_stereo_camera *cam, uint64_t token);
 #endif
 
+#ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION
+/*!
+ * The inter-eye capture gap of the frame the last wait_frame returned and the
+ * late eye's rotation over it (front pair whose lenses are not in calibrated
+ * sync; anything else: nothing known). Copies what the pairing recorded and
+ * reads the gyroscope ring under its short lock: never waits.
+ */
+xrt_result_t
+leia_stereo_camera_android_get_frame_motion(struct xrt_plugin_stereo_camera *cam,
+                                            struct xrt_plugin_stereo_camera_frame_motion *out);
+#endif
+
 /*!
  * The physical id of the FRONT pair's factory "main" lens (the one carrying
  * the factory stereo block), scanning once if needed. It stands in for the
