@@ -249,7 +249,14 @@ env:
   # after GAMMA_BOX move up by one; this plug-in uses none of them. No loader API or
   # INTRODUCED_IN change for anything this plug-in calls. CNSDK states DisplayXR runtime
   # v2.70.14 or newer; RUNTIME_REF_ANDROID is v2.71.1. (v0.10.99 / v0.10.100 = no release.)
-  CNSDK_TAG: v0.10.104
+  #
+  # 0.10.108 (cnsdk-android-0.10.108+226.95ce939): look-around eyes no longer move when
+  # the rotation-centre estimate changes. Also carries 0.10.105-0.10.107: calibration
+  # pattern levels from the display config, simulated-viewer eyes that follow the display
+  # rotation, and a head-tracking frame thread that waits for a frame instead of polling.
+  # API: the released headers are identical to 0.10.104 apart from version.h, and
+  # libleiaCore-loader.so exports the same symbol set. (v0.10.107 = no release.)
+  CNSDK_TAG: v0.10.108
 
 jobs:
   Android:
