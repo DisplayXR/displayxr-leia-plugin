@@ -27,7 +27,7 @@ runs steps 7–10 off the main thread.
 2.  leia_core_init_configuration_alloc(CNSDK_VERSION)   ← VERSION macro is in <leia/common/version.h>
 3.  leia_core_init_configuration_set_platform_android_java_vm(cfg, JavaVM*)
 4.  leia_core_init_configuration_set_platform_android_handle(cfg, LEIA_CORE_ANDROID_HANDLE_ACTIVITY, jobject)
-5.  leia_core_init_configuration_set_platform_log_level(cfg, kLeiaLogLevelTrace)
+5.  leia_core_init_configuration_set_platform_log_level(cfg, kLeiaLogLevelInfo)  ← trace only via debug.dxr.leia.cnsdk_log
 6.  leia_core_init_configuration_set_enable_validation(cfg, true)
 7.  leia_core_init_async(cfg) → leia_core*               ← returns immediately; init runs async
 8.  leia_core_init_configuration_free(cfg)               ← safe to free after init_async returns
