@@ -10,6 +10,7 @@
 #include "leia_sr_api_select.h"
 
 #include "util/u_logging.h"
+#include "leia_sr_serialize.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -66,7 +67,7 @@ v2_runtime_usable(char *version_out, size_t version_cap)
 	ci.networkMode = SR_NETWORK_MODE_STANDALONE;
 
 	SrInstance inst = nullptr;
-	const SrResult r = srCreateInstance(&ci, &inst);
+	const SrResult r = leia_sr_serialized([&] { return srCreateInstance(&ci, &inst); });
 	if (!SR_SUCCEEDED(r) || inst == nullptr) {
 		snprintf(version_out, version_cap, "srCreateInstance failed (%d)", static_cast<int>(r));
 		return false;
@@ -95,7 +96,7 @@ v2_runtime_usable(char *version_out, size_t version_cap)
 	        g_loss_mode ? "supported" : "not in this SR runtime", (int)lm);
 #endif
 
-	srDestroyInstance(inst);
+	leia_sr_serialized([&] { return srDestroyInstance(inst); });
 	return true;
 }
 #endif // DXR_LEIA_HAS_SR_V2

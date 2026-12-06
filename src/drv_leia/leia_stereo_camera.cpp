@@ -127,6 +127,7 @@
 
 #include "os/os_time.h"
 #include "util/u_logging.h"
+#include "leia_sr_serialize.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -934,7 +935,7 @@ keepalive_teardown_locked(keepalive *ka)
 		ka->tracker = nullptr;
 	}
 	if (ka->instance != nullptr) {
-		srDestroyInstance(ka->instance);
+		leia_sr_serialized([&] { return srDestroyInstance(ka->instance); });
 		ka->instance = nullptr;
 	}
 }

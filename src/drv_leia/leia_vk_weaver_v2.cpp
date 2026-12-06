@@ -25,6 +25,7 @@
 
 #include "leia_sr_v2_common.h"
 #include "util/u_logging.h"
+#include "leia_sr_serialize.h"
 
 #include <sr/sr_vk.h>
 #include <sr/sr_weaver.h>
@@ -57,7 +58,7 @@ v2_create(void *, SR::SRContext *, VkDevice, VkPhysicalDevice, VkQueue, VkComman
 void
 v2_destroy(void *raw)
 {
-	srDestroyWeaver(as_weaver(raw));
+	leia_sr_serialized([&] { return srDestroyWeaver(as_weaver(raw)); });
 }
 
 void

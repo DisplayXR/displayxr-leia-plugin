@@ -18,6 +18,7 @@
 #include "leia_sr_v2_common.h"
 
 #include "util/u_logging.h"
+#include "leia_sr_serialize.h"
 
 #include <sr/sr_eye_tracker.h>
 #include <sr/sr_result.h>
@@ -768,7 +769,7 @@ leia_sr_predict_trace_create(SrInstance instance, const struct leia_sr_predict_t
 		        "disabled for this weaver",
 		        leia_sr_v2_result_str(er));
 		rec->tracker = nullptr;
-		srDestroyInstance(rec->own_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(rec->own_instance); });
 		rec->own_instance = nullptr;
 		fclose(rec->fp);
 		rec->fp = nullptr;
@@ -783,7 +784,7 @@ leia_sr_predict_trace_create(SrInstance instance, const struct leia_sr_predict_t
 		        leia_sr_v2_result_str(ar));
 		srDestroyEyeTracker(rec->tracker);
 		rec->tracker = nullptr;
-		srDestroyInstance(rec->own_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(rec->own_instance); });
 		rec->own_instance = nullptr;
 		fclose(rec->fp);
 		rec->fp = nullptr;
@@ -827,7 +828,7 @@ leia_sr_predict_trace_create(SrInstance instance, const struct leia_sr_predict_t
 			srDestroySystemMonitor(rec->monitor);
 			rec->monitor = nullptr;
 		}
-		srDestroyInstance(rec->own_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(rec->own_instance); });
 		rec->own_instance = nullptr;
 		fclose(rec->fp);
 		rec->fp = nullptr;
@@ -849,7 +850,7 @@ leia_sr_predict_trace_create(SrInstance instance, const struct leia_sr_predict_t
 			srDestroySystemMonitor(rec->monitor);
 			rec->monitor = nullptr;
 		}
-		srDestroyInstance(rec->own_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(rec->own_instance); });
 		rec->own_instance = nullptr;
 		fclose(rec->fp);
 		rec->fp = nullptr;
@@ -905,7 +906,7 @@ leia_sr_predict_trace_destroy(struct leia_sr_predict_trace **rec_ptr)
 		rec->monitor = nullptr;
 	}
 	if (rec->own_instance != nullptr) {
-		srDestroyInstance(rec->own_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(rec->own_instance); });
 		rec->own_instance = nullptr;
 	}
 	// rec->instance is the WEAVER'S and is deliberately left alone.

@@ -11,6 +11,7 @@
 #include "leia_multi_viewer.h" // MULTI_VIEWER setting values (#446)
 #include "leia_sr_multi_win.h" // multi-screen M6 caps (plain C)
 #include "leia_sr_presence.h"  // per-display user presence values (plain C)
+#include "leia_sr_serialize.h" // #661: one lock around SR create / query / destroy
 
 #ifdef DXR_LEIA_HAS_SR_V2
 
@@ -451,7 +452,7 @@ leia_sr_v2_create_instance(double max_time, SrInstance *out_instance)
 		ci.networkMode = SR_NETWORK_MODE_STANDALONE;
 
 		SrInstance inst = nullptr;
-		last = srCreateInstance(&ci, &inst);
+		last = leia_sr_serialized([&] { return srCreateInstance(&ci, &inst); });
 		if (SR_SUCCEEDED(last) && inst != nullptr) {
 			*out_instance = inst;
 			return true;
@@ -606,7 +607,7 @@ query_display_impl(SrInstance instance,
 #endif
 
 	SrDisplay display = nullptr;
-	SrResult cr = srCreateDisplay(instance, &ci, &display);
+	SrResult cr = leia_sr_serialized([&] { return srCreateDisplay(instance, &ci, &display); });
 	if (cr == SR_ERROR_DEVICE_NOT_AVAILABLE) {
 		// #552: SR may still be settling a display-topology change. Wait briefly,
 		// re-read SR's list (logged when it changed) and try once more.
@@ -616,7 +617,7 @@ query_display_impl(SrInstance instance,
 		auth = sr_device_auth_check(bind_display_id);
 		sr_device_auth_report(auth, bind_display_id);
 		display = nullptr;
-		cr = srCreateDisplay(instance, &ci, &display);
+		cr = leia_sr_serialized([&] { return srCreateDisplay(instance, &ci, &display); });
 	}
 	*out_create = cr;
 	if (!SR_SUCCEEDED(cr) || display == nullptr) {
@@ -662,7 +663,7 @@ query_display_impl(SrInstance instance,
 
 	if (!ready) {
 		U_LOG_E("SR display not ready within %.1f seconds", max_time);
-		srDestroyDisplay(display);
+		leia_sr_serialized([&] { return srDestroyDisplay(display); });
 		return false;
 	}
 
@@ -684,7 +685,7 @@ query_display_impl(SrInstance instance,
 	const SrResult pr = srDisplayGetPhysicalSize(display, &width_cm, &height_cm);
 	if (!SR_SUCCEEDED(pr)) {
 		U_LOG_E("srDisplayGetPhysicalSize failed: %s (%d)", leia_sr_v2_result_str(pr), (int)pr);
-		srDestroyDisplay(display);
+		leia_sr_serialized([&] { return srDestroyDisplay(display); });
 		return false;
 	}
 	out_info->width_m = width_cm / 100.0f;
@@ -742,7 +743,7 @@ query_display_impl(SrInstance instance,
 	// The geometry is copied out, so the handle has served its purpose. Holding
 	// it would mean tracking staleness across display reconfiguration for no
 	// benefit — v1 did not hold one either.
-	srDestroyDisplay(display);
+	leia_sr_serialized([&] { return srDestroyDisplay(display); });
 	return true;
 }
 
@@ -920,7 +921,7 @@ query_user_presence_cap(SrInstance instance)
 	SrRuntimeCapabilities caps{};
 	caps.sType = SR_TYPE_RUNTIME_CAPABILITIES;
 	caps.pNext = &presence_caps;
-	const SrResult r = srGetRuntimeCapabilities(instance, &caps);
+	const SrResult r = leia_sr_serialized([&] { return srGetRuntimeCapabilities(instance, &caps); });
 	return SR_SUCCEEDED(r) && presence_caps.displayUserPresenceEvent == SR_TRUE;
 #else
 	(void)instance;
@@ -958,7 +959,7 @@ leia_sr_v2_query_multi_caps(SrInstance instance, struct leia_win_sr_multi_caps *
 	SrRuntimeCapabilities caps{};
 	caps.sType = SR_TYPE_RUNTIME_CAPABILITIES;
 	caps.pNext = &route_caps;
-	const SrResult r = srGetRuntimeCapabilities(instance, &caps);
+	const SrResult r = leia_sr_serialized([&] { return srGetRuntimeCapabilities(instance, &caps); });
 	if (SR_FAILED(r)) {
 		U_LOG_W("SR v2: srGetRuntimeCapabilities failed: %s (%d) — per-screen weaver plan stays SDK-default",
 		        leia_sr_v2_result_str(r), (int)r);
@@ -1007,7 +1008,7 @@ leia_sr_v2_create_lens(SrInstance instance, uint64_t bind_display_id, SrLens *ou
 #endif
 
 	SrLens lens = nullptr;
-	const SrResult r = srCreateLens(instance, &ci, &lens);
+	const SrResult r = leia_sr_serialized([&] { return srCreateLens(instance, &ci, &lens); });
 	if (SR_SUCCEEDED(r) && lens != nullptr) {
 		*out_lens = lens;
 		if (bind_display_id != 0) {
@@ -1109,7 +1110,7 @@ void
 probe_instance_drop_locked()
 {
 	if (g_probe_instance != nullptr) {
-		srDestroyInstance(g_probe_instance);
+		leia_sr_serialized([&] { return srDestroyInstance(g_probe_instance); });
 		g_probe_instance = nullptr;
 	}
 	g_caps_logged = false;
@@ -1139,7 +1140,7 @@ probe_instance_ensure_locked(uint64_t now_ns)
 		ci.networkMode = SR_NETWORK_MODE_NON_BLOCKING_CLIENT;
 
 		SrInstance inst = nullptr;
-		const SrResult r = srCreateInstance(&ci, &inst);
+		const SrResult r = leia_sr_serialized([&] { return srCreateInstance(&ci, &inst); });
 		if (SR_SUCCEEDED(r) && inst != nullptr) {
 			g_probe_instance = inst;
 			g_last_create_fail_ns = 0;
@@ -1181,7 +1182,7 @@ log_caps_once_locked()
 	SrRuntimeCapabilities caps{};
 	caps.sType = SR_TYPE_RUNTIME_CAPABILITIES;
 	caps.pNext = &route_caps;
-	const SrResult r = srGetRuntimeCapabilities(g_probe_instance, &caps);
+	const SrResult r = leia_sr_serialized([&] { return srGetRuntimeCapabilities(g_probe_instance, &caps); });
 	if (SR_FAILED(r)) {
 		U_LOG_W("leia_plugin: srGetRuntimeCapabilities failed: %s (%d)", leia_sr_v2_result_str(r), (int)r);
 		return;
@@ -1250,7 +1251,7 @@ bool
 refresh_locked(uint64_t now_ns)
 {
 	uint32_t count = 0;
-	SrResult r = srEnumerateDisplays(g_probe_instance, &count, nullptr);
+	SrResult r = leia_sr_serialized([&] { return srEnumerateDisplays(g_probe_instance, &count, nullptr); });
 	if (SR_FAILED(r)) {
 		if (r == SR_ERROR_FUNCTION_UNSUPPORTED || r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
 			// The installed SR runtime predates slot 106 (or cannot enumerate
@@ -1280,7 +1281,7 @@ refresh_locked(uint64_t now_ns)
 		descs[i].sType = SR_TYPE_DISPLAY_DESCRIPTOR;
 	}
 	if (count > 0) {
-		r = srEnumerateDisplays(g_probe_instance, &count, descs);
+		r = leia_sr_serialized([&] { return srEnumerateDisplays(g_probe_instance, &count, descs); });
 		if (SR_FAILED(r)) { // SR_INCOMPLETE is a success code: keep the first `count`
 			U_LOG_W("leia_plugin: srEnumerateDisplays failed: %s (%d) -- probe instance dropped",
 			        leia_sr_v2_result_str(r), (int)r);
@@ -1519,7 +1520,7 @@ query_multi_viewer_weave_locked()
 		SrRuntimeCapabilities caps{};
 		caps.sType = SR_TYPE_RUNTIME_CAPABILITIES;
 		caps.pNext = &mv_caps;
-		const SrResult r = srGetRuntimeCapabilities(g_probe_instance, &caps);
+		const SrResult r = leia_sr_serialized([&] { return srGetRuntimeCapabilities(g_probe_instance, &caps); });
 		if (SR_FAILED(r)) {
 			U_LOG_W("leia_plugin: srGetRuntimeCapabilities (multi-viewer) failed: %s (%d) -- MULTI_VIEWER "
 			        "setting ignored",
@@ -1634,7 +1635,7 @@ bool
 refresh_monitors_locked(uint64_t now_ns)
 {
 	uint32_t count = 0;
-	SrResult r = srEnumerateMonitors(g_probe_instance, &count, nullptr);
+	SrResult r = leia_sr_serialized([&] { return srEnumerateMonitors(g_probe_instance, &count, nullptr); });
 	if (SR_FAILED(r)) {
 		if (r == SR_ERROR_FUNCTION_UNSUPPORTED || r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
 			U_LOG_W(
@@ -1661,7 +1662,7 @@ refresh_monitors_locked(uint64_t now_ns)
 		descs[i].sType = SR_TYPE_MONITOR_DESCRIPTOR;
 	}
 	if (count > 0) {
-		r = srEnumerateMonitors(g_probe_instance, &count, descs);
+		r = leia_sr_serialized([&] { return srEnumerateMonitors(g_probe_instance, &count, descs); });
 		if (SR_FAILED(r)) { // SR_INCOMPLETE is a success code: keep the first `count`
 			U_LOG_W("leia_plugin: srEnumerateMonitors failed: %s (%d) -- probe instance dropped",
 			        leia_sr_v2_result_str(r), (int)r);
