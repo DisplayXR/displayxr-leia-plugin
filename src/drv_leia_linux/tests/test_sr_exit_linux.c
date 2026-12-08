@@ -93,6 +93,31 @@ test_hook_decisions(void)
 	CHECK(leia_sr_exit_allows_create(NULL));
 }
 
+static void
+test_release_decisions(void)
+{
+	// Before an unload (declined probe, destroy()): tear down an idle context.
+	struct leia_sr_exit r = {0};
+	CHECK(leia_sr_exit_on_release(&r, true, 0, false) == LEIA_SR_EXIT_TEARDOWN);
+	CHECK(leia_sr_exit_on_release(&r, false, 0, false) == LEIA_SR_EXIT_NOTHING);
+	// A weaver lives on it: keep it.
+	CHECK(leia_sr_exit_on_release(&r, true, 1, false) == LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE);
+	CHECK(leia_sr_exit_on_release(&r, true, 1, true) == LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE);
+	// SRService gone: forget it without SR calls.
+	CHECK(leia_sr_exit_on_release(&r, true, 0, true) == LEIA_SR_EXIT_LEAVE_CONTEXT_INVALID);
+	// Releasing does not mark the process as exiting: a later context is fine.
+	CHECK(leia_sr_exit_allows_create(&r));
+	// The released context is gone, so the destructor has nothing to do.
+	CHECK(leia_sr_exit_on_unload(&r, false) == LEIA_SR_EXIT_NOTHING);
+
+	// The process is exiting: the hook owns the context.
+	struct leia_sr_exit e = {0};
+	(void)leia_sr_exit_on_hook(&e, false, 0, false);
+	CHECK(leia_sr_exit_on_release(&e, true, 0, false) == LEIA_SR_EXIT_NOTHING);
+
+	CHECK(leia_sr_exit_on_release(NULL, true, 0, false) == LEIA_SR_EXIT_TEARDOWN);
+}
+
 /*
  * Part 2: the ordering, with real exit handlers (in a child process).
  *
@@ -181,6 +206,7 @@ main(void)
 {
 	test_arming();
 	test_hook_decisions();
+	test_release_decisions();
 	test_exit_ordering(true, 0);  // the fix: one teardown, static alive
 	test_exit_ordering(false, 3); // the pre-fix order: teardown after the static died
 	if (g_failures != 0) {

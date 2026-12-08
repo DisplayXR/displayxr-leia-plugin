@@ -290,6 +290,18 @@ void
 leiasr_lnx_destroy(struct leiasr_lnx *lnx);
 
 /*!
+ * Release the process-wide SR context because the plug-in is about to be
+ * unloaded: a declined probe, destroy(). Must run before dlclose(), never from
+ * the ELF destructor: inside dlclose() the SDK's thread join does not return
+ * and the runtime's plug-in scan hangs (leia_sr_exit_linux.h). A context with
+ * a live weaver is kept; an invalidated one is forgotten without SR calls
+ * (R-W10). The next call that needs SR brings a context up again. The stub
+ * owns no context: a no-op.
+ */
+void
+leiasr_lnx_release_context(void);
+
+/*!
  * Record the weave into the caller's command buffer (R-W6: never submits,
  * never blocks the GPU). Input is one tiled atlas (R-W4), output a
  * caller-provided target (R-W5); @p viewport places the woven pixels on the

@@ -320,8 +320,9 @@ sr_ctx_teardown_locked(void)
 	}
 	if (g_ctx.instance != NULL) {
 		/* Blocks joining SDK threads — unbounded if the service died
-		 * (contract §8, R-W10 carried ask). Only reached at .so unload
-		 * or init failure, never per-session. */
+		 * (contract §8, R-W10 carried ask). Only reached at release
+		 * before an unload, exit, .so unload or init failure, never
+		 * per-session. */
 		srDestroyInstance(g_ctx.instance);
 		g_ctx.instance = NULL;
 	}
@@ -616,19 +617,53 @@ fail:
 }
 
 /*!
- * A real dlclose() of the plug-in (no exit: SR's statics are alive) still
- * tears the context down here. At process exit this runs from _dl_fini, after
- * every exit handler — SR's static destructors included — so it must not
- * touch SR then; the exit hook has already done the teardown (or decided to
- * leave the context), and this is a no-op (leia_sr_exit_linux.h).
+ * A real dlclose() of the plug-in (no exit: SR's statics are alive) should
+ * find no context: leiasr_lnx_release_context() ran before the unload. One
+ * still alive is torn down here as a last resort, which can hang inside
+ * dlclose() — hence the WARN first. At process exit this runs from _dl_fini,
+ * after every exit handler — SR's static destructors included — so it must
+ * not touch SR then; the exit hook has already done the teardown (or decided
+ * to leave the context), and this is a no-op (leia_sr_exit_linux.h).
  */
 __attribute__((destructor)) static void
 sr_ctx_shutdown(void)
 {
 	pthread_mutex_lock(&g_ctx_lock);
 	if (leia_sr_exit_on_unload(&g_exit, g_ctx.state == SR_CTX_READY) == LEIA_SR_EXIT_TEARDOWN) {
+		U_LOG_W("leia_sr_sdk: plug-in unloaded with a live SR context (not released before the unload) — "
+		        "tearing it down inside dlclose(), which can block");
 		sr_ctx_teardown_locked();
 		g_ctx.state = SR_CTX_UNINIT;
+	}
+	pthread_mutex_unlock(&g_ctx_lock);
+}
+
+void
+leiasr_lnx_release_context(void)
+{
+	pthread_mutex_lock(&g_ctx_lock);
+	const enum leia_sr_exit_action action = leia_sr_exit_on_release(
+	    &g_exit, g_ctx.state == SR_CTX_READY, g_ctx.live_weavers, atomic_load(&g_ctx.context_invalid));
+	switch (action) {
+	case LEIA_SR_EXIT_TEARDOWN:
+		sr_ctx_teardown_locked();
+		/* Handles are gone; reset the latched state too, as for an
+		 * abandoned context, so the next context starts clean. */
+		sr_ctx_abandon_locked();
+		g_ctx.state = SR_CTX_UNINIT;
+		U_LOG_I("leia_sr_sdk: SR context released before the plug-in unload");
+		break;
+	case LEIA_SR_EXIT_LEAVE_CONTEXT_INVALID:
+		sr_ctx_abandon_locked();
+		g_ctx.state = SR_CTX_UNINIT;
+		U_LOG_W("leia_sr_sdk: invalidated SR context forgotten before the plug-in unload (srDestroyInstance "
+		        "could block on the dead SRService connection)");
+		break;
+	case LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE:
+		U_LOG_W("leia_sr_sdk: SR context kept: %u weaver(s) still alive on it", g_ctx.live_weavers);
+		break;
+	case LEIA_SR_EXIT_NOTHING:
+	default: break;
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 }
