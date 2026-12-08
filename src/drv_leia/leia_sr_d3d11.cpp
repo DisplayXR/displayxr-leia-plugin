@@ -206,7 +206,9 @@ struct leiasr_d3d11
 	// and is fed RAW — no EMA, no deadband (see the VK arm's note).
 	uint64_t forward_horizon_us = 0;
 	uint64_t forward_seen_ns = 0;
+	uint64_t forward_stamp_us = 0;       //!< QPC us (srGetTimeUs clock) when the horizon arrived; 0 = unknown
 	bool     forward_logged = false;
+	bool     target_fallback_logged = false; //!< one WARN: heuristic ran in target mode
 
 	// --- Absolute weave target time (SR 1584; opt-in) ---------------------
 	// DXR_LEIA_SR_TARGET_TIME=1 lets this weaver express the horizon as the
@@ -1014,7 +1016,7 @@ w_target_time_available(leiasr_d3d11 *sr)
  * from the last instant" rather than to a mode change.
  */
 void
-w_push_target_time(leiasr_d3d11 *sr, uint64_t horizon_us)
+w_push_target_time(leiasr_d3d11 *sr, uint64_t horizon_us, uint64_t base_us)
 {
 #ifdef DXR_LEIA_HAS_SR_V2
 	// Clamp OURSELVES. The SDK documents the same 150 ms ceiling, but its
@@ -1024,8 +1026,12 @@ w_push_target_time(leiasr_d3d11 *sr, uint64_t horizon_us)
 	                             ? (uint64_t)LEIA_SR_TARGET_MAX_HORIZON_US
 	                             : horizon_us;
 
-	uint64_t now_us = 0;
-	if (!leia_sr_v2_now_us(sr->instance_v2, &now_us, "D3D11", &sr->target_warn)) {
+	// base_us != 0: the instant the runtime's horizon was measured from
+	// (stamped on arrival, same clock) -- the target is then the vblank the
+	// runtime computed, with no second clock read. 0: the horizon is the
+	// plug-in's own estimate, anchored to now.
+	uint64_t now_us = base_us;
+	if (now_us == 0 && !leia_sr_v2_now_us(sr->instance_v2, &now_us, "D3D11", &sr->target_warn)) {
 		return;
 	}
 
@@ -1055,6 +1061,7 @@ w_push_target_time(leiasr_d3d11 *sr, uint64_t horizon_us)
 #else
 	(void)sr;
 	(void)horizon_us;
+	(void)base_us;
 #endif
 }
 
@@ -2790,6 +2797,13 @@ leiasr_d3d11_set_predicted_scanout(struct leiasr_d3d11 *leiasr, uint64_t predict
 	leiasr->forward_horizon_us = predicted_weave_to_scanout_ns / 1000;
 	if (predicted_weave_to_scanout_ns > 0) {
 		leiasr->forward_seen_ns = os_monotonic_get_ns();
+#ifdef DXR_LEIA_HAS_SR_V2
+		// The runtime measured this horizon from a QPC read it made just
+		// before this call; stamp the arrival so the target is that instant.
+		if (!leia_sr_v2_qpc_now_us(&leiasr->forward_stamp_us)) {
+			leiasr->forward_stamp_us = 0;
+		}
+#endif
 	}
 }
 
@@ -2875,9 +2889,25 @@ leiasr_d3d11_weave(struct leiasr_d3d11 *leiasr)
 				        : a * (double)leiasr->measured_r_us + (1.0 - a) * leiasr->measured_ema_us;
 				horizon_us = leiasr->measured_ema_us;
 			} else {
+				// Vblank contract: in target mode the instant handed to SR is
+				// the scan-out start, and SR adds the panel term (stamp-to-light)
+				// itself. The display term below is this plug-in's own stand-in
+				// for that term on the setLatency path; adding it under a target
+				// would count the panel twice.
+#ifdef DXR_LEIA_HAS_SR_V2
+				const bool target_engaged = leiasr->target_state == LEIA_SR_TARGET_AVAILABLE;
+#else
+				const bool target_engaged = false; // no target-time surface without SR v2
+#endif
 				horizon_us = (double)leiasr->latency_frames_factor *
 				                 leiasr->ema_interval_ns / 1000.0 +
-				             (double)leiasr->display_term_us;
+				             (target_engaged ? 0.0 : (double)leiasr->display_term_us);
+				if (target_engaged && !leiasr->target_fallback_logged) {
+					leiasr->target_fallback_logged = true;
+					U_LOG_W("Leia D3D11 target time: no runtime horizon for this weave - heuristic "
+					        "fallback (%.2f x interval, no display term) expressed as the target",
+					        (double)leiasr->latency_frames_factor);
+				}
 			}
 			if (horizon_us < (double)leiasr->latency_min_us)
 				horizon_us = (double)leiasr->latency_min_us;
@@ -2937,7 +2967,7 @@ leiasr_d3d11_weave(struct leiasr_d3d11 *leiasr)
 				// push_us in the trace so the file says what was ASKED.
 				const uint64_t ovr_us = leia_sr_target_horizon_override_us();
 				const uint64_t tgt_push_us = ovr_us != 0 ? ovr_us : push_us;
-				w_push_target_time(leiasr, tgt_push_us);
+				w_push_target_time(leiasr, tgt_push_us, (ovr_us == 0 && forward_fresh) ? leiasr->forward_stamp_us : 0);
 				leiasr->last_set_latency_us = tgt_push_us;
 				leiasr->trace_push_us = tgt_push_us;
 				leiasr->trace_pushed = true; // observational, pure store

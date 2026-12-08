@@ -398,6 +398,18 @@ bool
 leia_sr_v2_now_us(SrInstance instance, uint64_t *out_now_us, const char *arm, struct leia_sr_v2_warn_latches *w);
 
 /*!
+ * This process's QPC in microseconds since boot: the clock `srGetTimeUs`
+ * documents and the clock gate verifies (delta 0 us), read without an SDK call.
+ *
+ * Used to stamp the moment the runtime's forward horizon ARRIVES
+ * (`set_predicted_scanout`), so the absolute target is `stamp + horizon` -- the
+ * vblank the runtime computed -- rather than `clock-at-push + horizon`, which
+ * moves the instant later by however long the plug-in took to reach the push.
+ */
+bool
+leia_sr_v2_qpc_now_us(uint64_t *out_us);
+
+/*!
  * One-shot acceptance log for the first target a weaver accepts.
  *
  * Without this there is no way to tell "target mode ran" from "target mode was
