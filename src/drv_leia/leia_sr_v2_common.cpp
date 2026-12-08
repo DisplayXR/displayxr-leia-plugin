@@ -330,6 +330,12 @@ leia_sr_v2_now_us(SrInstance instance, uint64_t *out_now_us, const char *arm, st
 	return true;
 }
 
+bool
+leia_sr_v2_qpc_now_us(uint64_t *out_us)
+{
+	return out_us != nullptr && qpc_since_boot_us(out_us);
+}
+
 void
 leia_sr_v2_log_target_accepted(const char *arm, uint64_t target_us, uint64_t horizon_us, uint64_t resolved_us)
 {
