@@ -17,6 +17,9 @@
  * @ingroup drv_leia
  */
 
+#include <mutex>
+#include <cmath>
+#include "os/os_time.h"
 #include "leia_display_processor_d3d11.h"
 #include "leia_sr_d3d11.h"
 #include "leia_platform_state.h"
@@ -2771,6 +2774,24 @@ leia_dp_d3d11_get_predicted_eye_positions(struct xrt_display_processor_d3d11 *xd
  * positions of a valid tracked pair are replaced, and only when SR has the
  * call. Without it this is get_predicted_eye_positions, unchanged.
  */
+/*
+ * DXR_LEIA_SR_EYES_AT_STATS=1: one line per 5 s on what get_eye_positions_at
+ * did - how far ahead the runtime asked, how often SR's answer replaced the
+ * ordinary pair, and how far the two were apart. Diagnostic only. The slot is
+ * called from the app's xrLocateViews thread(s), hence the lock.
+ */
+struct leia_eyes_at_stats
+{
+	std::mutex m;
+	int on = -1;
+	int64_t last_ns = 0;
+	uint32_t asks = 0, replaced = 0, untracked = 0, sr_failed = 0;
+	double ahead_sum_ms = 0.0, ahead_min_ms = 0.0, ahead_max_ms = 0.0;
+	double delta_sum_mm = 0.0, delta_max_mm = 0.0;
+	bool first_replace_logged = false;
+};
+static leia_eyes_at_stats g_eyes_at_stats;
+
 static bool
 leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
                                    int64_t target_ns,
@@ -2784,9 +2805,12 @@ leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
 	// positions only for a valid tracked pair.
 	struct leia_display_processor_d3d11_impl *ldp = leia_dp_d3d11(xdp);
 	float left[3], right[3];
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	const double ahead_ms = (double)(target_ns - now_ns) / 1e6;
 	const bool got =
 	    target_ns > 0 && leiasr_d3d11_predict_eye_positions_at(ldp->leiasr, (uint64_t)target_ns, left, right);
-	if (!out_eye_pos->valid || out_eye_pos->count != 2 || !out_eye_pos->is_tracking) {
+	const bool tracked = out_eye_pos->valid && out_eye_pos->count == 2 && out_eye_pos->is_tracking;
+	if (!tracked) {
 		static bool logged_untracked = false;
 		if (!logged_untracked) {
 			logged_untracked = true;
@@ -2794,9 +2818,66 @@ leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
 			        "positions left as the ordinary path gave them. Logged once.",
 			        (int)out_eye_pos->valid, (unsigned)out_eye_pos->count, (int)out_eye_pos->is_tracking);
 		}
-		return true;
 	}
-	if (got) {
+	double delta_mm = 0.0;
+	if (tracked && got) {
+		// Mid-eye distance between SR's answer for the target and the ordinary pair.
+		const double mx = 0.5 * ((left[0] + right[0]) - (out_eye_pos->eyes[0].x + out_eye_pos->eyes[1].x));
+		const double my = 0.5 * ((left[1] + right[1]) - (out_eye_pos->eyes[0].y + out_eye_pos->eyes[1].y));
+		const double mz = 0.5 * ((left[2] + right[2]) - (out_eye_pos->eyes[0].z + out_eye_pos->eyes[1].z));
+		delta_mm = 1000.0 * sqrt(mx * mx + my * my + mz * mz);
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_eyes_at_stats.m);
+		leia_eyes_at_stats &st = g_eyes_at_stats;
+		if (st.on < 0) {
+			const char *e = getenv("DXR_LEIA_SR_EYES_AT_STATS");
+			st.on = (e != nullptr && e[0] == '1') ? 1 : 0;
+		}
+		if (tracked && got && !st.first_replace_logged) {
+			st.first_replace_logged = true;
+			U_LOG_W("Leia D3D11 eyes-at: first REPLACED pair, %.2f ms ahead: SR L(%.1f %.1f %.1f) R(%.1f %.1f "
+			        "%.1f) mm, ordinary L(%.1f %.1f %.1f) R(%.1f %.1f %.1f) mm, mid-eye delta %.2f mm",
+			        ahead_ms, left[0] * 1e3, left[1] * 1e3, left[2] * 1e3, right[0] * 1e3, right[1] * 1e3,
+			        right[2] * 1e3, out_eye_pos->eyes[0].x * 1e3, out_eye_pos->eyes[0].y * 1e3,
+			        out_eye_pos->eyes[0].z * 1e3, out_eye_pos->eyes[1].x * 1e3, out_eye_pos->eyes[1].y * 1e3,
+			        out_eye_pos->eyes[1].z * 1e3, delta_mm);
+		}
+		if (st.on == 1) {
+			if (st.asks == 0 || ahead_ms < st.ahead_min_ms) {
+				st.ahead_min_ms = ahead_ms;
+			}
+			if (st.asks == 0 || ahead_ms > st.ahead_max_ms) {
+				st.ahead_max_ms = ahead_ms;
+			}
+			st.ahead_sum_ms += ahead_ms;
+			st.asks++;
+			if (!tracked) {
+				st.untracked++;
+			} else if (!got) {
+				st.sr_failed++;
+			} else {
+				st.replaced++;
+				st.delta_sum_mm += delta_mm;
+				if (delta_mm > st.delta_max_mm) {
+					st.delta_max_mm = delta_mm;
+				}
+			}
+			if (st.last_ns == 0) {
+				st.last_ns = now_ns;
+			} else if (now_ns - st.last_ns >= 5000000000LL) {
+				U_LOG_W("Leia D3D11 eyes-at stats (5 s): asks=%u replaced=%u untracked=%u sr_failed=%u | "
+				        "ahead ms mean=%.2f min=%.2f max=%.2f | mid-eye delta mm mean=%.2f max=%.2f",
+				        st.asks, st.replaced, st.untracked, st.sr_failed, st.ahead_sum_ms / (double)st.asks,
+				        st.ahead_min_ms, st.ahead_max_ms,
+				        st.replaced > 0 ? st.delta_sum_mm / (double)st.replaced : 0.0, st.delta_max_mm);
+				st.last_ns = now_ns;
+				st.asks = st.replaced = st.untracked = st.sr_failed = 0;
+				st.ahead_sum_ms = st.delta_sum_mm = st.delta_max_mm = 0.0;
+			}
+		}
+	}
+	if (tracked && got) {
 		out_eye_pos->eyes[0].x = left[0];
 		out_eye_pos->eyes[0].y = left[1];
 		out_eye_pos->eyes[0].z = left[2];
