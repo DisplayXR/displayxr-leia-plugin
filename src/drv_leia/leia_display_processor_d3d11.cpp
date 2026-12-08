@@ -2762,6 +2762,40 @@ leia_dp_d3d11_get_predicted_eye_positions(struct xrt_display_processor_d3d11 *xd
 	return true;
 }
 
+#ifdef XRT_DP_D3D11_HAS_EYE_POSITIONS_AT
+/*
+ * Appended slot get_eye_positions_at: eyes for the time the runtime names
+ * (xrLocateViews: the frame's display time), from SR's
+ * srWeaverPredictEyePositionsAt. Everything else about the answer (tracking
+ * heuristic, presence, the untracked 2D mode) is the ordinary path's; only the
+ * positions of a valid tracked pair are replaced, and only when SR has the
+ * call. Without it this is get_predicted_eye_positions, unchanged.
+ */
+static bool
+leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
+                                   int64_t target_ns,
+                                   struct xrt_eye_positions *out_eye_pos)
+{
+	if (!leia_dp_d3d11_get_predicted_eye_positions(xdp, out_eye_pos)) {
+		return false;
+	}
+	if (!out_eye_pos->valid || out_eye_pos->count != 2 || !out_eye_pos->is_tracking) {
+		return true;
+	}
+	struct leia_display_processor_d3d11_impl *ldp = leia_dp_d3d11(xdp);
+	float left[3], right[3];
+	if (target_ns > 0 && leiasr_d3d11_predict_eye_positions_at(ldp->leiasr, (uint64_t)target_ns, left, right)) {
+		out_eye_pos->eyes[0].x = left[0];
+		out_eye_pos->eyes[0].y = left[1];
+		out_eye_pos->eyes[0].z = left[2];
+		out_eye_pos->eyes[1].x = right[0];
+		out_eye_pos->eyes[1].y = right[1];
+		out_eye_pos->eyes[1].z = right[2];
+	}
+	return true;
+}
+#endif
+
 static bool
 leia_dp_d3d11_get_window_metrics(struct xrt_display_processor_d3d11 *xdp,
                                  struct xrt_window_metrics *out_metrics)
@@ -3672,6 +3706,9 @@ leia_dp_d3d11_init_vtable(struct leia_display_processor_d3d11_impl *ldp)
 	ldp->base.struct_size = static_cast<uint32_t>(sizeof(struct xrt_display_processor_d3d11));
 	ldp->base.process_atlas = leia_dp_d3d11_process_atlas;
 	ldp->base.get_predicted_eye_positions = leia_dp_d3d11_get_predicted_eye_positions;
+#ifdef XRT_DP_D3D11_HAS_EYE_POSITIONS_AT
+	ldp->base.get_eye_positions_at = leia_dp_d3d11_get_eye_positions_at;
+#endif
 	ldp->base.get_window_metrics = leia_dp_d3d11_get_window_metrics;
 	ldp->base.request_display_mode = leia_dp_d3d11_request_display_mode;
 	ldp->base.set_eye_tracking_mode = leia_dp_d3d11_set_eye_tracking_mode;
