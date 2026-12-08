@@ -2779,12 +2779,24 @@ leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
 	if (!leia_dp_d3d11_get_predicted_eye_positions(xdp, out_eye_pos)) {
 		return false;
 	}
-	if (!out_eye_pos->valid || out_eye_pos->count != 2 || !out_eye_pos->is_tracking) {
-		return true;
-	}
+	// SR is asked on every call, tracked viewer or not, so its "in use" / "not
+	// available" line appears at the first ask; the answer replaces the
+	// positions only for a valid tracked pair.
 	struct leia_display_processor_d3d11_impl *ldp = leia_dp_d3d11(xdp);
 	float left[3], right[3];
-	if (target_ns > 0 && leiasr_d3d11_predict_eye_positions_at(ldp->leiasr, (uint64_t)target_ns, left, right)) {
+	const bool got =
+	    target_ns > 0 && leiasr_d3d11_predict_eye_positions_at(ldp->leiasr, (uint64_t)target_ns, left, right);
+	if (!out_eye_pos->valid || out_eye_pos->count != 2 || !out_eye_pos->is_tracking) {
+		static bool logged_untracked = false;
+		if (!logged_untracked) {
+			logged_untracked = true;
+			U_LOG_W("Leia D3D11 eyes-at: asked with no tracked pair (valid=%d count=%u tracking=%d) - "
+			        "positions left as the ordinary path gave them. Logged once.",
+			        (int)out_eye_pos->valid, (unsigned)out_eye_pos->count, (int)out_eye_pos->is_tracking);
+		}
+		return true;
+	}
+	if (got) {
 		out_eye_pos->eyes[0].x = left[0];
 		out_eye_pos->eyes[0].y = left[1];
 		out_eye_pos->eyes[0].z = left[2];
