@@ -256,7 +256,14 @@ env:
   # rotation, and a head-tracking frame thread that waits for a frame instead of polling.
   # API: the released headers are identical to 0.10.104 apart from version.h, and
   # libleiaCore-loader.so exports the same symbol set. (v0.10.107 = no release.)
-  CNSDK_TAG: v0.10.108
+  #
+  # 0.10.112 (cnsdk-android-0.10.112+228.6fde2cd): service side only. The head-tracking
+  # service reloads the display config when it changes, the natural orientation comes
+  # from the display config when the platform property is missing, and a failed
+  # panel-memory read is no longer cached across a config upgrade. API: the released
+  # headers are identical to 0.10.108 apart from version.h, and libleiaCore-loader.so
+  # exports the same symbol set. (v0.10.109 / v0.10.111 = no release.)
+  CNSDK_TAG: v0.10.112
 
 jobs:
   Android:
