@@ -2630,6 +2630,24 @@ leia_dp_d3d11_process_atlas(struct xrt_display_processor_d3d11 *xdp,
 		bool srgb_write = atlas_is_linear;
 		weave_srgb_pair(ctx, static_cast<ID3D11ShaderResourceView *>(weaver_srv), atlas_is_linear, &srgb_read,
 		                &srgb_write);
+		// DIAGNOSTIC (cost attribution only, the picture is not colour-correct):
+		// DXR_LEIA_SR_SRGB_FORCE=<r><w>, each 0 or 1, overrides the pair, e.g.
+		// "00" weaves on the encoded bytes with no pow() in the shader.
+		static int force = -2; // -2 unprobed, -1 off, else (r << 1) | w
+		if (force == -2) {
+			const char *e = getenv("DXR_LEIA_SR_SRGB_FORCE");
+			force = -1;
+			if (e != nullptr && (e[0] == '0' || e[0] == '1') && (e[1] == '0' || e[1] == '1')) {
+				force = ((e[0] - '0') << 1) | (e[1] - '0');
+				U_LOG_W("Leia D3D11 DP: DXR_LEIA_SR_SRGB_FORCE=%c%c - weaver sRGB conversion forced to "
+				        "read=%d write=%d (diagnostic; colours are NOT correct)",
+				        e[0], e[1], (force >> 1) & 1, force & 1);
+			}
+		}
+		if (force >= 0) {
+			srgb_read = ((force >> 1) & 1) != 0;
+			srgb_write = (force & 1) != 0;
+		}
 		leiasr_d3d11_set_srgb_conversion(ldp->leiasr, srgb_read, srgb_write);
 	}
 	leiasr_d3d11_weave(ldp->leiasr);
