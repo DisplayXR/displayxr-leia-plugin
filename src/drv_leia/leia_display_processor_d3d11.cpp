@@ -646,6 +646,11 @@ struct leia_display_processor_d3d11_impl
 	//! @{
 	struct leia_bg_capture *bg_capture; //!< Owned; NULL if WGC init failed → fall back to ck.
 	bool bg_compose_enabled;            //!< True when the new path is active for this session.
+	//! Lazy transparency (set_transparency_active): the runtime measured the
+	//! content opaque, so compose-under and the alpha gate are skipped. The
+	//! desktop capture stays up, so a see-through toggle costs no start-up.
+	//! False (= active) unless the runtime says otherwise.
+	bool transparency_idle;
 	//! #551 client-present mode: the runtime owns a transparent DComp present on
 	//! the app window, so DWM blends the LIVE desktop into the alpha-gate holes.
 	//! In this mode we run ONLY the post-weave alpha-gate (punching all-views-
@@ -1420,7 +1425,8 @@ ck_release_resources(struct leia_display_processor_d3d11_impl *ldp)
 static bool
 compose_should_run(struct leia_display_processor_d3d11_impl *ldp)
 {
-	return ldp->bg_compose_enabled && ldp->bg_capture != nullptr && ldp->bg_shared_srv != nullptr;
+	return !ldp->transparency_idle && ldp->bg_compose_enabled && ldp->bg_capture != nullptr &&
+	       ldp->bg_shared_srv != nullptr;
 }
 
 // The post-weave alpha-gate runs in two cases:
@@ -1431,6 +1437,8 @@ compose_should_run(struct leia_display_processor_d3d11_impl *ldp)
 static bool
 alpha_gate_should_run(struct leia_display_processor_d3d11_impl *ldp)
 {
+	// client-present mode is never idled: the runtime only declares idle
+	// where it owns the present (see set_transparency_active).
 	return compose_should_run(ldp) || ldp->client_present_mode;
 }
 
@@ -3364,6 +3372,27 @@ leia_dp_d3d11_set_atlas_encoding(struct xrt_display_processor_d3d11 *xdp, enum x
  * override, applied before the next weave. The 2D entry changes nothing here:
  * weave vs flat blit follows the atlas grid, as before.
  */
+#ifdef XRT_DP_D3D11_HAS_TRANSPARENCY_ACTIVE
+/*
+ * Appended slot set_transparency_active (lazy transparency): the runtime
+ * probes each app frame's atlas and says when a transparency-capable session's
+ * content is actually see-through. Idle = skip compose-under and the alpha
+ * gate (8.8 ms of a 15.5 ms process_atlas at 3840x2160 on an Intel UHD); the
+ * weave then reads the app's atlas directly, as on a non-transparent session.
+ */
+static void
+leia_dp_d3d11_set_transparency_active(struct xrt_display_processor_d3d11 *xdp, bool active)
+{
+	struct leia_display_processor_d3d11_impl *ldp = leia_dp_d3d11(xdp);
+	if (ldp->transparency_idle == !active) {
+		return;
+	}
+	ldp->transparency_idle = !active;
+	U_LOG_W("Leia D3D11 DP: transparency %s (lazy transparency; capture stays up)",
+	        active ? "ACTIVE - compose-under and alpha gate run" : "IDLE - compose-under and alpha gate skipped");
+}
+#endif
+
 static void
 leia_dp_d3d11_set_output_entry(struct xrt_display_processor_d3d11 *xdp, uint32_t mode_index)
 {
@@ -3652,6 +3681,9 @@ leia_dp_d3d11_init_vtable(struct leia_display_processor_d3d11_impl *ldp)
 	ldp->base.snap_window_rect = leia_dp_d3d11_snap_window_rect; // #625 window-drag phase lock (slot 18)
 #ifdef XRT_DP_D3D11_HAS_OUTPUT_ENTRY
 	ldp->base.set_output_entry = leia_dp_d3d11_set_output_entry; // the screen's 3D mode (slot 36)
+#ifdef XRT_DP_D3D11_HAS_TRANSPARENCY_ACTIVE
+	ldp->base.set_transparency_active = leia_dp_d3d11_set_transparency_active; // lazy transparency (slot 37)
+#endif
 #endif
 #ifdef XRT_DP_D3D11_HAS_FRAME_TIMING
 	ldp->base.set_frame_timing = leia_dp_d3d11_set_frame_timing; // weave-latency timing loop (slot 19)
