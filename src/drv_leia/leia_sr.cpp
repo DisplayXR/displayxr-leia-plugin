@@ -1615,14 +1615,19 @@ leiasr_weave(struct leiasr *leiasr,
 #else
 				const bool target_engaged = false; // no target-time surface without SR v2
 #endif
-				horizon_us = (double)leiasr->latency_frames_factor *
-				                 leiasr->ema_interval_ns / 1000.0 +
-				             (target_engaged ? 0.0 : (double)leiasr->display_term_us);
+				// With no runtime horizon (the first weaves of a chain, before its
+				// frame statistics exist) the frame interval says nothing about the
+				// distance to scan-out: the first interval is start-up cost and gave
+				// a 50-60 ms first target. Under a target, ask one panel period.
+				horizon_us = target_engaged
+				                 ? (double)leiasr->display_term_us
+				                 : (double)leiasr->latency_frames_factor * leiasr->ema_interval_ns / 1000.0 +
+				                       (double)leiasr->display_term_us;
 				if (target_engaged && !leiasr->target_fallback_logged) {
 					leiasr->target_fallback_logged = true;
 					U_LOG_W("Leia VK target time: no runtime horizon for this weave - heuristic "
-					        "fallback (%.2f x interval, no display term) expressed as the target",
-					        (double)leiasr->latency_frames_factor);
+					        "fallback: one panel period (%u us) as the target",
+					        (unsigned)leiasr->display_term_us);
 				}
 			}
 			if (horizon_us < (double)leiasr->latency_min_us)
