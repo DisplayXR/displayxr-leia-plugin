@@ -197,6 +197,12 @@ struct leiasr
 	uint64_t forward_stamp_us = 0;       //!< QPC us (srGetTimeUs clock) when the horizon arrived; 0 = unknown
 	bool     forward_logged = false;
 	bool     target_fallback_logged = false; //!< one WARN: heuristic ran in target mode
+	// DXR_LEIA_SR_TARGET_STATS=1: per-5-s summary of the horizon pushed as the
+	// target (this arm has no predict trace). Diagnostic only.
+	int tstats_on = -1;
+	uint32_t tstats_n = 0, tstats_forward = 0;
+	double tstats_sum_us = 0.0, tstats_min_us = 0.0, tstats_max_us = 0.0;
+	uint64_t tstats_last_us = 0;
 	double   measured_ema_us = 0.0;
 
 	// --- Absolute weave target time (SR 1584; opt-in) ---------------------
@@ -1681,6 +1687,42 @@ leiasr_weave(struct leiasr *leiasr,
 			if (w_target_time_available(leiasr)) {
 				w_push_target_time(leiasr, push_us, (forward_fresh) ? leiasr->forward_stamp_us : 0);
 				leiasr->last_set_latency_us = push_us;
+#ifdef DXR_LEIA_HAS_SR_V2
+				if (leiasr->tstats_on < 0) {
+					const char *e = getenv("DXR_LEIA_SR_TARGET_STATS");
+					leiasr->tstats_on = (e != nullptr && e[0] == '1') ? 1 : 0;
+				}
+				if (leiasr->tstats_on == 1) {
+					const double h = (double)push_us;
+					if (leiasr->tstats_n == 0 || h < leiasr->tstats_min_us) {
+						leiasr->tstats_min_us = h;
+					}
+					if (leiasr->tstats_n == 0 || h > leiasr->tstats_max_us) {
+						leiasr->tstats_max_us = h;
+					}
+					leiasr->tstats_sum_us += h;
+					leiasr->tstats_n++;
+					if (forward_fresh) {
+						leiasr->tstats_forward++;
+					}
+					uint64_t now_us = 0;
+					if (leia_sr_v2_qpc_now_us(&now_us)) {
+						if (leiasr->tstats_last_us == 0) {
+							leiasr->tstats_last_us = now_us;
+						} else if (now_us - leiasr->tstats_last_us >= 5000000ULL) {
+							U_LOG_W("Leia VK target stats: horizon avg %.2f ms (min %.2f, max %.2f) over "
+							        "%u weaves, %u from the runtime's forward horizon",
+							        leiasr->tstats_sum_us / leiasr->tstats_n / 1000.0,
+							        leiasr->tstats_min_us / 1000.0, leiasr->tstats_max_us / 1000.0,
+							        leiasr->tstats_n, leiasr->tstats_forward);
+							leiasr->tstats_n = 0;
+							leiasr->tstats_forward = 0;
+							leiasr->tstats_sum_us = 0.0;
+							leiasr->tstats_last_us = now_us;
+						}
+					}
+				}
+#endif
 			} else if (!deadband_applies || deadband_pass) {
 				leiasr->weaver_ops->set_latency(leiasr->weaver, push_us);
 				leiasr->last_set_latency_us = push_us;
