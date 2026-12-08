@@ -222,6 +222,10 @@ struct leiasr_d3d11
 	uint64_t target_pending_us = 0;         //!< the absolute target we set
 	uint64_t target_pending_horizon_us = 0; //!< the horizon it was built from
 	struct leia_sr_v2_warn_latches target_warn = {}; //!< per-weaver one-shot WARN latches
+	//! srWeaverPredictEyePositionsAt: 0 unprobed, 1 usable, 2 not usable here.
+	std::atomic<int> predict_at_state{0};
+	std::atomic<bool> predict_at_past_logged{false};
+	std::atomic<bool> predict_at_far_logged{false};
 
 	// --- Per-weave eye-prediction recorder (DXR_LEIA_SR_PREDICT_TRACE) ----
 	// PURELY OBSERVATIONAL. Everything below is written by the weave thread
@@ -3330,6 +3334,85 @@ leiasr_d3d11_get_predicted_eye_positions(struct leiasr_d3d11 *leiasr,
 	out_right_eye[1] = right_mm[1] / 1000.0f;
 	out_right_eye[2] = right_mm[2] / 1000.0f;
 	return true;
+}
+
+bool
+leiasr_d3d11_predict_eye_positions_at(struct leiasr_d3d11 *leiasr,
+                                      uint64_t target_ns,
+                                      float out_left_eye[3],
+                                      float out_right_eye[3])
+{
+#if defined(DXR_LEIA_HAS_SR_V2) && defined(DXR_LEIA_HAS_SR_PREDICT_AT)
+	if (leiasr == nullptr || !w_ready(leiasr) || leiasr->weaver_v2 == nullptr || leiasr->instance_v2 == nullptr) {
+		return false;
+	}
+	int st = leiasr->predict_at_state.load(std::memory_order_relaxed);
+	if (st == 2) {
+		return false;
+	}
+	if (st == 0) {
+		static const bool off = []() {
+			const char *e = getenv("DXR_LEIA_SR_PREDICT_AT");
+			return e != nullptr && e[0] == '0';
+		}();
+		// The target is handed over on srGetTimeUs' clock: refuse unless that
+		// is the clock it documents (same gate as the weave's target time).
+		if (off || !leia_sr_v2_clock_gate(leiasr->instance_v2, "D3D11")) {
+			leiasr->predict_at_state.store(2, std::memory_order_relaxed);
+			U_LOG_W("Leia D3D11 eyes-at: not used (%s) - the weaver's own predicted eyes are reported",
+			        off ? "DXR_LEIA_SR_PREDICT_AT=0" : "srGetTimeUs is not the documented clock");
+			return false;
+		}
+	}
+	uint64_t now_us = 0;
+	if (!leia_sr_v2_now_us(leiasr->instance_v2, &now_us, "D3D11", &leiasr->target_warn)) {
+		return false;
+	}
+	const int64_t ahead_us = ((int64_t)target_ns - (int64_t)os_monotonic_get_ns()) / 1000;
+	if (ahead_us <= 0 && !leiasr->predict_at_past_logged.exchange(true)) {
+		U_LOG_W("Leia D3D11 eyes-at: asked for a time %.2f ms in the PAST - SR answers for 'now' "
+		        "(srWeaverPredictEyePositionsAt; logged once)",
+		        (double)-ahead_us / 1000.0);
+	}
+	if (ahead_us > 150000 && !leiasr->predict_at_far_logged.exchange(true)) {
+		U_LOG_W("Leia D3D11 eyes-at: asked for %.1f ms ahead - SR stops at 150 ms "
+		        "(srWeaverPredictEyePositionsAt; logged once)",
+		        (double)ahead_us / 1000.0);
+	}
+	const uint64_t target_us = (uint64_t)((int64_t)now_us + (ahead_us > 0 ? ahead_us : 0));
+	SrPoint3f l{};
+	SrPoint3f r{};
+	const SrResult res = srWeaverPredictEyePositionsAt(leiasr->weaver_v2, target_us, &l, &r);
+	if (st == 0) {
+		const bool usable = SR_SUCCEEDED(res);
+		leiasr->predict_at_state.store(usable ? 1 : 2, std::memory_order_relaxed);
+		if (usable) {
+			U_LOG_W("Leia D3D11 eyes-at: srWeaverPredictEyePositionsAt in use - eyes are predicted for "
+			        "the time the runtime names (first ask: %.2f ms ahead)",
+			        (double)ahead_us / 1000.0);
+		} else {
+			U_LOG_W("Leia D3D11 eyes-at: srWeaverPredictEyePositionsAt not available on this SR runtime "
+			        "(%s, %d) - the weaver's own predicted eyes are reported",
+			        leia_sr_v2_result_str(res), (int)res);
+		}
+	}
+	if (!SR_SUCCEEDED(res)) {
+		return false;
+	}
+	out_left_eye[0] = l.x / 1000.0f;
+	out_left_eye[1] = l.y / 1000.0f;
+	out_left_eye[2] = l.z / 1000.0f;
+	out_right_eye[0] = r.x / 1000.0f;
+	out_right_eye[1] = r.y / 1000.0f;
+	out_right_eye[2] = r.z / 1000.0f;
+	return true;
+#else
+	(void)leiasr;
+	(void)target_ns;
+	(void)out_left_eye;
+	(void)out_right_eye;
+	return false;
+#endif
 }
 
 void

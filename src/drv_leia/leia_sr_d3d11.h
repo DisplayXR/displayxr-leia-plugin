@@ -235,6 +235,23 @@ leiasr_d3d11_get_predicted_eye_positions(struct leiasr_d3d11 *leiasr,
                                          float out_right_eye[3]);
 
 /*!
+ * Eye positions (metres) predicted for @p target_ns, a time on the
+ * `os_monotonic_get_ns()` clock at which the frame's scan-out starts, through
+ * srWeaverPredictEyePositionsAt. False when the SDK or the installed SR
+ * runtime has no such call, the clock is not the documented one, or the call
+ * fails: the caller then keeps the weaver's own predicted eyes. Any thread.
+ *
+ * The SR call answers "now" for a time in the past and stops at 150 ms ahead,
+ * both silently; each is logged here once, so a broken target does not pass
+ * for a working one.
+ */
+bool
+leiasr_d3d11_predict_eye_positions_at(struct leiasr_d3d11 *leiasr,
+                                      uint64_t target_ns,
+                                      float out_left_eye[3],
+                                      float out_right_eye[3]);
+
+/*!
  * Configure sRGB conversion in the weaver shader.
  *
  * @param leiasr The D3D11 weaver instance.
