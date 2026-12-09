@@ -797,7 +797,8 @@ w_target_time_available(leiasr *sr)
 	// v1 backends leave the slot NULL; the opt-in is checked before anything is
 	// touched, so default OFF means the SDK never sees a target-time call.
 	if (sr->instance_v2 == nullptr || sr->weaver == nullptr || sr->weaver_ops == nullptr ||
-	    sr->weaver_ops->set_target_time == nullptr || !leia_sr_target_time_opt_in()) {
+	    sr->weaver_ops->set_target_time == nullptr ||
+	    !leia_sr_v2_target_time_wanted(static_cast<SrWeaver>(sr->weaver), "VK")) {
 		sr->target_state = LEIA_SR_TARGET_UNAVAILABLE;
 		return false;
 	}

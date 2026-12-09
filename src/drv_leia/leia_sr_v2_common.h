@@ -321,6 +321,25 @@ bool
 leia_sr_target_time_opt_in(void);
 
 /*!
+ * Should THIS weaver use the absolute target? The per-weaver decision the
+ * arms gate on (the probe and the clock gate still follow it).
+ *
+ *  - `DXR_LEIA_SR_TARGET_TIME` = `1` / `true` / `on`: yes, as before.
+ *  - `DXR_LEIA_SR_TARGET_TIME` = `0` / `false` / `off`: no.
+ *  - unset: yes only when the installed SR runtime answers
+ *    `srWeaverGetPanelTiming` for this weaver. That call arrived with the
+ *    runtime generation that takes the bare scan-out instant as the target
+ *    and accounts for the panel itself, and that no longer has the 1584
+ *    state-machine defects described above; an older runtime answers
+ *    SR_ERROR_FUNCTION_UNSUPPORTED and stays on the adaptive `setLatency`
+ *    path, exactly as before this default existed.
+ *
+ * Logs the decision once per arm. @p weaver must be a live v2 weaver.
+ */
+bool
+leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm);
+
+/*!
  * DIAGNOSTIC ONLY: `DXR_LEIA_SR_TARGET_HORIZON_OVERRIDE_US` replaces the
  * horizon the converged push block would have handed to the TARGET branch,
  * so a run can ask for a far-forward target (e.g. 140000) and the predict-trace

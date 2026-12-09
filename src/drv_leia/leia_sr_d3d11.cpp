@@ -975,7 +975,8 @@ w_target_time_available(leiasr_d3d11 *sr)
 	// v1 weavers have no C surface for this at all, and the opt-in is checked
 	// before anything is touched: default OFF means the SDK never sees a single
 	// target-time call.
-	if (sr->weaver_v2 == nullptr || sr->instance_v2 == nullptr || !leia_sr_target_time_opt_in()) {
+	if (sr->weaver_v2 == nullptr || sr->instance_v2 == nullptr ||
+	    !leia_sr_v2_target_time_wanted(sr->weaver_v2, "D3D11")) {
 		sr->target_state = LEIA_SR_TARGET_UNAVAILABLE;
 		return false;
 	}
