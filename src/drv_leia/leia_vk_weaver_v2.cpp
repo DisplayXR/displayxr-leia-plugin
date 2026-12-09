@@ -167,6 +167,25 @@ v2_get_predicted_eye_positions(void *raw, float left[3], float right[3])
 	return true;
 }
 
+#ifdef DXR_LEIA_HAS_SR_PREDICT_AT
+int
+v2_predict_eye_positions_at(void *raw, uint64_t target_time_us, float left[3], float right[3])
+{
+	SrPoint3f l{};
+	SrPoint3f r{};
+	const SrResult res = srWeaverPredictEyePositionsAt(as_weaver(raw), target_time_us, &l, &r);
+	if (SR_SUCCEEDED(res)) {
+		left[0] = l.x;
+		left[1] = l.y;
+		left[2] = l.z;
+		right[0] = r.x;
+		right[1] = r.y;
+		right[2] = r.z;
+	}
+	return (int)res;
+}
+#endif
+
 void
 v2_weave_submitted(void *raw, VkQueue queue)
 {
@@ -223,6 +242,11 @@ const struct leia_vk_weaver_ops g_ops_v2 = {
     v2_enable_late_latching,
     v2_set_target_time,
     v2_get_latency,
+#ifdef DXR_LEIA_HAS_SR_PREDICT_AT
+    v2_predict_eye_positions_at,
+#else
+    nullptr,
+#endif
 };
 
 } // namespace

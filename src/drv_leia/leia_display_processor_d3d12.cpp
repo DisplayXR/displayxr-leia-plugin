@@ -27,10 +27,12 @@
 
 #include "xrt/xrt_display_metrics.h"
 #include "util/u_logging.h"
+#include "os/os_time.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -2215,6 +2217,51 @@ leia_dp_d3d12_get_predicted_eye_positions(struct xrt_display_processor_d3d12 *xd
 	return true;
 }
 
+#ifdef XRT_DP_D3D12_HAS_EYE_POSITIONS_AT
+/*
+ * Appended slot get_eye_positions_at: eyes for the time the runtime names
+ * (xrLocateViews: the frame's display time), from SR's
+ * srWeaverPredictEyePositionsAt. Everything else about the answer is the
+ * ordinary path's; only the positions of a valid tracked pair are replaced,
+ * and only when SR has the call. Same contract as the D3D11 arm.
+ */
+static bool
+leia_dp_d3d12_get_eye_positions_at(struct xrt_display_processor_d3d12 *xdp,
+                                   int64_t target_ns,
+                                   struct xrt_eye_positions *out_eye_pos)
+{
+	if (!leia_dp_d3d12_get_predicted_eye_positions(xdp, out_eye_pos)) {
+		return false;
+	}
+	struct leia_display_processor_d3d12_impl *ldp = leia_dp_d3d12(xdp);
+	float left[3], right[3];
+	// Asked on every call, tracked viewer or not, so SR's "in use" / "not
+	// available" line appears at the first ask.
+	const bool got =
+	    target_ns > 0 && leiasr_d3d12_predict_eye_positions_at(ldp->leiasr, (uint64_t)target_ns, left, right);
+	const bool tracked = out_eye_pos->valid && out_eye_pos->count == 2 && out_eye_pos->is_tracking;
+	if (!tracked || !got) {
+		return true;
+	}
+	static std::atomic<bool> first_logged{false};
+	if (!first_logged.exchange(true)) {
+		const double mx = 0.5 * ((left[0] + right[0]) - (out_eye_pos->eyes[0].x + out_eye_pos->eyes[1].x));
+		const double my = 0.5 * ((left[1] + right[1]) - (out_eye_pos->eyes[0].y + out_eye_pos->eyes[1].y));
+		const double mz = 0.5 * ((left[2] + right[2]) - (out_eye_pos->eyes[0].z + out_eye_pos->eyes[1].z));
+		U_LOG_W("Leia D3D12 eyes-at: first REPLACED pair, %.2f ms ahead, mid-eye delta %.2f mm",
+		        (double)(target_ns - (int64_t)os_monotonic_get_ns()) / 1e6,
+		        1000.0 * sqrt(mx * mx + my * my + mz * mz));
+	}
+	out_eye_pos->eyes[0].x = left[0];
+	out_eye_pos->eyes[0].y = left[1];
+	out_eye_pos->eyes[0].z = left[2];
+	out_eye_pos->eyes[1].x = right[0];
+	out_eye_pos->eyes[1].y = right[1];
+	out_eye_pos->eyes[1].z = right[2];
+	return true;
+}
+#endif
+
 /*
  *
  * #224 / ADR-027 local 2D/3D zones — 1×1 leg (D3D12 port of the D3D11 slot).
@@ -3098,6 +3145,9 @@ leia_dp_d3d12_init(struct leia_display_processor_d3d12_impl *ldp,
 	ldp->base.process_atlas = leia_dp_d3d12_process_atlas;
 	ldp->base.set_output_format = leia_dp_d3d12_set_output_format;
 	ldp->base.get_predicted_eye_positions = leia_dp_d3d12_get_predicted_eye_positions;
+#ifdef XRT_DP_D3D12_HAS_EYE_POSITIONS_AT
+	ldp->base.get_eye_positions_at = leia_dp_d3d12_get_eye_positions_at;
+#endif
 	ldp->base.get_window_metrics = NULL;
 	ldp->base.request_display_mode = leia_dp_d3d12_request_display_mode;
 	ldp->base.set_eye_tracking_mode = leia_dp_d3d12_set_eye_tracking_mode;
