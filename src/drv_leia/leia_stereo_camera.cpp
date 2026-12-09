@@ -142,6 +142,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -703,10 +704,38 @@ resolve_screen(const char *serial, uint64_t *out_display_id, uint64_t *out_monit
 	}
 }
 
+/*!
+ * Calibration already resolved, by folder serial. The runtime re-enumerates
+ * every 2 s while a camera client listens, and the calibration files do not
+ * change under a running service: read, parse and log them once per serial.
+ * A failure is not cached (the files may appear later) but is logged once per
+ * serial. Under g_resolve_mutex.
+ */
+struct cached_calibration
+{
+	bool swap = false;
+	leia_scam_eye_calibration cal = {};
+};
+std::map<std::string, cached_calibration> g_cal_cache;
+std::map<std::string, bool> g_cal_fail_logged;
+
 //! Calibration of one device, by its serial's folder (never another's).
 void
 resolve_calibration(resolved_camera &c, const char *calib_serial)
 {
+	// The swap decision reads an env override; keying on it keeps a changed
+	// override from meeting a stale entry.
+	const char *swap_env = std::getenv("DXR_LEIA_STEREO_CAMERA_SWAP");
+	const std::string key = std::string(calib_serial) + "|" + (swap_env != nullptr ? swap_env : "");
+	const auto hit = g_cal_cache.find(key);
+	if (hit != g_cal_cache.end()) {
+		c.swap = hit->second.swap;
+		c.cal = hit->second.cal;
+		c.calibrated = true;
+		return;
+	}
+	const bool quiet = g_cal_fail_logged[key];
+	g_cal_fail_logged[key] = true; // cleared again on success below
 	const char *pd = std::getenv("ProgramData");
 	std::string dir =
 	    std::string(pd != nullptr ? pd : "C:\\ProgramData") + "\\Simulated Reality\\Devices\\" + calib_serial;
@@ -714,17 +743,24 @@ resolve_calibration(resolved_camera &c, const char *calib_serial)
 	char why[160] = {0};
 	leia_scam_calibration raw = {};
 	if (!read_text_file(dir + "\\intrinsics.yml", intr) || !read_text_file(dir + "\\extrinsics.yml", extr)) {
-		U_LOG_W(
+		if (!quiet)
+			U_LOG_W(
 		    "leia stereo camera: no calibration for device %s (%s\\{intrinsics,extrinsics}.yml "
 		    "unreadable) — RAW only; NOT falling back to another device's folder",
 		    calib_serial, dir.c_str());
 	} else if (!leia_scam_parse_calibration(intr.c_str(), intr.size(), extr.c_str(), extr.size(), &raw, why,
 	                                        sizeof(why))) {
-		U_LOG_W("leia stereo camera: calibration of device %s rejected (%s) — RAW only", calib_serial, why);
+		if (!quiet)
+			U_LOG_W("leia stereo camera: calibration of device %s rejected (%s) — RAW only", calib_serial, why);
 	} else {
 		c.swap = leia_scam_decide_swap(&raw, std::getenv("DXR_LEIA_STEREO_CAMERA_SWAP"));
 		leia_scam_calibration_for_runtime(&raw, c.swap, &c.cal);
 		c.calibrated = true;
+		cached_calibration cc;
+		cc.swap = c.swap;
+		cc.cal = c.cal;
+		g_cal_cache[key] = cc;
+		g_cal_fail_logged.erase(key);
 		U_LOG_W(
 		    "leia stereo camera: device %s calibrated from %s — baseline %.2f mm (T = %.2f %.2f %.2f), "
 		    "left-eye fx %.2f, %s halves (camera %s = SBS left)",
