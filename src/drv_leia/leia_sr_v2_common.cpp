@@ -134,6 +134,41 @@ leia_sr_target_time_opt_in(void)
 	return cached == 1;
 }
 
+bool
+leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm)
+{
+	const char *v = getenv("DXR_LEIA_SR_TARGET_TIME");
+	if (v != nullptr && v[0] != '\0') {
+		// Explicit: the opt-in as it always was, or an explicit opt-out.
+		return leia_sr_target_time_opt_in();
+	}
+	const char *why = "this plug-in was built against an SR SDK without srWeaverGetPanelTiming";
+	bool want = false;
+#ifdef DXR_LEIA_HAS_SR_PANEL_TIMING
+	SrPanelTiming pt{};
+	pt.sType = SR_TYPE_PANEL_TIMING;
+	const SrResult r = weaver != nullptr ? srWeaverGetPanelTiming(weaver, &pt) : SR_ERROR_HANDLE_INVALID;
+	want = SR_SUCCEEDED(r);
+	why = want ? "the installed SR runtime answers srWeaverGetPanelTiming" : leia_sr_v2_result_str(r);
+#else
+	(void)weaver;
+#endif
+	// Once per arm name; arms are string literals, a handful per process.
+	static const char *logged[8] = {};
+	for (int i = 0; i < 8; i++) {
+		if (logged[i] == arm) {
+			return want;
+		}
+		if (logged[i] == nullptr) {
+			logged[i] = arm;
+			break;
+		}
+	}
+	U_LOG_W("Leia %s target time: default %s (%s); DXR_LEIA_SR_TARGET_TIME=1|0 overrides", arm,
+	        want ? "ON" : "OFF - adaptive setLatency path", why);
+	return want;
+}
+
 uint64_t
 leia_sr_target_horizon_override_us(void)
 {
