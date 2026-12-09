@@ -138,6 +138,14 @@ struct leia_vk_weaver_ops
 	 * NULL on the v1 backends.
 	 */
 	bool (*get_latency)(void *raw, uint64_t *out_latency_us);
+
+	/*!
+	 * `srWeaverPredictEyePositionsAt` -- eyes (mm) predicted for an absolute
+	 * time on `srGetTimeUs`' clock. Returns the raw `SrResult` as an int, as
+	 * @ref set_target_time does. NULL on the v1 backends and on a build
+	 * against an SR SDK without the call. Any thread.
+	 */
+	int (*predict_eye_positions_at)(void *raw, uint64_t target_time_us, float left[3], float right[3]);
 };
 
 //! Dispatch table compiled against `sr_vk_abi/legacy/sr/weaver/vkweaver.h`.

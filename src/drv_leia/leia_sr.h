@@ -222,6 +222,17 @@ bool
 leiasr_get_predicted_eye_positions(struct leiasr *leiasr, struct leiasr_eye_pair *out_eye_pos);
 
 /*!
+ * Eyes (metres) predicted for an absolute time (CLOCK_MONOTONIC ns), from
+ * SR's srWeaverPredictEyePositionsAt. Same contract as the D3D11 arm's
+ * leiasr_d3d11_predict_eye_positions_at: false when the weaver, the SDK or
+ * the installed SR runtime has no such call, or the clock is not the
+ * documented one; the caller then keeps the weaver's own predicted eyes.
+ * Any thread.
+ */
+bool
+leiasr_predict_eye_positions_at(struct leiasr *leiasr, uint64_t target_ns, float out_left_eye[3], float out_right_eye[3]);
+
+/*!
  * Check if the leiasr instance has a weaver (and thus supports getPredictedEyePositions).
  *
  * @param leiasr The leiasr instance
