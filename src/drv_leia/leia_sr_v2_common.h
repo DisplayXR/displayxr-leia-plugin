@@ -339,6 +339,23 @@ leia_sr_target_time_opt_in(void);
 bool
 leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm);
 
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+/*!
+ * Diagnostics: after a weave, append one row to `<DXR_WEAVE_LATENCY_CSV>.pred.csv`
+ * with what srWeaverGetPredictionInfo reports (LeiaSR ST-6036). No-op unless
+ * that variable is set (the same prefix the runtime's own CSVs use), and off
+ * for the session after the first failed call (an older SR runtime).
+ *
+ * Row: `I,now_us,weave_sample_us,weave_predicted_at_us,weave_target_us,
+ * at_sample_us,at_predicted_at_us,at_target_us`, all microseconds on the
+ * srGetTimeUs clock (QPC since boot), so they join the runtime's QPC columns.
+ * Eye-sample age at a weave = weave_predicted_at - weave_sample; a sample of 0
+ * means none yet.
+ */
+void
+leia_sr_v2_log_prediction_info(SrWeaver weaver);
+#endif
+
 /*!
  * DIAGNOSTIC ONLY: `DXR_LEIA_SR_TARGET_HORIZON_OVERRIDE_US` replaces the
  * horizon the converged push block would have handed to the TARGET branch,
