@@ -78,6 +78,20 @@ uint32_t
 leia_sr_pending_count(const struct leia_sr_readiness_entry *cur, uint32_t n, bool accept_edid_only);
 
 /*!
+ * Should the FPC-verification poll keep running after this tick?
+ *
+ * It stops once an enumeration SUCCEEDS, lists at least one display and none
+ * is pending: everything listed is ready. A tick that fails, or lists nothing,
+ * proves nothing — the SR service withdraws the device while its FPC
+ * re-enumerates (display wake, USB re-plug) and publishes it again seconds
+ * later — so the poll keeps going for @p grace_ms after the last tick that
+ * listed a display, then gives up (the panel is really gone; the next
+ * topology event starts a new poll).
+ */
+bool
+leia_sr_verify_poll_continue(bool enum_ok, uint32_t listed, uint32_t pending, uint64_t ms_since_listed, uint64_t grace_ms);
+
+/*!
  * Did a display become ready between @p prev and @p cur — one that is ready
  * now and was not ready (or not listed) before? This is the edge on which
  * the plug-in asks the runtime for a claim sweep.

@@ -66,6 +66,17 @@ main(void)
 	CHECK(leia_sr_claim_kind(&edid_only, true, true) == LEIA_SR_CLAIM_READY);
 	CHECK(leia_sr_claim_kind(&legacy, false, false) == LEIA_SR_CLAIM_READY);
 
+	// The verification poll: stops only on a non-empty enumeration with
+	// nothing pending; an empty or failed one (FPC re-enumerating after a
+	// display wake) keeps it alive for the grace period.
+	CHECK(leia_sr_verify_poll_continue(true, 1, 1, 0, 60000));       // EDID_ONLY listed
+	CHECK(!leia_sr_verify_poll_continue(true, 1, 0, 0, 60000));      // all verified: done
+	CHECK(leia_sr_verify_poll_continue(true, 0, 0, 500, 60000));     // device withdrawn
+	CHECK(leia_sr_verify_poll_continue(false, 0, 0, 500, 60000));    // enumeration failed
+	CHECK(!leia_sr_verify_poll_continue(true, 0, 0, 60000, 60000));  // gone for good
+	CHECK(!leia_sr_verify_poll_continue(false, 0, 0, 90000, 60000)); // failing for good
+	CHECK(leia_sr_verify_poll_continue(true, 2, 1, 999999, 60000));  // pending beats the clock
+
 	if (g_fail != 0) {
 		fprintf(stderr, "%d failure(s)\n", g_fail);
 		return 1;

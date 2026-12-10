@@ -64,6 +64,10 @@ static struct leia_sr_readiness_entry g_raw_ready[LEIA_MAC_MAX_SR_DISPLAYS]; //!
 static uint32_t g_raw_ready_count = 0;
 static bool g_verify_poll_running = false;
 static uint64_t g_verify_poll_since_ns = 0;
+//! Last poll tick (or poll start) that listed an SR display. Guarded by g_lock.
+static uint64_t g_verify_poll_listed_ns = 0;
+//! How long the poll outlives an empty / failed enumeration (FPC re-enumerating).
+#define LEIA_MAC_VERIFY_POLL_GRACE_MS (60ull * 1000ull)
 static bool g_enumerated = false; //!< the cache below holds a result (possibly 0 displays)
 
 //! The SR displays, [0] = the active panel. Never trusted across a topology change.
@@ -715,7 +719,10 @@ verify_poll_thread(void *arg)
 		os_nanosleep((int64_t)LEIA_MAC_VERIFY_POLL_NS);
 		const bool accept = debug_get_bool_option_leia_accept_edid_only();
 		bool newly = false;
-		bool pending = false;
+		bool keep = false;
+		bool enum_ok = false;
+		uint32_t listed = 0;
+		uint32_t n_pending = 0;
 		uint64_t waited_ms = 0;
 		pthread_mutex_lock(&g_lock);
 		if (g_inst != NULL) {
@@ -737,14 +744,26 @@ verify_poll_thread(void *arg)
 				newly = leia_sr_newly_ready(g_raw_ready, g_raw_ready_count, cur, count, accept);
 				memcpy(g_raw_ready, cur, count * sizeof(cur[0]));
 				g_raw_ready_count = count;
-				pending = leia_sr_pending_count(cur, count, accept) > 0;
+				enum_ok = true;
+				listed = count;
+				n_pending = leia_sr_pending_count(cur, count, accept);
 				if (newly) {
 					atomic_store(&g_topology_dirty, true); // the next query re-enumerates
 				}
 			}
 		}
-		waited_ms = (os_monotonic_get_ns() - g_verify_poll_since_ns) / (1000ull * 1000ull);
-		if (!pending) {
+		const uint64_t now_ns = os_monotonic_get_ns();
+		waited_ms = (now_ns - g_verify_poll_since_ns) / (1000ull * 1000ull);
+		if (enum_ok && listed > 0) {
+			g_verify_poll_listed_ns = now_ns;
+		}
+		// An empty or failed enumeration does not end the poll: the SR service
+		// withdraws the device while its FPC re-enumerates and re-publishes it
+		// seconds later, and no topology event restarts us for that.
+		keep = leia_sr_verify_poll_continue(enum_ok, listed, n_pending,
+		                                    (now_ns - g_verify_poll_listed_ns) / (1000ull * 1000ull),
+		                                    LEIA_MAC_VERIFY_POLL_GRACE_MS);
+		if (!keep) {
 			g_verify_poll_running = false;
 		}
 		pthread_mutex_unlock(&g_lock);
@@ -758,7 +777,12 @@ verify_poll_thread(void *arg)
 				fn("leia-sr: SR panel authenticated (EDID_ONLY -> FPC_VERIFIED)");
 			}
 		}
-		if (!pending) {
+		if (!keep) {
+			if (!(enum_ok && listed > 0)) {
+				U_LOG_W("leia_mac: FPC-verification poll stopped — no SR display listed for %llu s; the next "
+				        "topology event starts it again",
+				        (unsigned long long)(LEIA_MAC_VERIFY_POLL_GRACE_MS / 1000ull));
+			}
 			return NULL;
 		}
 	}
@@ -781,6 +805,7 @@ maybe_start_verify_poll_locked(void)
 	pthread_detach(t);
 	g_verify_poll_running = true;
 	g_verify_poll_since_ns = os_monotonic_get_ns();
+	g_verify_poll_listed_ns = g_verify_poll_since_ns;
 	U_LOG_W("leia_mac: SR panel present but NOT authenticated yet (EDID_ONLY) — not claimed, no weaver, no lens; "
 	        "polling srEnumerateDisplays every 500 ms until the SR service verifies its FPC");
 }
