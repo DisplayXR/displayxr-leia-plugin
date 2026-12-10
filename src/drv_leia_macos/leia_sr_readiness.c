@@ -43,3 +43,12 @@ leia_sr_newly_ready(const struct leia_sr_readiness_entry *prev,
 	}
 	return false;
 }
+
+bool
+leia_sr_verify_poll_continue(bool enum_ok, uint32_t listed, uint32_t pending, uint64_t ms_since_listed, uint64_t grace_ms)
+{
+	if (enum_ok && listed > 0) {
+		return pending > 0;
+	}
+	return ms_since_listed < grace_ms;
+}
