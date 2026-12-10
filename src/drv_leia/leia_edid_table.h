@@ -194,6 +194,12 @@ static const uint16_t leia_edid_table[][2] = {
 	{11596, 30821},
 	{11596, 30822},
 
+	// Prototype panel reworks (product codes from ProductCodeInstaller; the LeiaSR
+	// runtime does not ship their codes)
+	{29188, 4668},    // ACR + ACER_BOE_27_REWORK (ZS, ZZ)
+	{11596, 31839},   // SAM + ODYSSEY_G8_6K32_REWORK (ZU, ZV; customer input)
+	{11596, 31836},   // SAM + ODYSSEY_G8_6K32_REWORK (ZU, ZV; factory input)
+
 	// RTK SR Light (AH) — test device
 	{35658, 14400},   // RTK_SRLIGHT
 };
