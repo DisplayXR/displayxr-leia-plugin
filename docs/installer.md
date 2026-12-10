@@ -218,16 +218,38 @@ fails, the `.pkg` is signed and notarized but may not be stapled; retry with
 `scripts/macos_sign_notarize.sh staple <pkg>` (it re-runs the Gatekeeper check), and
 `verify-pkg <pkg>` checks a finished package without changing it.
 
-## CI: none, by necessity
+## CI: `build-macos.yml` (dormant until a macOS SR SDK is pinned)
 
-No CI job can build the `.pkg`: the plug-in needs the LeiaSR **macOS** SDK
-(`sr/sr_metal.h` + `libsrSDK_loader.a`), and no CI-reachable release carries one (the private
-`LeiaInc/SR-SDK-Windows-Releases-Internal-Public` mirror has win64/linux64 SDKs only). So a
-release `.pkg` is built and signed on a Mac with a LeiaSR macOS tree and attached by hand
-(`gh release upload vX.Y.Z DisplayXRLeiaSRPlugin-X.Y.Z.pkg`). For a tag's exact identity, build
-from that tag, or — when only packaging files differ from it — pass `DXR_PLUGIN_GIT_DESC=vX.Y.Z`
-(#203). What CI does run is `installer/macos/test_pkg_scripts.sh` (`lint.yml`): the
-pre/postinstall and uninstall scripts against a fake root with fake `pkgutil` / `launchctl`.
+`.github/workflows/build-macos.yml` builds the plug-in on an Apple-silicon runner against the
+`DXR_RUNTIME_GIT_TAG_MACOS` runtime pin, runs `build_pkg.sh`, signs + notarizes + staples the
+`.pkg` and, on a `v*` tag, attaches `DisplayXRLeiaSRPlugin-<version>.pkg` to the release. It
+shares no job with the Windows / Linux / Android lanes and does not touch the versions-bump
+dispatch.
+
+**It builds nothing today.** The plug-in needs the LeiaSR **macOS** SDK (`sr/sr_metal.h` +
+`libsrSDK_loader.a`), and no CI-reachable release carries one (the private
+`LeiaInc/SR-SDK-Windows-Releases-Internal-Public` mirror has win64/linux64 SDKs only; the SDK
+must never be re-hosted on this public repo). While `SR_MACOS_TAG` in the workflow is empty the
+job warns and soft-skips, so until then a release `.pkg` is built and signed on a Mac with a
+LeiaSR macOS tree and attached by hand (`gh release upload vX.Y.Z
+DisplayXRLeiaSRPlugin-X.Y.Z.pkg`). For a tag's exact identity, build from that tag, or — when
+only packaging files differ from it — pass `DXR_PLUGIN_GIT_DESC=vX.Y.Z` (#203).
+
+To switch the lane on: upload `LeiaSR-SDK-<tag>-macos-arm64.tar.gz` (any top directory holding
+`include/sr/` and `lib/libsrSDK_loader.a`, i.e. the LeiaSR macOS install tree; arm64) to the
+`sr-sdk-v<tag>` release on that private repo, then set `SR_MACOS_TAG`, `SR_MACOS_SDK_ASSET` and
+`SR_MACOS_SDK_SHA256` together. From then on a `v*` tag fails the workflow if the asset is
+missing or its hash differs.
+
+Signing in CI uses the eight org-level secrets `scripts/macos_sign_notarize.sh` documents
+(`MACOS_APP_CERT_P12`, `MACOS_APP_CERT_PASSWORD`, `MACOS_INSTALLER_CERT_P12`,
+`MACOS_INSTALLER_CERT_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`,
+`APPLE_NOTARY_ISSUER_ID`), on release tags and on a manual run with `sign=true` only; PR builds
+are unsigned. Signing never gates publishing: a failed import, productsign, notarization or
+staple leaves an unsigned `.pkg` and a warning in the run.
+
+`lint.yml` also runs `installer/macos/test_pkg_scripts.sh` on every PR: the pre/postinstall and
+uninstall scripts against a fake root with fake `pkgutil` / `launchctl`.
 
 Never install the `.pkg` on a shared dev Mac; validate with `pkgutil --expand`,
 `pkgutil --payload-files`, `otool -L` and `spctl --assess --type install -vv`.

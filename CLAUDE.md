@@ -31,7 +31,10 @@ Four platform arms, all implementing the `xrt_plugin_iface` ABI from
   run time; LeiaSR ships its own `.pkg`). JSON-manifest discovery. End-user
   artifact: `DisplayXRLeiaSRPlugin-<version>.pkg`, built LOCALLY by
   `installer/macos/build_pkg.sh` from a `scripts/build-macos.sh --release`
-  tree — CI cannot build it (no LeiaSR macOS SDK in any CI-reachable release).
+  tree. `build-macos.yml` is the CI lane for it (build, sign, notarize, attach
+  on `v*`), but it is DORMANT — it soft-skips until a LeiaSR macOS SDK asset is
+  on the private `sr-sdk-v*` releases and `SR_MACOS_TAG` is set; until then the
+  release `.pkg` is built and attached by hand.
   See `docs/installer.md` § macOS.
 
 End-user artifact: `DisplayXRLeiaSRSetup-<version>.exe`, installed to
