@@ -1183,6 +1183,9 @@ w_weave(leiasr_d3d11 *sr)
 		}
 #endif
 		srWeaverWeave(sr->weaver_v2);
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+		leia_sr_v2_log_prediction_info(sr->weaver_v2);
+#endif
 #ifdef DXR_LEIA_HAS_SR_MULTI_WIN
 		if (sr->viewer_pinned && !sr->pin_eyes_logged) {
 			// One-shot evidence that the pin took: a collapsed pair (L == R)
