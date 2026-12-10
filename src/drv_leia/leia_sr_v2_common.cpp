@@ -1823,4 +1823,59 @@ leia_win_sr_set_rescan_listener(void (*fn)(const char *reason))
 
 #endif // DXR_LEIA_HAS_SR_DISPLAY_ENUM
 
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+void
+leia_sr_v2_log_prediction_info(SrWeaver weaver)
+{
+	// -1 unprobed, 0 off, 1 on. One writer per process is enough for a
+	// diagnostic: weaves of one session come from one thread at a time.
+	static std::atomic<int> state{-1};
+	static FILE *f = nullptr;
+	static LARGE_INTEGER freq = {};
+	const int st = state.load(std::memory_order_relaxed);
+	if (st == 0) {
+		return;
+	}
+	if (st < 0) {
+		const char *prefix = std::getenv("DXR_WEAVE_LATENCY_CSV");
+		if (prefix == nullptr || prefix[0] == 0) {
+			state.store(0, std::memory_order_relaxed);
+			return;
+		}
+		char path[1024];
+		std::snprintf(path, sizeof(path), "%s.pred.csv", prefix);
+		f = std::fopen(path, "w");
+		QueryPerformanceFrequency(&freq);
+		if (f == nullptr || freq.QuadPart == 0) {
+			state.store(0, std::memory_order_relaxed);
+			return;
+		}
+		std::fputs("H,us\n", f);
+		state.store(1, std::memory_order_relaxed);
+		U_LOG_W("Leia SR: per-weave prediction info -> %s (srWeaverGetPredictionInfo)", path);
+	}
+	SrPredictionInfo pi{};
+	const SrResult r = srWeaverGetPredictionInfo(weaver, &pi);
+	if (!SR_SUCCEEDED(r)) {
+		U_LOG_W("Leia SR: srWeaverGetPredictionInfo failed (%d): the installed SR runtime predates it; "
+		        "prediction info off for this process",
+		        (int)r);
+		std::fclose(f);
+		f = nullptr;
+		state.store(0, std::memory_order_relaxed);
+		return;
+	}
+	// The srGetTimeUs clock is QPC since boot in microseconds.
+	LARGE_INTEGER q = {};
+	QueryPerformanceCounter(&q);
+	const unsigned long long now_us =
+	    (unsigned long long)(q.QuadPart / freq.QuadPart) * 1000000ull +
+	    (unsigned long long)(q.QuadPart % freq.QuadPart) * 1000000ull / (unsigned long long)freq.QuadPart;
+	std::fprintf(f, "I,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", now_us, (unsigned long long)pi.weaveSampleTimeUs,
+	             (unsigned long long)pi.weavePredictedAtUs, (unsigned long long)pi.weaveTargetTimeUs,
+	             (unsigned long long)pi.predictAtSampleTimeUs, (unsigned long long)pi.predictAtPredictedAtUs,
+	             (unsigned long long)pi.predictAtTargetTimeUs);
+}
+#endif
+
 #endif // DXR_LEIA_HAS_SR_V2
