@@ -65,6 +65,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BAT = REPO_ROOT / "scripts" / "build-windows.bat"
 WIN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-windows.yml"
 LINUX_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-linux.yml"
+MACOS_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-macos.yml"
 
 # The pins that must be identical in the .bat and in build-windows.yml.
 # SR_V2_SHA256 is the sha256 of the SR_V2_DIR zip both download sites verify.
@@ -209,6 +210,24 @@ def main():
             "all three call sites at it. (build-linux.yml's SR_TAG is a separate "
             "release and is intentionally NOT compared.)"
         )
+
+    # --- 2b. build-macos.yml shares the artifact repo too -------------------
+    # Its SR_MACOS_* pin is a separate release (and may be empty while no macOS
+    # SDK is published), so only the repo is compared.
+    macos_text = read(MACOS_WORKFLOW)
+    if macos_text is not None:
+        macos_repo = one(
+            yaml_values(macos_text, "SR_SDK_REPO"),
+            "SR_SDK_REPO",
+            MACOS_WORKFLOW,
+            "SR_SDK_REPO: <value>",
+        )
+        if macos_repo is not None and win_repo is not None and macos_repo != win_repo:
+            fail(
+                f"SR_SDK_REPO differs between arms: Windows uses '{win_repo}', "
+                f"{rel(MACOS_WORKFLOW)} uses '{macos_repo}'. Fix: every sr-sdk-v* "
+                "asset lives on ONE private repo; point this call site at it."
+            )
 
     # --- 3. SR_V2_TAG and SR_V2_DIR name the same build --------------------
     v2_tag = agreed.get("SR_V2_TAG")
