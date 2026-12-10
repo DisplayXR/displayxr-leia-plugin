@@ -2789,6 +2789,9 @@ struct leia_eyes_at_stats
 	double ahead_sum_ms = 0.0, ahead_min_ms = 0.0, ahead_max_ms = 0.0;
 	double delta_sum_mm = 0.0, delta_max_mm = 0.0;
 	bool first_replace_logged = false;
+	int csv_state = -1; //!< -1 unprobed, 0 off, 1 writing <prefix>.eyesat.csv
+	FILE *csv = nullptr;
+	uint32_t csv_rows = 0;
 };
 static leia_eyes_at_stats g_eyes_at_stats;
 
@@ -2842,6 +2845,37 @@ leia_dp_d3d11_get_eye_positions_at(struct xrt_display_processor_d3d11 *xdp,
 			        right[2] * 1e3, out_eye_pos->eyes[0].x * 1e3, out_eye_pos->eyes[0].y * 1e3,
 			        out_eye_pos->eyes[0].z * 1e3, out_eye_pos->eyes[1].x * 1e3, out_eye_pos->eyes[1].y * 1e3,
 			        out_eye_pos->eyes[1].z * 1e3, delta_mm);
+		}
+		// DXR_WEAVE_LATENCY_CSV=<prefix>: one row per ask in <prefix>.eyesat.csv,
+		// the pair the app is about to be given next to the ordinary pair.
+		// Times are QPC-since-boot microseconds, the srGetTimeUs clock.
+		if (st.csv_state < 0) {
+			const char *prefix = getenv("DXR_WEAVE_LATENCY_CSV");
+			st.csv_state = 0;
+			if (prefix != nullptr && prefix[0] != 0) {
+				char path[1024];
+				snprintf(path, sizeof(path), "%s.eyesat.csv", prefix);
+				st.csv = fopen(path, "w");
+				if (st.csv != nullptr) {
+					st.csv_state = 1;
+					fputs("H,L,now_us,target_us,tracked,replaced,ord_lx,ord_ly,ord_lz,ord_rx,ord_ry,ord_rz,"
+					      "sr_lx,sr_ly,sr_lz,sr_rx,sr_ry,sr_rz (mm; sr_* are 0 when SR gave no answer)\n",
+					      st.csv);
+					U_LOG_W("Leia D3D11 eyes-at: one row per ask -> %s", path);
+				}
+			}
+		}
+		if (st.csv_state == 1) {
+			fprintf(st.csv, "L,%lld,%lld,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+			        (long long)(now_ns / 1000), (long long)(target_ns / 1000), (int)tracked,
+			        (int)(tracked && got), out_eye_pos->eyes[0].x * 1e3, out_eye_pos->eyes[0].y * 1e3,
+			        out_eye_pos->eyes[0].z * 1e3, out_eye_pos->eyes[1].x * 1e3, out_eye_pos->eyes[1].y * 1e3,
+			        out_eye_pos->eyes[1].z * 1e3, got ? left[0] * 1e3 : 0.0, got ? left[1] * 1e3 : 0.0,
+			        got ? left[2] * 1e3 : 0.0, got ? right[0] * 1e3 : 0.0, got ? right[1] * 1e3 : 0.0,
+			        got ? right[2] * 1e3 : 0.0);
+			if ((++st.csv_rows & 63u) == 0) {
+				fflush(st.csv);
+			}
 		}
 		if (st.on == 1) {
 			if (st.asks == 0 || ahead_ms < st.ahead_min_ms) {
