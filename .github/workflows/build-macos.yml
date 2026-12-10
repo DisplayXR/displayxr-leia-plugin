@@ -4,23 +4,17 @@
 # signing secrets are present, and attaches it to the GitHub Release on a v*
 # tag (displayxr-installer#138).
 #
-# THE LANE IS DORMANT UNTIL A macOS SR SDK IS PINNED. The build needs the
-# LeiaSR macOS SDK (sr/sr_metal.h + libsrSDK_loader.a). Like the Windows and
-# Linux SDKs it is Leia SDK material and may live ONLY on the private
-# SR_SDK_REPO sr-sdk-v* releases (never re-host it here) — and today no such
-# release carries a macOS asset. So SR_MACOS_TAG below is empty and the Pkg job
-# soft-skips: every step after the SDK step is gated on have_sdk, the job
-# reports success, nothing is attached, and the release .pkg is still built
-# and attached by hand (docs/installer.md § macOS). To switch the lane on:
-#   1. upload LeiaSR-SDK-<tag>-macos-arm64.tar.gz to the sr-sdk-v<tag> release
-#      on SR_SDK_REPO. Layout: any top directory, holding
-#      include/sr/sr_metal.h and lib/libsrSDK_loader.a (the install tree
-#      LeiaSR's macOS build produces; the dylibs next to the loader are not
-#      needed, the loader is linked statically and finds the SR runtime at run
-#      time);
-#   2. set SR_MACOS_TAG, SR_MACOS_SDK_ASSET and SR_MACOS_SDK_SHA256 together.
-# With a pin set, a v* tag FAILS this workflow when the asset is missing or
-# its hash differs (same rule as build-linux.yml's Deb job).
+# SR SDK. The build needs the LeiaSR macOS SDK (sr/sr_metal.h +
+# libsrSDK_loader.a). Like the Windows and Linux SDKs it is Leia SDK material
+# and lives ONLY on the private SR_SDK_REPO sr-sdk-v* releases (never re-host
+# it here). It is pinned by SR_MACOS_TAG / SR_MACOS_SDK_ASSET /
+# SR_MACOS_SDK_SHA256 below; move all three together. Asset layout: any top
+# directory, holding include/sr/sr_metal.h and lib/libsrSDK_loader.a (the
+# loader is linked statically and finds the SR runtime at run time).
+# With no pin (all three empty) or no token (fork PR) the Pkg job soft-skips:
+# every later step is gated on have_sdk and the job reports success. With a
+# pin set, a v* tag FAILS this workflow when the asset is missing, and any
+# build fails when its hash differs (same rule as build-linux.yml's Deb job).
 #
 # Signing (displayxr-runtime docs/specs/runtime/release-signing.md, #280):
 # the eight org-level macOS secrets are read by scripts/macos_sign_notarize.sh
@@ -98,13 +92,17 @@ jobs:
       have_pkg: ${{ steps.pkg.outputs.have_pkg }}
     env:
       # macOS srSDK release tag on SR_SDK_REPO (sr-sdk-v<SR_MACOS_TAG>), its
-      # exact asset name and that asset's sha256. EMPTY = no macOS SDK is
-      # published yet and the job soft-skips (see the header). Move all three
-      # together; the download is refused on a hash mismatch, so a re-uploaded
-      # asset under the same tag is a deliberate pin change, never a silent swap.
-      SR_MACOS_TAG: ""
-      SR_MACOS_SDK_ASSET: ""
-      SR_MACOS_SDK_SHA256: ""
+      # exact asset name and that asset's sha256. Move all three together; the
+      # download is refused on a hash mismatch, so a re-uploaded asset under the
+      # same tag is a deliberate pin change, never a silent swap. (All three
+      # empty = the job soft-skips.)
+      #
+      # 1.39.0.4323 (sr-sdk-v1.39.0.4323): the first macOS SDK on the mirror.
+      # A PRE-RELEASE build (hand-built for 1.39 release-candidate QA) —
+      # re-pin to the final 1.39.x SDK when it is published.
+      SR_MACOS_TAG: 1.39.0.4323
+      SR_MACOS_SDK_ASSET: LeiaSR-SDK-1.39.0.4323-macos-arm64.tar.gz
+      SR_MACOS_SDK_SHA256: 21ccfa0a9305ff91ab440a9f490d9ffe122df134d06ff9680798e981d4ea4ffa
       # Private Leia artifact repo hosting every sr-sdk-v* release (see
       # build-windows.yml; scripts/check_sr_pins.py asserts the three agree).
       # Read with LEIALOFT_GITHUB_TOKEN.

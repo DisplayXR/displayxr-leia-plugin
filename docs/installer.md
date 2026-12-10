@@ -218,7 +218,7 @@ fails, the `.pkg` is signed and notarized but may not be stapled; retry with
 `scripts/macos_sign_notarize.sh staple <pkg>` (it re-runs the Gatekeeper check), and
 `verify-pkg <pkg>` checks a finished package without changing it.
 
-## CI: `build-macos.yml` (dormant until a macOS SR SDK is pinned)
+## CI: `build-macos.yml`
 
 `.github/workflows/build-macos.yml` builds the plug-in on an Apple-silicon runner against the
 `DXR_RUNTIME_GIT_TAG_MACOS` runtime pin, runs `build_pkg.sh`, signs + notarizes + staples the
@@ -226,20 +226,20 @@ fails, the `.pkg` is signed and notarized but may not be stapled; retry with
 shares no job with the Windows / Linux / Android lanes and does not touch the versions-bump
 dispatch.
 
-**It builds nothing today.** The plug-in needs the LeiaSR **macOS** SDK (`sr/sr_metal.h` +
-`libsrSDK_loader.a`), and no CI-reachable release carries one (the private
-`LeiaInc/SR-SDK-Windows-Releases-Internal-Public` mirror has win64/linux64 SDKs only; the SDK
-must never be re-hosted on this public repo). While `SR_MACOS_TAG` in the workflow is empty the
-job warns and soft-skips, so until then a release `.pkg` is built and signed on a Mac with a
-LeiaSR macOS tree and attached by hand (`gh release upload vX.Y.Z
-DisplayXRLeiaSRPlugin-X.Y.Z.pkg`). For a tag's exact identity, build from that tag, or — when
-only packaging files differ from it — pass `DXR_PLUGIN_GIT_DESC=vX.Y.Z` (#203).
+The LeiaSR **macOS** SDK (`sr/sr_metal.h` + `libsrSDK_loader.a`) comes from the private
+`LeiaInc/SR-SDK-Windows-Releases-Internal-Public` mirror, like the Windows and Linux SDKs (it
+must never be re-hosted on this public repo): asset `LeiaSR-SDK-<tag>-macos-arm64.tar.gz` on the
+`sr-sdk-v<tag>` release, any top directory holding `include/sr/` and `lib/libsrSDK_loader.a`.
+The workflow pins it with `SR_MACOS_TAG`, `SR_MACOS_SDK_ASSET` and `SR_MACOS_SDK_SHA256` (move
+all three together); a hash mismatch fails the build, and a `v*` tag fails if the asset is
+missing. The current pin, `1.39.0.4323`, is a pre-release SDK build (1.39 release-candidate QA):
+re-pin to the final 1.39.x SDK when it is published. Fork PRs have no token for the mirror and
+skip the build with a warning.
 
-To switch the lane on: upload `LeiaSR-SDK-<tag>-macos-arm64.tar.gz` (any top directory holding
-`include/sr/` and `lib/libsrSDK_loader.a`, i.e. the LeiaSR macOS install tree; arm64) to the
-`sr-sdk-v<tag>` release on that private repo, then set `SR_MACOS_TAG`, `SR_MACOS_SDK_ASSET` and
-`SR_MACOS_SDK_SHA256` together. From then on a `v*` tag fails the workflow if the asset is
-missing or its hash differs.
+A release `.pkg` can still be built and signed by hand on a Mac with a LeiaSR macOS tree and
+attached with `gh release upload vX.Y.Z DisplayXRLeiaSRPlugin-X.Y.Z.pkg`. For a tag's exact
+identity, build from that tag, or — when only packaging files differ from it — pass
+`DXR_PLUGIN_GIT_DESC=vX.Y.Z` (#203).
 
 Signing in CI uses the eight org-level secrets `scripts/macos_sign_notarize.sh` documents
 (`MACOS_APP_CERT_P12`, `MACOS_APP_CERT_PASSWORD`, `MACOS_INSTALLER_CERT_P12`,
