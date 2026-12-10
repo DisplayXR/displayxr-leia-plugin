@@ -47,6 +47,28 @@ SR_REGISTRY_RULE = {
     "note": "SR platform reports a connected SR device",
 }
 
+# The panel's FPC on USB: the same test SR Service uses to recognise an SR display
+# (LeiaSR executables/SRService/FpcHotplugMonitor.h, SR::isFpcVidPid). Visible to
+# Windows before any Leia software is installed, so it catches a Leia panel whose
+# EDID is not in the table (prototypes, reworks) on a PC that has no SR yet.
+FPC_USB_RULES = [
+    {
+        "kind": "usb",
+        "vid": 0x04D8,
+        "pid": 0xEB50,
+        "confidence": "high",
+        "note": "SR display FPC (04D8:EB50)",
+    },
+    {
+        "kind": "usb",
+        "vid": 0x354B,
+        "pid_min": 0x0100,
+        "pid_max": 0x01FF,
+        "confidence": "high",
+        "note": "SR display FPC (354B:01xx)",
+    },
+]
+
 EDID_ROW_RE = re.compile(r"^\s*\{\s*(\d+)\s*,\s*(\d+)\s*\}\s*,?\s*(?://\s*(.*))?$")
 # Anchored to the start of a line: a comment quoting the set() call must not win.
 PIN_RE = re.compile(r'^set\(DXR_RUNTIME_GIT_TAG\s+"v?(\d+\.\d+\.\d+)"', re.M)
@@ -92,6 +114,7 @@ def edid_rules(text):
 def build(require_floor=False):
     with open(TABLE, encoding="utf-8") as f:
         rules = edid_rules(f.read())
+    rules.extend(dict(r) for r in FPC_USB_RULES)
     rules.append(dict(SR_REGISTRY_RULE))
     manifest = {"schema": 1, "id": ITEM_ID, "label": LABEL, "registry_version": REGISTRY_VERSION}
     with open(TOP_CMAKE, encoding="utf-8") as f:
@@ -117,7 +140,8 @@ def main():
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
     n_edid = sum(1 for r in manifest["detect"] if r["kind"] == "edid")
-    print(f"wrote {args.out}: {n_edid} EDID rules + SR registry rule, "
+    n_usb = sum(1 for r in manifest["detect"] if r["kind"] == "usb")
+    print(f"wrote {args.out}: {n_edid} EDID rules + {n_usb} FPC USB rules + SR registry rule, "
           f"requires {manifest.get('requires', {}).get('runtime', 'none')}")
     return 0
 
