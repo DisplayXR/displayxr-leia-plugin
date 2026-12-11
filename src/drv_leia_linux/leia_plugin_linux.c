@@ -252,10 +252,13 @@ static void
 leia_lnx_plugin_destroy(struct xrt_plugin_instance *inst)
 {
 	(void)inst;
-	/* No instance state. The runtime is done with the plug-in (a licence
-	 * decline, which unloads it next, or a claim-only source), so the SR
-	 * context goes now rather than in the ELF destructor inside dlclose()
-	 * (leiasr_lnx_release_context; a live weaver keeps it). */
+	/* No instance state. The runtime calls this, with the NULL instance
+	 * probe() returned, when it releases a display-claim source that is
+	 * not the active plug-in (target_plugin_release_claim_sources). It
+	 * keeps the module loaded, so nothing is unloaded here; the SR context
+	 * is released anyway because nothing needs it until the next re-probe,
+	 * which brings one up again (leiasr_lnx_release_context; a live weaver
+	 * keeps it). */
 	leiasr_lnx_release_context();
 }
 

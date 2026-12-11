@@ -50,6 +50,19 @@ test_arming(void)
 	(void)leia_sr_exit_on_hook(&s, false, 0, false);
 	CHECK(!leia_sr_exit_should_arm(&s, LEIA_SR_EXIT_SITE_CONTEXT, 7));
 	CHECK(s.arm_count == 4);
+
+	// A service that re-probes re-creates the context per scan: the context
+	// site stops re-arming after LEIA_SR_EXIT_MAX_CONTEXT_ARMS generations,
+	// so the atexit list stays bounded.
+	struct leia_sr_exit r = {0};
+	uint32_t armed = 0;
+	for (uint32_t gen = 1; gen <= 100; gen++) {
+		armed += leia_sr_exit_should_arm(&r, LEIA_SR_EXIT_SITE_CONTEXT, gen) ? 1u : 0u;
+	}
+	CHECK(armed == LEIA_SR_EXIT_MAX_CONTEXT_ARMS);
+	CHECK(r.arm_count == LEIA_SR_EXIT_MAX_CONTEXT_ARMS);
+	// The once-per-process sites are not affected by the cap.
+	CHECK(leia_sr_exit_should_arm(&r, LEIA_SR_EXIT_SITE_WEAVER, 100));
 }
 
 static void

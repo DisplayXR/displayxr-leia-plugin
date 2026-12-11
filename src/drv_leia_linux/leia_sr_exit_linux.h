@@ -87,7 +87,13 @@ struct leia_sr_exit
 	uint32_t armed_sites;
 	//! Registrations requested so far (diagnostics, tests).
 	uint32_t arm_count;
+	//! SITE_CONTEXT registrations so far (capped at LEIA_SR_EXIT_MAX_CONTEXT_ARMS).
+	uint32_t context_arms;
 };
+
+//! Most SITE_CONTEXT re-arms per process; bounds the atexit list on a
+//! long-running service that releases and re-creates the context per scan.
+#define LEIA_SR_EXIT_MAX_CONTEXT_ARMS 8u
 
 /*!
  * Should the exit hook be registered (again) now, after @p site? True at most
@@ -105,6 +111,14 @@ leia_sr_exit_should_arm(struct leia_sr_exit *s, enum leia_sr_exit_site site, uin
 			return false;
 		}
 		s->armed_generation = generation;
+		/* atexit() entries cannot be removed, and a service that re-probes
+		 * releases and re-creates the context on every scan. SR's statics
+		 * are registered on first use, i.e. by the first contexts; later
+		 * generations add none, so stop re-arming after a few. */
+		if (s->context_arms >= LEIA_SR_EXIT_MAX_CONTEXT_ARMS) {
+			return false;
+		}
+		s->context_arms++;
 	} else {
 		const uint32_t bit = 1u << (uint32_t)site;
 		if ((s->armed_sites & bit) != 0) {
