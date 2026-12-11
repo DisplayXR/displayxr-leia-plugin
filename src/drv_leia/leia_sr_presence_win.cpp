@@ -216,6 +216,9 @@ namespace {
 //! will not grow the slot mid-process, so stop asking.
 std::atomic<bool> g_tracking_query_unsupported{false};
 std::atomic<bool> g_tracking_policy_unsupported{false};
+//! Serializes the hold release (lens worker) with the share's policy write, so
+//! a late AUTO cannot land after ALWAYS_ON.
+std::mutex g_policy_mutex;
 
 //! DXR_LEIA_TRACKING_POLICY unset: OFF until the first 3D enable, then AUTO.
 constexpr int kPolicy2dStart = -2;
@@ -293,7 +296,11 @@ set_policy(SrWeaver weaver, SrTrackingPolicy p, const char *arm, const char *why
 void
 release_hold(SrWeaver weaver, std::atomic<bool> *held_off, const char *arm, const char *why)
 {
-	if (held_off == nullptr || !held_off->exchange(false, std::memory_order_acq_rel)) {
+	if (held_off == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(g_policy_mutex);
+	if (!held_off->exchange(false, std::memory_order_acq_rel)) {
 		return;
 	}
 	(void)set_policy(weaver, SR_TRACKING_POLICY_AUTO, arm, why);
@@ -474,10 +481,12 @@ leia_sr_v2_sync_keep_tracking(SrWeaver weaver,
 		return;
 	}
 	if (wanted) {
-		if (held_off != nullptr) {
+		std::lock_guard<std::mutex> policy_lock(g_policy_mutex);
+		// The hold stays if ALWAYS_ON failed, so the first 3D enable still lifts it.
+		if (set_policy(weaver, SR_TRACKING_POLICY_ALWAYS_ON, arm, "a 3D share is fed from this session") &&
+		    held_off != nullptr) {
 			held_off->store(false, std::memory_order_release);
 		}
-		(void)set_policy(weaver, SR_TRACKING_POLICY_ALWAYS_ON, arm, "a 3D share is fed from this session");
 	} else if (was_kept) {
 		(void)set_policy(weaver, SR_TRACKING_POLICY_AUTO, arm, "the 3D share ended");
 	}
