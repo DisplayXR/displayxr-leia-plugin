@@ -229,6 +229,14 @@ leiasr_d3d11_get_user_presence(struct leiasr_d3d11 *leiasr);
 void
 leiasr_d3d11_set_tracking_loss_mode(struct leiasr_d3d11 *leiasr, uint32_t mode);
 
+/*!
+ * The runtime's keep-tracking request (set_keep_tracking: a 3D share is fed
+ * from this session). Stored; applied at the next presence read
+ * (leia_sr_v2_sync_keep_tracking). Any thread.
+ */
+void
+leiasr_d3d11_set_keep_tracking(struct leiasr_d3d11 *leiasr, bool keep);
+
 bool
 leiasr_d3d11_get_predicted_eye_positions(struct leiasr_d3d11 *leiasr,
                                          float out_left_eye[3],

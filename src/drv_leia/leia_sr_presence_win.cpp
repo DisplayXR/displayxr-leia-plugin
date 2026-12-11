@@ -450,4 +450,43 @@ leia_sr_v2_weaver_tracking_no_lens(SrWeaver weaver, std::atomic<bool> *held_off,
 #endif
 }
 
+void
+leia_sr_v2_sync_keep_tracking(SrWeaver weaver,
+                              struct leia_sr_v2_keep_tracking_sync *sync,
+                              std::atomic<bool> *held_off,
+                              const char *arm)
+{
+#ifdef SR_WEAVER_TRACKING_POLICY_AVAILABLE
+	if (weaver == nullptr || sync == nullptr) {
+		return;
+	}
+	const bool wanted = sync->wanted.load(std::memory_order_acquire);
+	std::lock_guard<std::mutex> lock(sync->mutex);
+	if (sync->applied_weaver == weaver && sync->applied_wanted == wanted) {
+		return;
+	}
+	// A new weaver that is not wanted kept on has its creation policy already.
+	const bool was_kept = sync->applied_weaver == weaver && sync->applied_wanted;
+	sync->applied_weaver = weaver;
+	sync->applied_wanted = wanted;
+	const int env = tracking_policy_from_env();
+	if (env == (int)SR_TRACKING_POLICY_ALWAYS_ON || env == (int)SR_TRACKING_POLICY_OFF) {
+		return;
+	}
+	if (wanted) {
+		if (held_off != nullptr) {
+			held_off->store(false, std::memory_order_release);
+		}
+		(void)set_policy(weaver, SR_TRACKING_POLICY_ALWAYS_ON, arm, "a 3D share is fed from this session");
+	} else if (was_kept) {
+		(void)set_policy(weaver, SR_TRACKING_POLICY_AUTO, arm, "the 3D share ended");
+	}
+#else
+	(void)weaver;
+	(void)sync;
+	(void)held_off;
+	(void)arm;
+#endif
+}
+
 #endif // DXR_LEIA_HAS_SR_V2
