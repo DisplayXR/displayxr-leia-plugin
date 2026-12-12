@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #ifndef TEST_SR_UNLOAD_MODULE
 #error "TEST_SR_UNLOAD_MODULE must name the test module's path"
@@ -95,6 +97,46 @@ job(void *p)
 	free(a); // the job owns its argument, as the SR teardown job does
 }
 
+/*!
+ * DONE means the worker is gone, not merely past fn: its epilogue (signal,
+ * unlock, free the job, return) is the module's code too, and the runtime
+ * dlclose()s the plug-in right after a release returns. The test module runs
+ * a bounded job and is unloaded (not pinned) at once, 300 times, in a forked
+ * child: a worker still in the module's code when it is unmapped crashes it.
+ */
+static void
+test_done_joins(void)
+{
+	const pid_t pid = fork();
+	if (pid < 0) {
+		CHECK(!"fork failed");
+		return;
+	}
+	if (pid == 0) {
+		for (int i = 0; i < 300; i++) {
+			void *h = dlopen(TEST_SR_UNLOAD_MODULE, RTLD_NOW);
+			if (h == NULL) {
+				_exit(2);
+			}
+			int (*run)(void) = (int (*)(void))dlsym(h, "test_module_run_quick");
+			if (run == NULL || run() != (int)LEIA_LNX_BOUNDED_DONE) {
+				_exit(3);
+			}
+			dlclose(h);
+			if (dlopen(TEST_SR_UNLOAD_MODULE, RTLD_NOW | RTLD_NOLOAD) != NULL) {
+				_exit(4); // not really unloaded: the test would prove nothing
+			}
+		}
+		_exit(0);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (WIFSIGNALED(status)) {
+		fprintf(stderr, "test_done_joins: child killed by signal %d\n", WTERMSIG(status));
+	}
+}
+
 static void
 test_bounded(void)
 {
@@ -135,6 +177,7 @@ test_bounded(void)
 int
 main(void)
 {
+	test_done_joins(); // first: test_pin makes the test module permanent
 	test_pin();
 	test_bounded();
 	if (g_failures != 0) {

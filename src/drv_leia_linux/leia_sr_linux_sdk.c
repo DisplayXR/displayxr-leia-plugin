@@ -388,21 +388,33 @@ sr_ctx_pin_module_locked(const char *reason)
 //! How long leiasr_lnx_release_context() waits for the SR teardown.
 #define SR_CTX_RELEASE_TIMEOUT_MS 2000u
 
+/*!
+ * An SR teardown is still running (it outlived SR_CTX_RELEASE_TIMEOUT_MS).
+ * While set, no context is created and release does nothing: SR create and
+ * destroy never overlap, and at most one teardown thread is ever stranded.
+ * Set under g_ctx_lock; cleared by the teardown job itself, lock-free.
+ */
+static atomic_bool g_teardown_in_flight;
+
 static void
 sr_ctx_teardown_job(void *arg)
 {
 	struct sr_ctx_handles *h = (struct sr_ctx_handles *)arg;
 	sr_ctx_destroy_handles(h);
 	free(h);
+	atomic_store(&g_teardown_in_flight, false);
 }
 
 /*!
  * Tear the context down with a time limit (leia_sr_unload_linux.h): the
  * handles are taken out of g_ctx and destroyed on a detached thread. Returns
  * false if that thread is still blocked in SR after the limit; the handles are
- * then forgotten, like an abandoned context. Caller holds g_ctx_lock, which
- * the teardown thread never takes (SR callbacks only touch atomics), so
- * holding it while waiting cannot deadlock.
+ * then forgotten, like an abandoned context, and g_teardown_in_flight stays
+ * set until the thread finishes. Caller holds g_ctx_lock while it waits. The
+ * teardown thread never takes it, and neither do the SR callbacks the teardown
+ * may wait for: they store atomics, log, and sr_ctx_on_system_event takes
+ * g_pos_lock (leia_lnx_edid_cache_invalidate). Never take g_ctx_lock under
+ * g_pos_lock, or this wait can deadlock.
  */
 static bool
 sr_ctx_teardown_bounded_locked(uint32_t timeout_ms)
@@ -413,6 +425,7 @@ sr_ctx_teardown_bounded_locked(uint32_t timeout_ms)
 		return true;
 	}
 	*h = sr_ctx_take_handles_locked();
+	atomic_store(&g_teardown_in_flight, true); // the job clears it when done
 	switch (leia_lnx_run_bounded(sr_ctx_teardown_job, h, timeout_ms)) {
 	case LEIA_LNX_BOUNDED_DONE: return true;
 	case LEIA_LNX_BOUNDED_TIMED_OUT: return false; // the thread frees h
@@ -571,6 +584,17 @@ sr_ctx_ensure(double retry_budget_s)
 	if (!leia_sr_exit_allows_create(&g_exit)) {
 		/* The process is exiting (the exit hook ran): SR's statics are being
 		 * destroyed. Neither hand out the context nor build a new one. */
+		pthread_mutex_unlock(&g_ctx_lock);
+		return LEIASR_LNX_ERROR_SERVICE_UNAVAILABLE;
+	}
+	if (atomic_load(&g_teardown_in_flight)) {
+		/* A timed-out teardown is still inside srDestroy* (SRService hung):
+		 * no srCreateInstance next to it, and no second stranded thread. */
+		static bool logged;
+		if (!logged) {
+			U_LOG_W("leia_sr_sdk: an earlier SR teardown is still running — no new SR context until it ends");
+			logged = true;
+		}
 		pthread_mutex_unlock(&g_ctx_lock);
 		return LEIASR_LNX_ERROR_SERVICE_UNAVAILABLE;
 	}
@@ -741,6 +765,12 @@ void
 leiasr_lnx_release_context(void)
 {
 	pthread_mutex_lock(&g_ctx_lock);
+	if (atomic_load(&g_teardown_in_flight)) {
+		// The last release's teardown is still running (timed out, module
+		// pinned); no context was created since (sr_ctx_ensure refuses).
+		pthread_mutex_unlock(&g_ctx_lock);
+		return;
+	}
 	const enum leia_sr_exit_action action = leia_sr_exit_on_release(
 	    &g_exit, g_ctx.state == SR_CTX_READY, g_ctx.live_weavers, atomic_load(&g_ctx.context_invalid));
 	switch (action) {

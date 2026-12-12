@@ -31,9 +31,16 @@
  * connected, or its invalidation event has not arrived yet, the join can block
  * forever, and release runs on the service's plug-in scan path, where the
  * runtime allows no unbounded wait (docs/reference/workspace-stability.md in
- * displayxr-runtime). The teardown runs on a detached thread and the caller
- * waits a bounded time; on timeout it forgets the handles and pins the module,
- * so the straggler thread's code stays mapped for as long as it runs.
+ * displayxr-runtime). The teardown runs on its own thread and the caller
+ * waits a bounded time. In time, the caller JOINS the thread: the worker's
+ * last steps (signal, unlock, free the job, return) are this module's code
+ * too, so it must be off them before the caller returns towards a dlclose().
+ * On timeout the thread is detached, the handles forgotten and the module
+ * pinned, so the straggler's code stays mapped for as long as it runs.
+ *
+ * If the process exits while such a straggler is still inside SR (only after
+ * SRService hung), SR's statics are destroyed under it; nothing here can
+ * prevent that, and the exit hook leaves SR alone (leia_sr_exit_linux.h).
  */
 
 #pragma once
@@ -94,6 +101,12 @@ leia_lnx_bounded_job_main(void *p)
 	job->done = true;
 	pthread_cond_signal(&job->cv);
 	pthread_mutex_unlock(&job->mtx);
+#ifdef LEIA_LNX_BOUNDED_TEST_EPILOGUE_NS
+	// Test only (test_sr_unload_module): widen the window in which the worker
+	// is still in this module's code after the caller saw DONE.
+	const struct timespec ep = {0, LEIA_LNX_BOUNDED_TEST_EPILOGUE_NS};
+	nanosleep(&ep, NULL);
+#endif
 	leia_lnx_bounded_job_unref(job);
 	return NULL;
 }
@@ -107,9 +120,11 @@ enum leia_lnx_bounded_result
 };
 
 /*!
- * Run @p fn(@p arg) on a detached thread and wait at most @p timeout_ms for
- * it. On TIMED_OUT the thread keeps running and @p arg must stay valid until
- * @p fn returns (pass heap memory @p fn frees itself). On NO_THREAD @p fn has
+ * Run @p fn(@p arg) on its own thread and wait at most @p timeout_ms for it.
+ * On DONE the thread has been joined: none of it is running any more. On
+ * TIMED_OUT it is detached and keeps running; @p arg must stay valid until
+ * @p fn returns (pass heap memory @p fn frees itself), and the caller must
+ * keep this module mapped (leia_lnx_module_pin). On NO_THREAD @p fn has
  * not run; the caller decides whether to run it inline.
  */
 static inline enum leia_lnx_bounded_result
@@ -129,12 +144,8 @@ leia_lnx_run_bounded(void (*fn)(void *arg), void *arg, uint32_t timeout_ms)
 	pthread_cond_init(&job->cv, &ca);
 	pthread_condattr_destroy(&ca);
 
-	pthread_attr_t ta;
-	pthread_attr_init(&ta);
-	pthread_attr_setdetachstate(&ta, PTHREAD_CREATE_DETACHED);
-	pthread_t thread;
-	const int rc = pthread_create(&thread, &ta, leia_lnx_bounded_job_main, job);
-	pthread_attr_destroy(&ta);
+	pthread_t thread; // joinable: joined when in time, detached on timeout
+	const int rc = pthread_create(&thread, NULL, leia_lnx_bounded_job_main, job);
 	if (rc != 0) {
 		atomic_store(&job->refs, 1);
 		leia_lnx_bounded_job_unref(job);
@@ -157,6 +168,14 @@ leia_lnx_run_bounded(void (*fn)(void *arg), void *arg, uint32_t timeout_ms)
 	}
 	const bool done = job->done;
 	pthread_mutex_unlock(&job->mtx);
+	if (done) {
+		// fn has returned; the worker is only finishing its epilogue, all
+		// in this module. Wait it out (bounded: no SR call left), so no
+		// plug-in code runs once the caller returns.
+		pthread_join(thread, NULL);
+	} else {
+		pthread_detach(thread); // the caller pins the module before returning
+	}
 	leia_lnx_bounded_job_unref(job);
 	return done ? LEIA_LNX_BOUNDED_DONE : LEIA_LNX_BOUNDED_TIMED_OUT;
 }

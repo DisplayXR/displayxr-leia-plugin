@@ -355,7 +355,10 @@ add_test(NAME test_sr_exit_linux COMMAND test_sr_exit_linux)
 find_package(Threads REQUIRED)
 add_library(test_sr_unload_module MODULE tests/test_sr_unload_module.c leia_sr_unload_linux.c)
 target_include_directories(test_sr_unload_module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(test_sr_unload_module PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(test_sr_unload_module PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+# The worker lingers 5 ms in the module after DONE: a caller that returned
+# without joining it would unload the module under it (test_done_joins).
+target_compile_definitions(test_sr_unload_module PRIVATE LEIA_LNX_BOUNDED_TEST_EPILOGUE_NS=5000000L)
 add_executable(test_sr_unload_linux tests/test_sr_unload_linux.c leia_sr_unload_linux.c)
 target_include_directories(test_sr_unload_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_sr_unload_linux PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
