@@ -686,6 +686,12 @@ Function ConvChainPackage
 	${If} $0 == "0"
 	${AndIf} $2 != ""
 		DetailPrint "Leia conversion provider installed ($2)."
+	${ElseIf} $0 == "45"
+	${AndIf} $2 != ""
+		; Installed; only the record of the licence acceptance could not be
+		; written (runtime dxr-get.md, exit codes). A warning, never "NOT installed".
+		DetailPrint "Leia conversion provider installed ($2)."
+		DetailPrint "  Warning: the record of the ${CONV_PREREQ_NAME}'s licence acceptance could not be written (dxr-get exit 45); it will be asked for again."
 	${Else}
 		${If} $0 == "44"
 			; dxr-get (runtime #2979) installs the provider's prerequisite, the
