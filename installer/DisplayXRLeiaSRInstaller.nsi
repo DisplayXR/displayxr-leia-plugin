@@ -435,6 +435,9 @@ FunctionEnd
 ; (what `dxr-get install` takes) and where a person gets it by hand.
 !define CONV_CATALOG_COMPONENT "leia_conversion"
 !define CONV_PKG_URL "https://github.com/DisplayXR/displayxr-leia-conversion/releases"
+; The provider's third-party prerequisite, as the catalog names it. dxr-get
+; installs it only once its licence is accepted (exit 44 otherwise).
+!define CONV_PREREQ_NAME "Leia conversion runtime"
 
 Var ConvMutex     ; owned maintenance mutex handle ("" = not held)
 Var ConvRmDir     ; the superseded copy's own RM session state dir
@@ -630,6 +633,15 @@ FunctionEnd
 ; component. Whatever happens here, the plug-in's own install has already
 ; succeeded and stays successful: nothing below aborts.
 ;
+; The provider needs the Leia conversion runtime, a third-party prerequisite
+; whose licence dxr-get requires accepted first (runtime #2979: exit 44 before
+; anything is downloaded). This installer does not show that licence: the
+; chain is a rare upgrade path, and the DisplayXR CLI and Dashboard already
+; show it and ask. On 44 it says so and how to accept: the Dashboard first, or
+; `"<InstallPath>\displayxr-cli.exe" catalog install leia-conversion` by its
+; full path (the runtime installer does not put the CLI on PATH); a box where that licence is already accepted, or
+; the runtime already installed, never gets 44.
+;
 ; Interactive runs ask once before downloading; /S goes straight through.
 Function ConvChainPackage
 	${GetParameters} $R0
@@ -674,13 +686,29 @@ Function ConvChainPackage
 	${If} $0 == "0"
 	${AndIf} $2 != ""
 		DetailPrint "Leia conversion provider installed ($2)."
+	${ElseIf} $0 == "45"
+	${AndIf} $2 != ""
+		; Installed; only the record of the licence acceptance could not be
+		; written (runtime dxr-get.md, exit codes). A warning, never "NOT installed".
+		DetailPrint "Leia conversion provider installed ($2)."
+		DetailPrint "  Warning: the record of the ${CONV_PREREQ_NAME}'s licence acceptance could not be written (dxr-get exit 45); it will be asked for again."
 	${Else}
-		${If} $0 == "40"
+		${If} $0 == "44"
+			; dxr-get (runtime #2979) installs the provider's prerequisite, the
+			; Leia conversion runtime, only once its licence is accepted, and
+			; this installer has no licence page of its own. A skip with the way
+			; to accept it, not an error: the CLI shows the licence and asks.
+			DetailPrint "Leia conversion provider NOT installed: it needs your acceptance of the ${CONV_PREREQ_NAME}'s licence, which this installer does not show."
+			DetailPrint "  To read and accept it, install it from the DisplayXR Dashboard (Apps), which shows the licence and asks;"
+			DetailPrint "  or run from a command prompt: $\"$1\displayxr-cli.exe$\" catalog install ${CONV_ID} (it shows the licence and asks you to type 'I agree')."
+			MessageBox MB_OK|MB_ICONINFORMATION "The Leia conversion provider (2D-to-3D conversion) was not installed: it needs your acceptance of the ${CONV_PREREQ_NAME}'s licence, which this installer does not show.$\r$\n$\r$\nThe Leia SR plug-in itself is installed.$\r$\n$\r$\nTo read and accept that licence and install the provider, open the DisplayXR Dashboard (Apps) and install it there, or run from a command prompt:$\r$\n$\r$\n    $\"$1\displayxr-cli.exe$\" catalog install ${CONV_ID}" /SD IDOK
+			Return
+		${ElseIf} $0 == "40"
 			DetailPrint "The DisplayXR component catalog does not list the Leia conversion provider (yet)."
 		${ElseIf} $0 == "10"
 			DetailPrint "The DisplayXR component catalog could not be reached."
 		${EndIf}
-		DetailPrint "Leia conversion provider NOT installed. Get it from ${CONV_PKG_URL}"
+		DetailPrint "Leia conversion provider NOT installed (dxr-get exit $0). Get it from ${CONV_PKG_URL}"
 	${EndIf}
 FunctionEnd
 
