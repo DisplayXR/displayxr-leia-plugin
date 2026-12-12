@@ -637,8 +637,9 @@ FunctionEnd
 ; whose licence dxr-get requires accepted first (runtime #2979: exit 44 before
 ; anything is downloaded). This installer does not show that licence: the
 ; chain is a rare upgrade path, and the DisplayXR CLI and Dashboard already
-; show it and ask. On 44 it says so and how to accept (`displayxr-cli catalog
-; install leia-conversion`); a box where that licence is already accepted, or
+; show it and ask. On 44 it says so and how to accept: the Dashboard first, or
+; `"<InstallPath>\displayxr-cli.exe" catalog install leia-conversion` by its
+; full path (the runtime installer does not put the CLI on PATH); a box where that licence is already accepted, or
 ; the runtime already installed, never gets 44.
 ;
 ; Interactive runs ask once before downloading; /S goes straight through.
@@ -692,9 +693,9 @@ Function ConvChainPackage
 			; this installer has no licence page of its own. A skip with the way
 			; to accept it, not an error: the CLI shows the licence and asks.
 			DetailPrint "Leia conversion provider NOT installed: it needs your acceptance of the ${CONV_PREREQ_NAME}'s licence, which this installer does not show."
-			DetailPrint "  To read and accept it, run from an administrator terminal: displayxr-cli catalog install ${CONV_ID}"
-			DetailPrint "  (it shows the licence and asks you to type 'I agree'), or install it from the DisplayXR Dashboard, which also asks."
-			MessageBox MB_OK|MB_ICONINFORMATION "The Leia conversion provider (2D-to-3D conversion) was not installed: it needs your acceptance of the ${CONV_PREREQ_NAME}'s licence, which this installer does not show.$\r$\n$\r$\nThe Leia SR plug-in itself is installed.$\r$\n$\r$\nTo read and accept that licence and install the provider, run from an administrator terminal:$\r$\n$\r$\n    displayxr-cli catalog install ${CONV_ID}$\r$\n$\r$\nor install it from the DisplayXR Dashboard." /SD IDOK
+			DetailPrint "  To read and accept it, install it from the DisplayXR Dashboard (Apps), which shows the licence and asks;"
+			DetailPrint "  or run from a command prompt: $\"$1\displayxr-cli.exe$\" catalog install ${CONV_ID} (it shows the licence and asks you to type 'I agree')."
+			MessageBox MB_OK|MB_ICONINFORMATION "The Leia conversion provider (2D-to-3D conversion) was not installed: it needs your acceptance of the ${CONV_PREREQ_NAME}'s licence, which this installer does not show.$\r$\n$\r$\nThe Leia SR plug-in itself is installed.$\r$\n$\r$\nTo read and accept that licence and install the provider, open the DisplayXR Dashboard (Apps) and install it there, or run from a command prompt:$\r$\n$\r$\n    $\"$1\displayxr-cli.exe$\" catalog install ${CONV_ID}" /SD IDOK
 			Return
 		${ElseIf} $0 == "40"
 			DetailPrint "The DisplayXR component catalog does not list the Leia conversion provider (yet)."
