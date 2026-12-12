@@ -151,4 +151,33 @@ leia_sr_v2_weaver_tracking_on_lens(SrWeaver weaver, bool enable_3d, std::atomic<
 void
 leia_sr_v2_weaver_tracking_no_lens(SrWeaver weaver, std::atomic<bool> *held_off, const char *arm);
 
+/*!
+ * One DP's "keep tracking" request (the runtime's set_keep_tracking, sent
+ * while a 3D screen share is fed from this session) and what its current
+ * weaver has taken. Same shape as @ref leia_sr_v2_loss_mode_sync: the setter
+ * stores @ref wanted, each presence read reconciles it onto the current weaver.
+ */
+struct leia_sr_v2_keep_tracking_sync
+{
+	std::atomic<bool> wanted{false};
+	std::mutex mutex; //!< Guards the two fields below.
+	SrWeaver applied_weaver = nullptr;
+	bool applied_wanted = false;
+};
+
+/*!
+ * Bring @p weaver to @p sync's request: ALWAYS_ON while wanted, so SR does not
+ * rest the tracking of a weaver whose window is covered or in the background
+ * (AUTO rests it ~20 s after SR stops showing that weaver's lens, and the eye
+ * pair then collapses). Back to AUTO when the request ends. A 2D-start hold
+ * still pending is released, so the first 3D enable cannot undo ALWAYS_ON.
+ * Leaves DXR_LEIA_TRACKING_POLICY=always_on|off alone. Call on a thread that
+ * may use @p weaver; cheap when nothing changed.
+ */
+void
+leia_sr_v2_sync_keep_tracking(SrWeaver weaver,
+                              struct leia_sr_v2_keep_tracking_sync *sync,
+                              std::atomic<bool> *held_off,
+                              const char *arm);
+
 #endif // DXR_LEIA_HAS_SR_V2

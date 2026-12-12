@@ -3400,6 +3400,15 @@ leia_dp_d3d11_set_output_entry(struct xrt_display_processor_d3d11 *xdp, uint32_t
 }
 #endif
 
+#ifdef XRT_DP_D3D11_HAS_KEEP_TRACKING
+//! Appended slot set_keep_tracking (runtime ADR-061 share): a shared session keeps its viewer tracked.
+static void
+leia_dp_d3d11_set_keep_tracking(struct xrt_display_processor_d3d11 *xdp, bool keep)
+{
+	leiasr_d3d11_set_keep_tracking(leia_dp_d3d11(xdp)->leiasr, keep);
+}
+#endif
+
 #ifdef XRT_DP_D3D11_HAS_ATLAS_ENCODING_QUERY
 /*
  * Appended slot 35 (accepts_atlas_encoding): the runtime declares PQ through
@@ -3684,6 +3693,9 @@ leia_dp_d3d11_init_vtable(struct leia_display_processor_d3d11_impl *ldp)
 #ifdef XRT_DP_D3D11_HAS_TRANSPARENCY_ACTIVE
 	ldp->base.set_transparency_active = leia_dp_d3d11_set_transparency_active; // lazy transparency (slot 37)
 #endif
+#endif
+#ifdef XRT_DP_D3D11_HAS_KEEP_TRACKING
+	ldp->base.set_keep_tracking = leia_dp_d3d11_set_keep_tracking; // a share keeps tracking on (slot 37)
 #endif
 #ifdef XRT_DP_D3D11_HAS_FRAME_TIMING
 	ldp->base.set_frame_timing = leia_dp_d3d11_set_frame_timing; // weave-latency timing loop (slot 19)

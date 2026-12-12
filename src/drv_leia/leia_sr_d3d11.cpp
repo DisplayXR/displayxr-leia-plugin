@@ -89,6 +89,8 @@ struct leiasr_d3d11
 	//! MANAGED/MANUAL tracking-loss mode (the runtime's set_eye_tracking_mode),
 	//! reconciled onto whichever weaver is current at each presence read.
 	struct leia_sr_v2_loss_mode_sync loss_mode;
+	//! The runtime's keep-tracking request (a share is fed), reconciled the same way.
+	struct leia_sr_v2_keep_tracking_sync keep_tracking;
 	//! The weaver waits at tracking policy OFF for its first 3D enable
 	//! (leia_sr_v2_weaver_apply_tracking_policy, 2D start).
 	std::atomic<bool> tracking_held_off{false};
@@ -3259,6 +3261,7 @@ leiasr_d3d11_get_user_presence(struct leiasr_d3d11 *leiasr)
 		// (leia_sr_presence_with_weaver_mode); the mode is reconciled onto
 		// the current weaver here, so a recreated one picks it up too.
 		const bool manual = leia_sr_v2_sync_tracking_loss_mode(w, &leiasr->loss_mode, "D3D11");
+		leia_sr_v2_sync_keep_tracking(w, &leiasr->keep_tracking, &leiasr->tracking_held_off, "D3D11");
 		return leia_sr_presence_with_weaver_mode(leia_sr_presence_load(leiasr->presence_state),
 		                                         leia_sr_v2_weaver_tracking(w), manual);
 	}
@@ -4266,5 +4269,19 @@ leiasr_d3d11_set_tracking_loss_mode(struct leiasr_d3d11 *leiasr, uint32_t mode)
 #else
 	(void)leiasr;
 	(void)mode;
+#endif
+}
+
+void
+leiasr_d3d11_set_keep_tracking(struct leiasr_d3d11 *leiasr, bool keep)
+{
+#ifdef DXR_LEIA_HAS_SR_V2
+	if (leiasr != nullptr) {
+		// Stored only: the next presence read applies it to the current weaver.
+		leiasr->keep_tracking.wanted.store(keep, std::memory_order_release);
+	}
+#else
+	(void)leiasr;
+	(void)keep;
 #endif
 }
