@@ -69,8 +69,9 @@ elseif(DXR_LEIA_LINUX_WEAVER STREQUAL "sdk")
     endif()
     find_package(srSDK 1.0 CONFIG REQUIRED) # exports srSDK::loader (static; dlopens libLeiaSR_runtime.so)
     target_sources(leia_weaver_backend INTERFACE
-        ${CMAKE_CURRENT_SOURCE_DIR}/leia_sr_linux_sdk.c)
-    target_link_libraries(leia_weaver_backend INTERFACE srSDK::loader)
+        ${CMAKE_CURRENT_SOURCE_DIR}/leia_sr_linux_sdk.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/leia_sr_unload_linux.c)
+    target_link_libraries(leia_weaver_backend INTERFACE srSDK::loader ${CMAKE_DL_LIBS})
     # Lets the plug-in iface's display_name reflect the real (Track B) backend
     # instead of the stub label (#100 review / cube-hw finding D). INTERFACE →
     # propagates to leia_plugin_linux.c compiled into DisplayXR-LeiaSR.
@@ -347,6 +348,24 @@ add_test(NAME test_lens_owner_linux COMMAND test_lens_owner_linux)
 add_executable(test_sr_exit_linux tests/test_sr_exit_linux.c)
 target_include_directories(test_sr_exit_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_sr_exit_linux COMMAND test_sr_exit_linux)
+
+# --- Host unit test: pinning the module and the bounded SR teardown ------
+# leia_sr_unload_linux.h for real: a test module pins itself and survives
+# dlclose(); a job that blocks past its time limit is left running. No SDK.
+find_package(Threads REQUIRED)
+add_library(test_sr_unload_module MODULE tests/test_sr_unload_module.c leia_sr_unload_linux.c)
+target_include_directories(test_sr_unload_module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_sr_unload_module PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+# The worker lingers 5 ms in the module after DONE: a caller that returned
+# without joining it would unload the module under it (test_done_joins).
+target_compile_definitions(test_sr_unload_module PRIVATE LEIA_LNX_BOUNDED_TEST_EPILOGUE_NS=5000000L)
+add_executable(test_sr_unload_linux tests/test_sr_unload_linux.c leia_sr_unload_linux.c)
+target_include_directories(test_sr_unload_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_sr_unload_linux PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+target_compile_definitions(test_sr_unload_linux
+    PRIVATE TEST_SR_UNLOAD_MODULE="$<TARGET_FILE:test_sr_unload_module>")
+add_dependencies(test_sr_unload_linux test_sr_unload_module)
+add_test(NAME test_sr_unload_linux COMMAND test_sr_unload_linux)
 
 # --- Host unit test: lost-capture re-create schedule (#364) --------------
 # Pure logic from leia_bg_capture_recovery_linux.h; no D-Bus, no PipeWire.

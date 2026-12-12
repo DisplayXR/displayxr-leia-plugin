@@ -185,6 +185,12 @@ leia_lnx_plugin_probe(struct xrt_plugin_instance **out_inst)
 	if (!forced && !panel && !sr_panel) {
 		U_LOG_I("leia_lnx_plugin: probe declined — no Leia panel in /sys/class/drm EDID scan and no display "
 		        "from the SR runtime; set DXR_LEIA_FORCE_PROBE=1 to force-bind for bring-up/CI");
+		/* sr_defer_probe brought an SR context up to ask, and the runtime
+		 * unloads a declined plug-in next: release it now. The ELF
+		 * destructor would tear it down inside dlclose(), where SR's thread
+		 * join never returns and the service hangs in its plug-in scan
+		 * until the watchdog kills it. */
+		leiasr_lnx_release_context();
 		*out_inst = NULL;
 		return XRT_ERROR_PROBER_NOT_SUPPORTED;
 	}
@@ -246,7 +252,14 @@ static void
 leia_lnx_plugin_destroy(struct xrt_plugin_instance *inst)
 {
 	(void)inst;
-	/* No instance state — nothing to free. */
+	/* No instance state. The runtime calls this, with the NULL instance
+	 * probe() returned, when it releases a display-claim source that is
+	 * not the active plug-in (target_plugin_release_claim_sources). It
+	 * keeps the module loaded, so nothing is unloaded here; the SR context
+	 * is released anyway because nothing needs it until the next re-probe,
+	 * which brings one up again (leiasr_lnx_release_context; a live weaver
+	 * keeps it). */
+	leiasr_lnx_release_context();
 }
 
 static void

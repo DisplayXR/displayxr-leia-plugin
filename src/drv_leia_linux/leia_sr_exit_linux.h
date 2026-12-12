@@ -87,7 +87,13 @@ struct leia_sr_exit
 	uint32_t armed_sites;
 	//! Registrations requested so far (diagnostics, tests).
 	uint32_t arm_count;
+	//! SITE_CONTEXT registrations so far (capped at LEIA_SR_EXIT_MAX_CONTEXT_ARMS).
+	uint32_t context_arms;
 };
+
+//! Most SITE_CONTEXT re-arms per process; bounds the atexit list on a
+//! long-running service that releases and re-creates the context per scan.
+#define LEIA_SR_EXIT_MAX_CONTEXT_ARMS 8u
 
 /*!
  * Should the exit hook be registered (again) now, after @p site? True at most
@@ -105,6 +111,14 @@ leia_sr_exit_should_arm(struct leia_sr_exit *s, enum leia_sr_exit_site site, uin
 			return false;
 		}
 		s->armed_generation = generation;
+		/* atexit() entries cannot be removed, and a service that re-probes
+		 * releases and re-creates the context on every scan. SR's statics
+		 * are registered on first use, i.e. by the first contexts; later
+		 * generations add none, so stop re-arming after a few. */
+		if (s->context_arms >= LEIA_SR_EXIT_MAX_CONTEXT_ARMS) {
+			return false;
+		}
+		s->context_arms++;
 	} else {
 		const uint32_t bit = 1u << (uint32_t)site;
 		if ((s->armed_sites & bit) != 0) {
@@ -142,7 +156,8 @@ leia_sr_exit_on_hook(struct leia_sr_exit *s, bool ctx_ready, uint32_t live_weave
 
 /*!
  * The ELF destructor ran: a real dlclose() (tear down as before), or the tail
- * of process exit after the hook (nothing: SR's statics may be gone).
+ * of process exit after the hook (nothing: SR's statics may be gone). A
+ * dlclose() should find no context: leia_sr_exit_on_release() runs first.
  */
 static inline enum leia_sr_exit_action
 leia_sr_exit_on_unload(const struct leia_sr_exit *s, bool ctx_ready)
@@ -151,6 +166,31 @@ leia_sr_exit_on_unload(const struct leia_sr_exit *s, bool ctx_ready)
 		return LEIA_SR_EXIT_NOTHING;
 	}
 	return ctx_ready ? LEIA_SR_EXIT_TEARDOWN : LEIA_SR_EXIT_NOTHING;
+}
+
+/*!
+ * leiasr_lnx_release_context(): the plug-in is about to be unloaded (a
+ * declined probe, destroy()), so the context goes now, from an ordinary call.
+ * Left to the ELF destructor it would be torn down inside dlclose(), where
+ * srDestroySystemMonitor's thread join never returns and the runtime's plug-in
+ * scan hangs until the systemd watchdog kills the service (the same teardown
+ * from exit() takes milliseconds). A live weaver keeps the context; an
+ * invalidated one is dropped without SR calls (LEAVE_CONTEXT_INVALID: the
+ * caller forgets the handles). Once the exit hook has run it owns the context.
+ */
+static inline enum leia_sr_exit_action
+leia_sr_exit_on_release(const struct leia_sr_exit *s, bool ctx_ready, uint32_t live_weavers, bool ctx_invalid)
+{
+	if ((s != NULL && s->hook_ran) || !ctx_ready) {
+		return LEIA_SR_EXIT_NOTHING;
+	}
+	if (live_weavers > 0) {
+		return LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE;
+	}
+	if (ctx_invalid) {
+		return LEIA_SR_EXIT_LEAVE_CONTEXT_INVALID;
+	}
+	return LEIA_SR_EXIT_TEARDOWN;
 }
 
 //! May a context be created now? Not once the exit hook has run.

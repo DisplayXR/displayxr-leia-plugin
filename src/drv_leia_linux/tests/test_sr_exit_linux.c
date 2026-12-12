@@ -50,6 +50,19 @@ test_arming(void)
 	(void)leia_sr_exit_on_hook(&s, false, 0, false);
 	CHECK(!leia_sr_exit_should_arm(&s, LEIA_SR_EXIT_SITE_CONTEXT, 7));
 	CHECK(s.arm_count == 4);
+
+	// A service that re-probes re-creates the context per scan: the context
+	// site stops re-arming after LEIA_SR_EXIT_MAX_CONTEXT_ARMS generations,
+	// so the atexit list stays bounded.
+	struct leia_sr_exit r = {0};
+	uint32_t armed = 0;
+	for (uint32_t gen = 1; gen <= 100; gen++) {
+		armed += leia_sr_exit_should_arm(&r, LEIA_SR_EXIT_SITE_CONTEXT, gen) ? 1u : 0u;
+	}
+	CHECK(armed == LEIA_SR_EXIT_MAX_CONTEXT_ARMS);
+	CHECK(r.arm_count == LEIA_SR_EXIT_MAX_CONTEXT_ARMS);
+	// The once-per-process sites are not affected by the cap.
+	CHECK(leia_sr_exit_should_arm(&r, LEIA_SR_EXIT_SITE_WEAVER, 100));
 }
 
 static void
@@ -91,6 +104,31 @@ test_hook_decisions(void)
 	CHECK(!leia_sr_exit_should_arm(NULL, LEIA_SR_EXIT_SITE_CONTEXT, 1));
 	CHECK(leia_sr_exit_on_hook(NULL, true, 0, false) == LEIA_SR_EXIT_NOTHING);
 	CHECK(leia_sr_exit_allows_create(NULL));
+}
+
+static void
+test_release_decisions(void)
+{
+	// Before an unload (declined probe, destroy()): tear down an idle context.
+	struct leia_sr_exit r = {0};
+	CHECK(leia_sr_exit_on_release(&r, true, 0, false) == LEIA_SR_EXIT_TEARDOWN);
+	CHECK(leia_sr_exit_on_release(&r, false, 0, false) == LEIA_SR_EXIT_NOTHING);
+	// A weaver lives on it: keep it.
+	CHECK(leia_sr_exit_on_release(&r, true, 1, false) == LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE);
+	CHECK(leia_sr_exit_on_release(&r, true, 1, true) == LEIA_SR_EXIT_LEAVE_WEAVER_ALIVE);
+	// SRService gone: forget it without SR calls.
+	CHECK(leia_sr_exit_on_release(&r, true, 0, true) == LEIA_SR_EXIT_LEAVE_CONTEXT_INVALID);
+	// Releasing does not mark the process as exiting: a later context is fine.
+	CHECK(leia_sr_exit_allows_create(&r));
+	// The released context is gone, so the destructor has nothing to do.
+	CHECK(leia_sr_exit_on_unload(&r, false) == LEIA_SR_EXIT_NOTHING);
+
+	// The process is exiting: the hook owns the context.
+	struct leia_sr_exit e = {0};
+	(void)leia_sr_exit_on_hook(&e, false, 0, false);
+	CHECK(leia_sr_exit_on_release(&e, true, 0, false) == LEIA_SR_EXIT_NOTHING);
+
+	CHECK(leia_sr_exit_on_release(NULL, true, 0, false) == LEIA_SR_EXIT_TEARDOWN);
 }
 
 /*
@@ -181,6 +219,7 @@ main(void)
 {
 	test_arming();
 	test_hook_decisions();
+	test_release_decisions();
 	test_exit_ordering(true, 0);  // the fix: one teardown, static alive
 	test_exit_ordering(false, 3); // the pre-fix order: teardown after the static died
 	if (g_failures != 0) {

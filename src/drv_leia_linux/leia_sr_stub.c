@@ -151,6 +151,12 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 }
 
 void
+leiasr_lnx_release_context(void)
+{
+	/* The stub owns no SR context. */
+}
+
+void
 leiasr_lnx_weave(struct leiasr_lnx *lnx,
                  VkCommandBuffer cmd_buffer,
                  const struct leiasr_lnx_weave_input *input,
