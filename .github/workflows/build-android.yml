@@ -263,7 +263,16 @@ env:
   # panel-memory read is no longer cached across a config upgrade. API: the released
   # headers are identical to 0.10.108 apart from version.h, and libleiaCore-loader.so
   # exports the same symbol set. (v0.10.109 / v0.10.111 = no release.)
-  CNSDK_TAG: v0.10.112
+  #
+  # 0.10.123 (cnsdk-android-0.10.123+230.3db01ad): a per-eye crosstalk model on by default
+  # with a built-in per-model crosstalkProfile from the display-config service (CNSDK #800,
+  # #801), InterlacedSurfaceView pacing and drain (#793), and an opt-in NPU face-landmark
+  # path (debug.cnsdk.npu, #798). API: the released headers differ from 0.10.112 only in
+  # version.h and two optional interlacer entries (leia_interlacer_enable_gl_scanout_target,
+  # leia_interlacer_set_predicted_scanout_ns, loaded as experimental entries);
+  # libleiaCore-loader.so exports the same 183 symbols. (v0.10.121 was released but never
+  # pinned; the other tags in between have no release.)
+  CNSDK_TAG: v0.10.123
 
 jobs:
   Android:
