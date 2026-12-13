@@ -4062,6 +4062,7 @@ lookup_result(xrt_plugin_stereo_camera *c, int64_t ts, hal_rec *out, bool still)
  * it (every CNSDK released so far): the stamp shift of stamp_for_tracker, a
  * stopgap that goes away when the timed call ships.
  * Returns the stamp the tracker got, 0 when the frame was not handed over.
+ * @p out_sinks: how many sinks took the call (0 = none was active).
  */
 /*!
  * The stamp a fed frame carries: the tracking lens's PHYSICAL capture-result
@@ -4168,8 +4169,9 @@ resolve_track_stamp(xrt_plugin_stereo_camera *c, int64_t ts_img, int64_t arrived
 }
 
 int64_t
-feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int64_t ts_boot)
+feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int64_t ts_boot, uint32_t *out_sinks)
 {
+	*out_sinks = 0;
 	const bool timed = leia_cnsdk_ext_tracking_timed_available();
 	if (timed != c->trk_timed.load() || !c->trk_timed_logged.exchange(true)) {
 		c->trk_timed.store(timed);
@@ -4182,7 +4184,7 @@ feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int6
 	}
 	if (!timed) {
 		const int64_t stamp = stamp_for_tracker(c, ts_boot);
-		leia_cnsdk_ext_tracking_feed(y, (int32_t)kTrackW, (int32_t)kTrackH, stamp);
+		*out_sinks = leia_cnsdk_ext_tracking_feed(y, (int32_t)kTrackW, (int32_t)kTrackH, stamp);
 		return stamp;
 	}
 	c->trk_shift_ns.store(0, std::memory_order_relaxed);
@@ -4209,7 +4211,7 @@ feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int6
 	}
 #endif
 	if (!have_result) {
-		leia_cnsdk_ext_tracking_feed_timed(y, (int32_t)kTrackW, (int32_t)kTrackH, ts_boot, &t);
+		*out_sinks = leia_cnsdk_ext_tracking_feed_timed(y, (int32_t)kTrackW, (int32_t)kTrackH, ts_boot, &t);
 		return ts_boot;
 	}
 	// The skew the HAL reports spans the rows the sensor read out for the
@@ -4219,7 +4221,7 @@ feed_tracker(xrt_plugin_stereo_camera *c, const uint8_t *y, int64_t ts_img, int6
 	const double cut_h = std::min<double>(c->desc.cap_h, cut_w * 0.75);
 	const double rows = c->desc.cap_h > 0 ? cut_h / (double)c->desc.cap_h : 1.0;
 	t.rolling_shutter_skew_ns = (int64_t)((double)c->trk_rs_skew_ns.load(std::memory_order_relaxed) * rows);
-	leia_cnsdk_ext_tracking_feed_timed(y, (int32_t)kTrackW, (int32_t)kTrackH, ts_boot, &t);
+	*out_sinks = leia_cnsdk_ext_tracking_feed_timed(y, (int32_t)kTrackW, (int32_t)kTrackH, ts_boot, &t);
 	return ts_boot;
 }
 
@@ -4322,7 +4324,8 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 			const int64_t stamp = resolve_track_stamp(c, ts, arrived, &path);
 			const int64_t t0 = clock_ns(CLOCK_MONOTONIC);
 			const int64_t b0 = clock_ns(CLOCK_BOOTTIME);
-			const int64_t fed_stamp = stamp != 0 ? feed_tracker(c, local.data(), ts, stamp) : 0;
+			uint32_t sinks = 0;
+			const int64_t fed_stamp = stamp != 0 ? feed_tracker(c, local.data(), ts, stamp, &sinks) : 0;
 			const int64_t t1 = clock_ns(CLOCK_MONOTONIC);
 			if (fed_stamp != 0) {
 				// The mirror rig's camera rows and thumbnail of this frame, after
@@ -4343,6 +4346,12 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 				leia_scam_skew_push(&c->lat_trk_done, b0 + (t1 - t0) - stamp);
 			}
 			leia_tfs_on_feed(&stats, t0, t1);
+			// How old the frame was when the sink call started, against the
+			// stamp it went in with; a frame no sink took has no age.
+			leia_tfs_on_handover(&stats, fed_stamp, b0,
+			                     path == LEIA_TSP_PATH_PHYSICAL || path == LEIA_TSP_PATH_HELD ||
+			                         path == LEIA_TSP_PATH_WAITED_DRIFT,
+			                     fed_stamp != 0 && sinks > 0);
 			c->trk_busy_ns += t1 - t0;
 			c->trk_fed++;
 			if (!trigger.empty() && t1 >= next_trigger_check_ns) {
@@ -4378,9 +4387,14 @@ tracking_feeder(xrt_plugin_stereo_camera *c)
 		if (leia_tfs_report_due(&stats, clock_ns(CLOCK_MONOTONIC), c->trk_in.load(), faces, polls, &r)) {
 			SCAM_LOG_W("leia stereo camera (android): tracking feed %.1f captured/s -> %.1f fed/s to the sink "
 			           "(call avg %.1f ms max %.0f ms, longest gap %.0f ms, %llu engine stall(s) >= 400 ms), "
-			           "viewer %.1f/s of %.1f core polls/s (no-viewer hold not counted), lens %s",
+			           "viewer %.1f/s of %.1f core polls/s (no-viewer hold not counted), lens %s; age at the sink call "
+			           "(now - the stamp passed, 1 ms bins) p50 %.1f p95 %.1f max %.1f ms over %u frame(s), of which "
+			           "with the lens's own result stamp p50 %.1f max %.1f ms over %u; %llu counted as fed but handed "
+			           "to no sink, %llu stamp(s) not after the one before",
 			           r.captured_per_s, r.fed_per_s, r.avg_call_ms, r.max_call_ms, r.max_gap_ms,
-			           (unsigned long long)r.stalls, r.faces_per_s, r.polls_per_s, c->trk_lens);
+			           (unsigned long long)r.stalls, r.faces_per_s, r.polls_per_s, c->trk_lens, r.age_p50_ms,
+			           r.age_p95_ms, r.age_max_ms, r.age_n, r.own_p50_ms, r.own_max_ms, r.own_n,
+			           (unsigned long long)r.not_handed, (unsigned long long)r.stamp_back);
 			// When the fed frame is, against its sensor stamp, and what stamp the
 			// tracker got for it (stamp_for_tracker).
 			std::string arrive, feed, done, lag, hold, off, step;

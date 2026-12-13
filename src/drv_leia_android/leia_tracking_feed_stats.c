@@ -35,6 +35,55 @@ leia_tfs_on_feed(struct leia_tfs *s, int64_t start_ns, int64_t end_ns)
 	s->last_start_ns = start_ns;
 }
 
+static void
+age_add(struct leia_tfs_age *a, int64_t age_ns)
+{
+	int64_t ms = age_ns > 0 ? age_ns / 1000000 : 0;
+	if (ms >= LEIA_TFS_AGE_BINS) {
+		ms = LEIA_TFS_AGE_BINS - 1;
+	}
+	a->bin[ms]++;
+	if (a->n == 0 || age_ns > a->max_ns) {
+		a->max_ns = age_ns;
+	}
+	a->n++;
+}
+
+//! The centre of the bin holding the @p pct-th percentile, in ms; 0 when empty.
+static double
+age_pct(const struct leia_tfs_age *a, uint32_t pct)
+{
+	if (a->n == 0) {
+		return 0.0;
+	}
+	const uint64_t want = ((uint64_t)a->n * pct + 99) / 100;
+	uint64_t seen = 0;
+	for (int i = 0; i < LEIA_TFS_AGE_BINS; i++) {
+		seen += a->bin[i];
+		if (seen >= want && seen > 0) {
+			return (double)i + 0.5;
+		}
+	}
+	return (double)LEIA_TFS_AGE_BINS - 0.5;
+}
+
+void
+leia_tfs_on_handover(struct leia_tfs *s, int64_t stamp_ns, int64_t now_ns, bool own_stamp, bool handed)
+{
+	if (!handed) {
+		s->not_handed++;
+		return;
+	}
+	age_add(&s->age, now_ns - stamp_ns);
+	if (own_stamp) {
+		age_add(&s->age_own, now_ns - stamp_ns);
+	}
+	if (s->last_stamp_ns != 0 && stamp_ns <= s->last_stamp_ns) {
+		s->stamp_back++;
+	}
+	s->last_stamp_ns = stamp_ns;
+}
+
 bool
 leia_tfs_report_due(struct leia_tfs *s,
                     int64_t now_ns,
@@ -71,10 +120,21 @@ leia_tfs_report_due(struct leia_tfs *s,
 	out->max_call_ms = (double)s->max_call_ns / 1e6;
 	out->max_gap_ms = (double)gap / 1e6;
 	out->stalls = s->stalls;
+	out->age_n = s->age.n;
+	out->age_p50_ms = age_pct(&s->age, 50);
+	out->age_p95_ms = age_pct(&s->age, 95);
+	out->age_max_ms = s->age.n > 0 ? (double)s->age.max_ns / 1e6 : 0.0;
+	out->own_n = s->age_own.n;
+	out->own_p50_ms = age_pct(&s->age_own, 50);
+	out->own_max_ms = s->age_own.n > 0 ? (double)s->age_own.max_ns / 1e6 : 0.0;
+	out->not_handed = s->not_handed;
+	out->stamp_back = s->stamp_back;
 
 	const int64_t last_start = s->last_start_ns;
+	const int64_t last_stamp = s->last_stamp_ns;
 	leia_tfs_init(s, now_ns);
 	s->last_start_ns = last_start; // gaps keep spanning windows
+	s->last_stamp_ns = last_stamp; // and so does the order of the stamps
 	s->captured_at = captured_total;
 	s->faces_at = faces_total;
 	s->polls_at = polls_total;
