@@ -1606,6 +1606,42 @@ leia_cnsdk_set_host_class_context_accessor(void *(*get_class_host_context)(void)
 	g_host_get_class_host_context = get_class_host_context;
 }
 
+/*!
+ * The SDK's platform log level for this process's core
+ * (debug.dxr.leia.cnsdk_log = trace|debug|info, default info).
+ *
+ * Info by default, not trace: the device's shared head-tracking service takes
+ * its log level from the clients that connect to it, so a trace client makes
+ * the service log at trace for every app on the device, every frame. Info keeps
+ * the SDK's one-off lines (versions, service connection, weave set-up); set
+ * `trace` (or `debug`) to diagnose. The SDK's own `debug.cnsdk.logLevel`
+ * property (numeric: 1 = trace, 2 = debug) also raises the verbosity on top of
+ * whatever is passed here. Read once per core creation; an unknown value keeps
+ * info and logs a warning.
+ */
+static leia_log_level
+cnsdk_platform_log_level(void)
+{
+	leia_log_level level = kLeiaLogLevelInfo;
+	const char *name = "info";
+#ifdef XRT_OS_ANDROID
+	char buf[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.dxr.leia.cnsdk_log", buf) > 0 && buf[0] != '\0') {
+		if (strcmp(buf, "trace") == 0) {
+			level = kLeiaLogLevelTrace;
+			name = "trace";
+		} else if (strcmp(buf, "debug") == 0) {
+			level = kLeiaLogLevelDebug;
+			name = "debug";
+		} else if (strcmp(buf, "info") != 0) {
+			U_LOG_W("debug.dxr.leia.cnsdk_log='%s' is not trace|debug|info; using info", buf);
+		}
+	}
+#endif
+	U_LOG_W("leia_cnsdk_create: SDK platform log level %s (debug.dxr.leia.cnsdk_log)", name);
+	return level;
+}
+
 extern "C" xrt_result_t
 leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 {
@@ -1732,7 +1768,7 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 	                                                         (jobject)activity);
 #endif
 
-	leia_core_init_configuration_set_platform_log_level(config, kLeiaLogLevelTrace);
+	leia_core_init_configuration_set_platform_log_level(config, cnsdk_platform_log_level());
 	leia_core_init_configuration_set_enable_validation(config, true);
 
 	// HW-2c: use the in-SERVICE face-tracking runtime — it delegates tracking

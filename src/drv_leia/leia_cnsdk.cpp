@@ -55,7 +55,11 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 	    config, LEIA_CORE_ANDROID_HANDLE_ACTIVITY, (jobject)android_globals_get_activity());
 #endif
 
-	leia_core_init_configuration_set_platform_log_level(config, kLeiaLogLevelTrace);
+	// Info, not trace: a trace client raises the verbosity of the device's shared
+	// head-tracking service for every app. This file is not built by any target (the
+	// Android driver, src/drv_leia_android/leia_cnsdk.cpp, is the live copy and has
+	// the debug.dxr.leia.cnsdk_log override); kept in step so it is not copied back.
+	leia_core_init_configuration_set_platform_log_level(config, kLeiaLogLevelInfo);
 	leia_core_init_configuration_set_enable_validation(config, true);
 
 	struct leia_core *core = leia_core_init_async(config);
