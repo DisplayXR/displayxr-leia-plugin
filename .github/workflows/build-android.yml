@@ -272,7 +272,11 @@ env:
   # leia_interlacer_set_predicted_scanout_ns, loaded as experimental entries);
   # libleiaCore-loader.so exports the same 183 symbols. (v0.10.121 was released but never
   # pinned; the other tags in between have no release.)
-  CNSDK_TAG: v0.10.123
+  #
+  # 0.10.124 (cnsdk-android-0.10.124+231.91b54b8): one built-in default crosstalkProfile is
+  # retuned (CNSDK #802). API: the released headers are identical to 0.10.123 apart from
+  # version.h, and libleiaCore-loader.so exports the same 183 symbols.
+  CNSDK_TAG: v0.10.124
 
 jobs:
   Android:
