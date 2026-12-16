@@ -70,6 +70,15 @@ leia_scam_sep_on_failure(enum leia_scam_sep_fail f)
 	}
 }
 
+enum leia_scam_sep_action
+leia_scam_sep_on_no_pair(bool stalled, bool disconnected, uint32_t times)
+{
+	if (disconnected) {
+		return LEIA_SCAM_SEP_RETRY;
+	}
+	return stalled || times >= 2 ? LEIA_SCAM_SEP_FALL_BACK : LEIA_SCAM_SEP_RETRY;
+}
+
 void
 leia_scam_sep_follow_reset(struct leia_scam_sep_follow *f)
 {

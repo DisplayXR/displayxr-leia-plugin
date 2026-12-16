@@ -2876,6 +2876,7 @@ struct xrt_plugin_stereo_camera
 	 * sep_cfg false nothing below is used.
 	 */
 	bool sep_cfg{false};               //!< the gate is on, and the pair qualifies (open)
+	uint32_t sep_no_pair{0};           //!< separate sessions lost before their first pair, in a row (camera thread)
 	bool sep_fell_back{false};         //!< a lens could not be used alone: the logical camera for the rest of the open
 	std::atomic<bool> sep_active{false}; //!< the running session is the separate route
 	ACameraDevice *dev_r{nullptr};
@@ -7977,6 +7978,9 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 		if (c->early_fails != 0 && now - c->opened_ns >= kEarlyFailNs) {
 			c->early_fails = 0; // this open held
 		}
+		if (last != 0) {
+			c->sep_no_pair = 0;
+		}
 		if (c->fast_fps_strikes != 0 && c->sess_fps > 30 && c->sess_images.load() != 0) {
 			c->fast_fps_strikes = 0; // the fast rate delivers
 		}
@@ -8052,6 +8056,15 @@ supervise(xrt_plugin_stereo_camera *c, int64_t now, bool *out_gave_up)
 				           c->device_error.load(), (unsigned long long)c->sess_images.load(),
 				           (long long)((now - c->opened_ns) / kNsPerMs), c->sess_fps);
 			}
+		}
+		if (c->sep_active.load() && last == 0 && !disconnected &&
+		    leia_scam_sep_on_no_pair(stalled, disconnected, ++c->sep_no_pair) == LEIA_SCAM_SEP_FALL_BACK) {
+			SCAM_LOG_W("leia stereo camera (android): separate sessions: lens %s / %s started but delivered no pair "
+			           "(%s, device error %d): the logical camera %s for the rest of this open",
+			           c->left_id, c->sep_right_id, stalled ? "stalled" : "device failed", c->device_error.load(),
+			           c->desc.logical_id);
+			c->sep_fell_back = true;
+			c->early_fails = 0; // charged to the route: the logical camera starts from zero
 		}
 		std::lock_guard<std::mutex> lk(c->cam_mu);
 		teardown_locked(c);

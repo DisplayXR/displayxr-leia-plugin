@@ -145,6 +145,14 @@ test_route(void)
 	CHECK(leia_scam_sep_on_failure(LEIA_SCAM_SEP_FAIL_TOO_MANY) == LEIA_SCAM_SEP_FALL_BACK);
 	CHECK(leia_scam_sep_on_failure(LEIA_SCAM_SEP_FAIL_CONFIG) == LEIA_SCAM_SEP_FALL_BACK);
 	CHECK(leia_scam_sep_on_failure(LEIA_SCAM_SEP_FAIL_OTHER) == LEIA_SCAM_SEP_FALL_BACK);
+
+	// Started, but no pair ever came: a stall falls back at once, a device error the second time,
+	// a lens taken away never.
+	CHECK(leia_scam_sep_on_no_pair(true, false, 1) == LEIA_SCAM_SEP_FALL_BACK);
+	CHECK(leia_scam_sep_on_no_pair(false, false, 1) == LEIA_SCAM_SEP_RETRY);
+	CHECK(leia_scam_sep_on_no_pair(false, false, 2) == LEIA_SCAM_SEP_FALL_BACK);
+	CHECK(leia_scam_sep_on_no_pair(true, true, 5) == LEIA_SCAM_SEP_RETRY);
+	CHECK(leia_scam_sep_on_no_pair(false, true, 5) == LEIA_SCAM_SEP_RETRY);
 }
 
 /*

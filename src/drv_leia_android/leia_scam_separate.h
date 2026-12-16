@@ -146,6 +146,17 @@ enum leia_scam_sep_action
 enum leia_scam_sep_action
 leia_scam_sep_on_failure(enum leia_scam_sep_fail f);
 
+/*!
+ * Both lenses opened and their sessions started, but the source went down
+ * before the first pair (the watchdog, about to re-open). @p stalled: the
+ * devices stayed up and simply delivered no pair; @p disconnected: a lens was
+ * taken away; @p times: such losses in a row in this open, this one included.
+ * A lens taken away says nothing about the route. A stall does, at once; a
+ * device error may be another client's crash, so only the second one does.
+ */
+enum leia_scam_sep_action
+leia_scam_sep_on_no_pair(bool stalled, bool disconnected, uint32_t times);
+
 /*
  *
  * Pairing of two free-running streams.
