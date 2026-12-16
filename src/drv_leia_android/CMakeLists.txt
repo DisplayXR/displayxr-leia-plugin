@@ -118,6 +118,16 @@ set(DRV_LEIA_ANDROID_SOURCES
     # (tests/test_stereo_camera_android_user_calib.c, Linux CI).
     leia_stereo_camera_android_user_calib.c
     leia_stereo_camera_android_user_calib.h
+    # The front pair on two separate capture sessions: the per-model gate,
+    # route, failure policy, pairing of two free-running streams, exposure
+    # follower, start alignment. Pure C, host-tested
+    # (tests/test_scam_separate.c, tests/test_scam_sep_align.c, Linux CI).
+    leia_scam_separate.c
+    leia_scam_separate.h
+    # Its re-lock: which frame pairs with which while the lenses' gap moves.
+    # Pure C, host-tested (tests/test_stereo_camera_android_relock.c, Linux CI).
+    leia_stereo_camera_android_relock.c
+    leia_stereo_camera_android_relock.h
     # Rate accounting for the in-app tracking feed (10 s WARN). Pure C,
     # host-tested (tests/test_tracking_feed_stats.c, Linux CI).
     leia_tracking_feed_stats.c

@@ -505,6 +505,38 @@ add_executable(test_camera_access_gate
 target_include_directories(test_camera_access_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_camera_access_gate COMMAND test_camera_access_gate)
 
+# --- Host unit tests: the Android front pair on two separate capture sessions ---
+# The re-lock: the pairing follows the lenses' gap with hysteresis (margin,
+# dwell, hold-off).
+add_executable(test_stereo_camera_android_relock
+    ../drv_leia_android/tests/test_stereo_camera_android_relock.c
+    ../drv_leia_android/leia_stereo_camera_android_relock.c)
+target_include_directories(test_stereo_camera_android_relock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+add_test(NAME test_stereo_camera_android_relock COMMAND test_stereo_camera_android_relock)
+# The per-model gate, route and fallback decisions, the pairing of two
+# independent clocks, the exposure follower's update rule. The _nearest variant
+# pairs without the follower and must FAIL (CI runs it).
+foreach(_variant separate separate_nearest)
+    add_executable(test_scam_${_variant}
+        ../drv_leia_android/tests/test_scam_separate.c
+        ../drv_leia_android/leia_scam_separate.c
+        ../drv_leia_android/leia_stereo_camera_android_relock.c
+        ../drv_leia_android/leia_stereo_camera_android_modes.c
+        ../drv_leia_android/leia_stereo_camera_android_calib.c)
+    target_include_directories(test_scam_${_variant} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+    target_link_libraries(test_scam_${_variant} PRIVATE m)
+endforeach()
+target_compile_definitions(test_scam_separate_nearest PRIVATE TEST_NEAREST_ONLY)
+add_test(NAME test_scam_separate COMMAND test_scam_separate)
+# The start alignment: simulated lenses brought together through longer frames.
+add_executable(test_scam_sep_align
+    ../drv_leia_android/tests/test_scam_sep_align.c
+    ../drv_leia_android/leia_scam_separate.c
+    ../drv_leia_android/leia_stereo_camera_android_relock.c)
+target_include_directories(test_scam_sep_align PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+target_link_libraries(test_scam_sep_align PRIVATE m)
+add_test(NAME test_scam_sep_align COMMAND test_scam_sep_align)
+
 # macOS-arm SR display readiness (leia_sr_readiness.c): platform-neutral C,
 # host-tested here because the macOS arm has no CI ctest lane.
 add_executable(test_sr_readiness
