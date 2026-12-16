@@ -276,7 +276,12 @@ env:
   # 0.10.124 (cnsdk-android-0.10.124+231.91b54b8): one built-in default crosstalkProfile is
   # retuned (CNSDK #802). API: the released headers are identical to 0.10.123 apart from
   # version.h, and libleiaCore-loader.so exports the same 183 symbols.
-  CNSDK_TAG: v0.10.124
+  #
+  # 0.10.126 (cnsdk-android-0.10.126+232.e4458ec): the pose-refinement step is on by
+  # default (CNSDK #805), and a start-up jump of the viewer position is fixed (#803). API:
+  # the released headers are identical to 0.10.124 apart from version.h, and
+  # libleiaCore-loader.so exports the same 183 symbols. (v0.10.125 has not been pinned.)
+  CNSDK_TAG: v0.10.126
 
 jobs:
   Android:
