@@ -387,6 +387,17 @@ created while a stream is open joins in-app when its worker first starts
 tracking. On close, `leia_cnsdk_ext_tracking_end` switches every core back to
 in-service.
 
+**Early join.** A core created while a stream is open otherwise starts tracking
+in-service first and is switched afterwards. In between, the tracking service
+opens the tracking lens and takes it away from the stereo camera. With the early
+join on, such a core does not start tracking while it initialises; its worker
+attaches the shared-camera sink and sets the in-app runtime before the first
+start, so it opens no camera. If the stream ended while the core was starting,
+the core is handed back to in-service; if the core came up in-service after all,
+it is switched as without the early join. It has the same per-model default as
+the separate sessions (*Front pair on two separate sessions*), with a switch of
+its own: `debug.dxr.leia.scam_join_early`.
+
 **Feeding.** A feeder thread pushes each 640×480 Y8 frame through the C API:
 
 1. `leia_shared_camera_sink_on_intrinsics_change` with the tracking lens's
@@ -647,6 +658,70 @@ larger stream mode (a reconfigure stops the feed for well over CNSDK's 70 ms
 predictor window) and no JPEG output (an extra output on the tracking lens
 changes its session; not measured). A still on the front pair is the next
 stream pair, at 1280x720 or 1280x960: no session change, no tracking gap.
+
+### Front pair on two separate sessions
+
+`leia_scam_separate.{h,c}` (decisions, host-tested) and the `sep_*` parts of the
+driver. A front pair whose logical camera does not declare CALIBRATED sensor
+sync runs its two lenses freely, and through the logical camera the per-lens
+stamps do not reliably show how far apart they are. On this route each lens is
+opened as a camera of its own (the logical camera's two physical ids, one
+capture session each), so every image carries its own lens's start of exposure.
+
+**Where it is on.** `leia_scam_front_gate` decides, from `ro.product.model` and
+the property: on by default only when the model is exactly `NP02J`, off on every
+other device. `debug.dxr.leia.scam_front_separate=1` / `=0` decides on any
+device. The early tracking join (*Head tracking while the front pair is open*)
+uses the same function with its own property, `debug.dxr.leia.scam_join_early`.
+The two are independent: to get the logical-camera behaviour on the gated model
+in full, set **both** to 0. The properties are read when the camera opens and
+when a core is created, so restart the app after a change.
+
+Whatever the gate says, the rear pair and a pair that declares CALIBRATED sync
+stay on the logical camera.
+
+**Pairing.** Each image pairs with the other lens's image nearest the gap being
+followed. The two frame periods differ slightly, so the gap moves; once it has
+been past half a period by a margin (an eighth of a period, at least 1 ms) for
+1 s, the right eye's partner moves by one frame, at most once per 5 s
+(`leia_scam_relock_*`). A pair in which an eye would repeat or go back is not
+published. There is no lens-phase lock and no restart on this route; the rear
+pair and the logical camera's pairing are unchanged (*Lens phase*). The frame
+reports both eyes' own start-of-exposure times.
+
+**Tracking.** The tracking lens's image stamp is that lens's own sensor stamp,
+so the tracker gets it as is: nothing is held back or estimated.
+
+**Exposure.** Two sessions would run two auto exposures. The lens that feeds the
+tracker leads on its own AE and AWB; the other lens gets its exposure time,
+sensitivity, post-sensor gain, colour gains and transform by manual request, at
+most every 100 ms and only when they changed by more than 1 %. When the tracking
+lens changes, the new one goes back to auto exposure and leads. If the lens
+cannot be set by hand, or if the two pictures still differ clearly in brightness
+for several seconds, each lens runs its own auto exposure and one WARN says so
+(`EXPOSURE FOLLOWING OFF for this session`).
+`debug.dxr.leia.scam_front_separate_follow=0` turns following off.
+
+**Alignment.** Once the following lens is on manual exposure and the gap is
+steady, it is delayed through 8 slightly longer frames so that both lenses start
+their frames together (within 0.3 ms). The leading lens is never touched. After
+6 tries without success the offset stays as it is. A pair that drifts more than
+1 ms apart is aligned again, at most every 10 s.
+`debug.dxr.leia.scam_front_align=0` turns it off; without exposure following
+there is no alignment either.
+
+**Fallback.** A lens that cannot be opened alone, or whose session is rejected,
+sends the pair to the logical camera at once, for the rest of that open; a WARN
+gives the reason. A refusal by policy, a lens taken by another client and our
+own other pair still closing say nothing about the route, so the same route is
+retried. Either lens's device lost takes both down, and the watchdog reopens the
+pair. Two sessions that start but deliver no pairs are a stall like any other:
+the watchdog reopens the same route, it does not change to the logical camera.
+
+**Log.** One WARN at the open and one per start name the route. With the gate on,
+an INFO line every 5 s (`STATUS route SEPARATE` / `LOGICAL`) has the pair rate,
+each lens's rate and period, the gap, the brightness of both eyes and the
+exposure each lens reported.
 
 ### Controls
 
@@ -1096,6 +1171,10 @@ above.
 | `debug.dxr.leia.scam_phase_restart_rear=0` / `_front=1` | restarts on the rear (default on) / front (default off) pair |
 | `debug.cnsdk.record=<path>` + `debug.cnsdk.cam.stats=1` (CNSDK's own recorder properties) | while both are set when the front pair opens, every tracking frame fed to the in-app tracker is recorded in CNSDK's camera-trace formats beside the trace CNSDK writes in the same process: `<take>.cam.csv` (rows F, A, E, X and the `H,cam.*` headers) and `<take>.cam.csv.img` (160x120 block-mean thumbnails), `<take>` being the record path with `%P` = the runtime package and without `.csv`. This is the camera half the mirror latency rig (CNSDK `tools/camstat/mirror_latency.py`) needs for a take on the front pair, where CNSDK does not own the camera. `debug.cnsdk.cam.exposure_us` / `.iso` then set a manual exposure on the stereo stream (white balance pinned to daylight), as they do on CNSDK's camera. Clearing `debug.cnsdk.record` ends the recording. `mirror_app.sh` does not pull these two files: pull them from the runtime package's files dir before its clean-up (`NOCLEAN=1`) and run `mirror_app.sh - analyse <session>` |
 | `debug.dxr.leia.scam_front_fps=auto\|30\|60\|<n>` | the front pair's capture rate. `auto` (default) = 60 when both lenses list the capture size at 60 fps in the HAL's custom high-frame-rate table (the tablet: 1280x960 and 1280x720), else 30. At 60 the sensors run their binned mode: a frame reaches the plug-in ~40 ms after its stamp instead of 90-130 ms, exposure is at most 16.4 ms and the readout 7.8 ms (33.1 ms / 31.2 ms at 30), and the fed tracker gets 60 samples a second. The rate falls back to 30 only on evidence against the rate itself, for that open of the stream, and the log names the reason: the camera rejects the session configuration or the repeating request at the fast rate as such, or two sessions in a row at it deliver no image (one does not: the reopen asks for the fast rate again). A refused open ("disabled by policy"), a disconnected device (an eviction) and a loss after images flowed never change the rate; every camera open (flip, resume) starts at the fast rate. Whenever the pair runs at 30 while the HAL lists 60, one WARN says so: `FRONT PAIR AT 30 FPS WHILE THE HAL LISTS 60: <reason>` |
+| `debug.dxr.leia.scam_front_separate=1\|0` | the front pair on two separate capture sessions (1) or on the logical camera (0). Unset: on only when `ro.product.model` is exactly `NP02J` (*Front pair on two separate sessions*) |
+| `debug.dxr.leia.scam_join_early=1\|0` | a core created while the front pair streams starts tracking on its feed (1) or in-service first (0). Unset: the same per-model default; it does not follow `scam_front_separate` |
+| `debug.dxr.leia.scam_front_separate_follow=0` | separate sessions: each lens runs its own auto exposure (then there is no alignment either) |
+| `debug.dxr.leia.scam_front_align=0` | separate sessions: do not align the two lenses' frame starts |
 | `debug.dxr.leia.scam_track_stamp=physical\|image\|raw` | The stamp a fed tracking frame carries. `physical` (default): the tracking lens's own PHYSICAL capture-result `SENSOR_TIMESTAMP`, the stamp of the sensor that exposed the frame. `image`: the image's stamp, which is the logical camera's and sits a session-dependent 0..10 ms (60 fps) or a drifting -18..+5 ms (30 fps) from the lens's own on the NP02J. `raw`: the image stamp, and no stopgap shift either. The STOPGAP shift (stamp moved to the middle of the exposure and of the readout, less the 8.5 ms the tracker adds itself) applies only while the loaded CNSDK has no `leia_shared_camera_sink_on_image_timed`; with it the stamp is never shifted. `mid` is the old name of the default |
 | `debug.dxr.leia.scam_track_stamp_wait_ms=<ms>` | How long a fed frame is held for its lens's capture result, counted from the image's arrival. Unset (default): 8 ms. Once results prove more than 3 ms late (median of 30) a frame is no longer held **while the (image - physical) offset is stable**: its stamp is then image stamp - the last known offset. While the offset is moving (it changed by more than 0.5 ms within the last second) or is not yet proven stable (fewer than 8 results in that second), the frame still waits for its result, within the same bound, because the estimate would be wrong by as much as the offset moved. A number fixes the bound; `0` = never hold, always estimate. One WARN per session (`TRACKING STAMP this session`) and the 10 s `tracking stamp` line give the source, the offset and the measured wait; the 10 s `tracking stamp paths` line counts the frames by path (physical, held, estimated, waited-because-drifting, wait-ran-out, image, dropped), and a recording's `E` rows end with the same path as a number (`H,cam.stamp_path` names the values) |
 | `debug.dxr.leia.scam_track_assumed_ms=<ms>` | what the tracker is assumed to add by itself (default 8.5015 = its fallback constants 8.33 ms exposure / 2 + 8.673 ms skew / 2) |
