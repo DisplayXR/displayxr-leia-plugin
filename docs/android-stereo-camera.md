@@ -715,8 +715,8 @@ sends the pair to the logical camera at once, for the rest of that open; a WARN
 gives the reason. A refusal by policy, a lens taken by another client and our
 own other pair still closing say nothing about the route, so the same route is
 retried. Either lens's device lost takes both down, and the watchdog reopens the
-pair. Two sessions that start but deliver no pairs are a stall like any other:
-the watchdog reopens the same route, it does not change to the logical camera.
+pair. Two sessions that start but never deliver a pair go to the logical camera
+too: at the first stall, or at the second device error in a row.
 
 **Log.** One WARN at the open and one per start name the route. With the gate on,
 an INFO line every 5 s (`STATUS route SEPARATE` / `LOGICAL`) has the pair rate,
