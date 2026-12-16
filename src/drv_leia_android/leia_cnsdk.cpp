@@ -12,6 +12,7 @@
 #include "leia_listener_fresh.h"
 #include "leia_noface_hold.h"
 #include "leia_roll_frame.h"
+#include "leia_scam_separate.h"
 #include "leia_stereo_camera_android.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_user_calib.h"
@@ -1151,18 +1152,67 @@ ext_attach_listener(struct leia_cnsdk *cnsdk)
 	}
 }
 
-//! The worker, once tracking first started: join an active external feed.
+/*!
+ * The worker, once tracking first started: join an active external feed.
+ * @p joined: the core started on the feed (ext_prepare_core).
+ */
 void
-ext_on_core_started(struct leia_cnsdk *cnsdk)
+ext_on_core_started(struct leia_cnsdk *cnsdk, bool joined)
 {
 	std::lock_guard<std::mutex> lk(g_ext_mu);
 	const bool registered = std::find(g_ext_cores.begin(), g_ext_cores.end(), cnsdk) != g_ext_cores.end();
 	if (g_ext_depth > 0 && registered) { // unregistered = being destroyed
 		std::lock_guard<std::mutex> lk2(cnsdk->ext_mu);
 		ext_switch_locked(cnsdk, true);
+	} else if (joined && registered) {
+		// The feed ended while the core that joined it early was still starting.
+		std::lock_guard<std::mutex> lk2(cnsdk->ext_mu);
+		ext_switch_locked(cnsdk, false);
 	}
 }
 
+/*!
+ * An external feed is active and a new core should start on it. On by default
+ * on one device model only (leia_scam_front_gate);
+ * debug.dxr.leia.scam_join_early=1/0 decides on any device. Off: the core
+ * starts in-service and the worker switches it afterwards (ext_on_core_started).
+ */
+bool
+ext_join_early(void)
+{
+	char model[PROP_VALUE_MAX] = {}, v[PROP_VALUE_MAX] = {};
+	__system_property_get("ro.product.model", model);
+	__system_property_get("debug.dxr.leia.scam_join_early", v);
+	if (!leia_scam_front_gate(model, v)) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lk(g_ext_mu);
+	return g_ext_depth > 0;
+}
+
+/*!
+ * The worker, before tracking first starts: with an external feed active the
+ * core gets the shared sink and the in-app runtime now, so its first start
+ * opens no camera. Returns true when it did.
+ */
+bool
+ext_prepare_core(struct leia_cnsdk *cnsdk)
+{
+	if (!ext_join_early()) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lk2(cnsdk->ext_mu);
+	struct leia_shared_camera_sink *sink = leia_shared_camera_sink_alloc(cnsdk->lib);
+	if (sink == nullptr) {
+		return false;
+	}
+	leia_shared_camera_sink_retain(sink); // ours; the core takes the allocation's reference
+	leia_core_set_face_tracking_shared_camera_sink(cnsdk->core, sink);
+	leia_core_set_face_tracking_runtime(cnsdk->core, LEIA_FACE_TRACKING_RUNTIME_IN_APP);
+	cnsdk->ext_sink = sink;
+	cnsdk->ext_frames = 0;
+	return true;
+}
 
 /*!
  * How long a SERVICE-context DP goes without a weave before the worker stops
@@ -1408,6 +1458,9 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 		U_LOG_W("leia_core_get_device_config failed in worker; metrics stay default");
 	}
 
+	// A stereo-camera session that already feeds frames: start on them.
+	const bool joined = ext_prepare_core(cnsdk);
+
 	// Phase 2b: heavy enable + start. Single call, can't be interrupted —
 	// destroy will block on the join until this returns.
 	if (!leia_core_enable_face_tracking(cnsdk->core, true)) {
@@ -1427,11 +1480,22 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 		U_LOG_W("leia_headtracking_frame_listener_alloc failed");
 	}
 
+	if (joined) {
+		std::lock_guard<std::mutex> lk(cnsdk->ext_mu);
+		const enum leia_face_tracking_runtime_type got = leia_core_get_face_tracking_runtime(cnsdk->core);
+		cnsdk->ext_in_app = got == LEIA_FACE_TRACKING_RUNTIME_IN_APP && cnsdk->ext_sink != nullptr;
+		if (!cnsdk->ext_in_app && cnsdk->ext_sink != nullptr) {
+			leia_shared_camera_sink_release(cnsdk->ext_sink); // ext_on_core_started's switch allocates its own
+			cnsdk->ext_sink = nullptr;
+		}
+		U_LOG_W("leia ext tracking: core %p started %s (runtime=%d)", (void *)cnsdk,
+		        cnsdk->ext_in_app ? "IN-APP on the stereo camera's feed" : "IN-SERVICE after all", (int)got);
+	}
 	cnsdk->face_tracking_started.store(true, std::memory_order_release);
 	U_LOG_W("CNSDK face tracking started (worker)");
 
 	// A stereo-camera session that began before this core was up.
-	ext_on_core_started(cnsdk);
+	ext_on_core_started(cnsdk, joined);
 
 	// Tracking is now available (licensed): apply the eye-tracking-mode policy
 	// (#522). If the runtime already selected MANUAL, or selected MANAGED, this
@@ -1745,6 +1809,16 @@ leia_cnsdk_create(struct leia_cnsdk **out_cnsdk)
 	// set explicitly so it's unambiguous.
 	leia_core_init_configuration_set_face_tracking_runtime(
 	    config, LEIA_FACE_TRACKING_RUNTIME_IN_SERVICE);
+	if (ext_join_early()) {
+		// The stereo camera already streams and will feed this core. Left to
+		// itself the core starts tracking while it initialises, in-service: the
+		// vendor service then opens the tracking lens and takes it away from the
+		// stereo camera. The worker starts tracking instead, on the feed.
+		leia_core_init_configuration_set_face_tracking_enable(config, false);
+		leia_core_init_configuration_set_face_tracking_start(config, false);
+		U_LOG_W("leia ext tracking: the stereo camera is streaming: this core starts tracking on its feed, not "
+		        "in-service (debug.dxr.leia.scam_join_early=0 = in-service first)");
+	}
 
 	// NOTE: tried config-time auto enable/start + check_permission(false) to
 	// "start in 3D", but it regressed the device's 3D activation (lost the
