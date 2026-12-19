@@ -346,6 +346,35 @@ void
 leiasr_lnx_set_latency_us(struct leiasr_lnx *lnx, uint64_t latency_us);
 
 /*!
+ * Hand the backend THIS weave's prediction horizon, from the runtime's timing
+ * feed (set_predicted_scanout / set_frame_timing; leia_weave_horizon_linux.h).
+ * Render thread, immediately before @ref leiasr_lnx_weave.
+ *
+ * The backend picks HOW the horizon reaches the predictor, once per weaver,
+ * and logs the choice once:
+ *  - ABSOLUTE TARGET -- `srWeaverSetTargetTime(srGetTimeUs() + horizon)`,
+ *    every weave. Opt-in (`DXR_LEIA_SR_TARGET_TIME=1|true|on`, same knob as
+ *    Windows), and only when the SDK carries the call, `srGetTimeUs` agrees
+ *    with CLOCK_MONOTONIC and a one-shot probe on the real weaver succeeds.
+ *    Engage once, never cleared, never toggled (SR 1584 defects; see
+ *    drv_leia/leia_sr_v2_common.h).
+ *  - DURATION -- `srWeaverSetLatency(horizon)` (= @ref leiasr_lnx_set_latency_us),
+ *    only when @p latency_push_due (the caller's deadband).
+ *
+ * The stub records the horizon and does nothing.
+ */
+void
+leiasr_lnx_set_weave_horizon_us(struct leiasr_lnx *lnx, uint64_t horizon_us, bool latency_push_due);
+
+/*!
+ * Has the absolute-target path engaged for this weaver? Once true it stays
+ * true for the weaver's life, and the caller must then hand a horizon EVERY
+ * weave (a skipped target ages instead of holding).
+ */
+bool
+leiasr_lnx_weave_target_engaged(struct leiasr_lnx *lnx);
+
+/*!
  * Declare the transfer function of the atlas the *next* weave will sample
  * (R-W4 nearest — the input atlas's format/encoding semantics; the contract
  * carries no colour-encoding requirement of its own) — (ADR-021
