@@ -522,7 +522,7 @@ struct leia_cnsdk
 static void
 release_lens_preference(struct leia_cnsdk *cnsdk, const char *reason);
 static void
-assert_lens_preference(struct leia_cnsdk *cnsdk, const char *reason);
+assert_lens_preference(struct leia_cnsdk *cnsdk, const char *reason, bool force = false);
 
 
 /*
@@ -2128,7 +2128,9 @@ leia_cnsdk_on_resume(struct leia_cnsdk *cnsdk)
 	// window is visible again, so re-assert the lens preference NOW rather
 	// than waiting for the weave loop's first frame — the vendor arbiter is a
 	// refcount and the panel should come back the moment the window does.
-	assert_lens_preference(cnsdk, "on_resume");
+	// Forced: the remembered state can be stale after a screen off. See
+	// assert_lens_preference.
+	assert_lens_preference(cnsdk, "on_resume", true);
 	if (!cnsdk->host_is_activity) {
 		// Out-of-process: see on_pause — the Activity-lifecycle API would
 		// abort the service. The re-assert above is the part that matters.
@@ -3757,9 +3759,20 @@ release_lens_preference(struct leia_cnsdk *cnsdk, const char *reason)
  * Re-ASSERT this instance's lens preference — the counterpart of
  * @ref release_lens_preference. On the multi-client tier this is a re-bind
  * (refcount++), and the service switches the panel to 3D on the first vote.
+ *
+ * @p force asks for 3D again even when @ref leia_cnsdk::backlight_applied
+ * already says 3D. That field is what THIS instance last asked for, not the
+ * panel's state: nothing can read the lens back (CNSDK GetBacklightMode
+ * echoes the request; the HAL read is a stub). On the single-client tiers
+ * (LeiaManagerUtility, `setBacklightMode: mode=2|3`, e.g. a Lume Pad 2)
+ * something else can switch the panel to 2D across a screen off, and a
+ * cached "already 3D" then kept the panel flat after the wake while the
+ * client went on weaving, until a reload. A repeated 3D request is
+ * harmless on every tier: the multi-client bind is a no-op when bound, and
+ * the single-client tiers just command 3D again. Forcing never commands 2D.
  */
 static void
-assert_lens_preference(struct leia_cnsdk *cnsdk, const char *reason)
+assert_lens_preference(struct leia_cnsdk *cnsdk, const char *reason, bool force)
 {
 	if (cnsdk == NULL || cnsdk->core == NULL || !leia_core_is_initialized(cnsdk->core)) {
 		return;
@@ -3768,12 +3781,15 @@ assert_lens_preference(struct leia_cnsdk *cnsdk, const char *reason)
 	// rendering mode is flat (idle splash) must come back from the picker or a
 	// background stint still flat.
 	const int want = cnsdk->want_3d.load(std::memory_order_acquire) ? 1 : 0;
-	if (cnsdk->backlight_applied.load(std::memory_order_acquire) == want) {
+	const bool forced =
+	    force && want == 1 && get_prop_bool("debug.dxr.leia.backlight", true);
+	if (!forced && cnsdk->backlight_applied.load(std::memory_order_acquire) == want) {
 		return; // already asserted
 	}
 	leia_core_enable_3d(cnsdk->core, want != 0);
 	cnsdk->backlight_applied.store(want, std::memory_order_release);
-	U_LOG_W("HW_DBG_CNSDK: lens preference ASSERTED (bind, refcount++) (%s)", reason);
+	U_LOG_W("HW_DBG_CNSDK: lens preference ASSERTED%s (bind, refcount++) (%s)",
+	        forced ? " again (forced)" : "", reason);
 }
 
 extern "C" void
@@ -3859,7 +3875,18 @@ leia_cnsdk_weave(struct leia_cnsdk *cnsdk,
 
 	// Idle tracking rest: the worker stops tracking after a run with no weave
 	// and restarts it once this moves again.
-	cnsdk->last_weave_ns.store(os_monotonic_get_ns(), std::memory_order_release);
+	const int64_t weave_now_ns = os_monotonic_get_ns();
+	const int64_t prev_weave_ns = cnsdk->last_weave_ns.exchange(weave_now_ns, std::memory_order_acq_rel);
+
+	// The first weave after a pause in weaving (a screen off stops it)
+	// asks for 3D again, whatever this instance remembers. A pause can also
+	// arrive without an on_pause/on_resume pair reaching this instance, and on
+	// the single-client lens tiers the panel may have been switched to 2D
+	// meanwhile. One call per pause, never per frame.
+	constexpr int64_t kLensReassertGapNs = 1000LL * 1000 * 1000; // 1 s
+	if (prev_weave_ns != 0 && weave_now_ns - prev_weave_ns > kLensReassertGapNs) {
+		assert_lens_preference(cnsdk, "first weave after a pause", true);
+	}
 
 	// Live 2D/3D A-B toggle for verifying the weave on the panel.
 	apply_backlight_toggle(cnsdk);
