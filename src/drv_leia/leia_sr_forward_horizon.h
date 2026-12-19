@@ -44,7 +44,17 @@ extern "C" {
 #define LEIA_SR_FORWARD_LATENCY_MIN_US 5000ULL
 //! Clamp ceiling of a fresh horizon, us (D3D11 LEIA_D3D11_LATENCY_MAX_US default).
 #define LEIA_SR_FORWARD_LATENCY_MAX_US 60000ULL
-//! Ceiling of a target's horizon, us (LEIA_SR_TARGET_MAX_HORIZON_US).
+/*!
+ * Ceiling of a target's horizon, us (LEIA_SR_TARGET_MAX_HORIZON_US).
+ *
+ * The target path gets the SAME horizon the setLatency path would push, already
+ * clamped by @ref leia_sr_forward_latency_us to 60 ms, exactly as the D3D11 arm
+ * (leiasr_d3d11_weave hands `push_us`, the clamped latency, to
+ * w_push_target_time). So with the runtime's horizon this ceiling is never
+ * reached; on Windows it bounds only the diagnostic
+ * DXR_LEIA_SR_TARGET_HORIZON_OVERRIDE_US, which the macOS arm does not have.
+ * Kept as the guard on @ref leia_sr_forward_target_us itself.
+ */
 #define LEIA_SR_FORWARD_TARGET_MAX_US 150000ULL
 
 /*!

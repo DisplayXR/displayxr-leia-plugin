@@ -1021,6 +1021,7 @@ leia_dp_mac_push_horizon(struct leia_dp_mac *ldp)
 	}
 
 	const uint64_t latency_us = leia_sr_forward_latency_us(ldp->fwd_horizon_us);
+	// The target gets the clamped latency too (5..60 ms), as on D3D11.
 	if (leia_dp_mac_target_available(ldp)) {
 		leia_dp_mac_push_target(ldp, latency_us);
 		return;

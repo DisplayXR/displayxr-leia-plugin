@@ -66,6 +66,12 @@ test_target(void)
 	CHECK(leia_sr_forward_target_us(sr_now, 400000) == sr_now + 150000); // clamped
 	CHECK(leia_sr_forward_target_us(0, 0) == 0);                         // never pushed (the SDK's clear)
 	CHECK(leia_sr_forward_target_us(UINT64_MAX - 10, 100) == 0);         // wraps: never pushed
+
+	// As the D3D11 arm: the target is built from the CLAMPED latency, so a
+	// runtime horizon above 60 ms lands 60 ms ahead, not 150 ms.
+	CHECK(leia_sr_forward_target_us(sr_now, leia_sr_forward_latency_us(leia_sr_forward_horizon_us(120000000ULL))) ==
+	      sr_now + LEIA_SR_FORWARD_LATENCY_MAX_US);
+	CHECK(leia_sr_forward_target_us(sr_now, leia_sr_forward_latency_us(1)) == sr_now + LEIA_SR_FORWARD_LATENCY_MIN_US);
 }
 
 static void
