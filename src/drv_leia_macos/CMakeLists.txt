@@ -133,6 +133,15 @@ if(COMMAND add_test)
     add_test(NAME test_sr_readiness COMMAND test_sr_readiness)
 endif()
 
+# #206: the runtime's forward horizon as the SR weaver gets it
+# (../drv_leia/leia_sr_forward_horizon.h). Plain C; also registered by the Linux
+# arm so CI runs it.
+add_executable(test_sr_forward_horizon ../drv_leia/tests/test_sr_forward_horizon.c)
+target_include_directories(test_sr_forward_horizon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
+if(COMMAND add_test)
+    add_test(NAME test_sr_forward_horizon COMMAND test_sr_forward_horizon)
+endif()
+
 # GPU test of the transparency passes (compose-under colour contract + alpha
 # gate punch rule) on a real Metal device, against the shipped MSL
 # (leia_transp_msl_macos.h). No SR SDK, no panel. Exit 77 = no device (skip).

@@ -80,6 +80,7 @@
 #include "leia_sr_macos.h"
 #include "leia_transp_msl_macos.h"
 #include "leia_lens_owner_linux.h" // pure-C lens ownership rules (LeiaSR #266); not Linux-specific
+#include "leia_sr_forward_horizon.h" // #206: the runtime's per-weave horizon -> the SR weaver (plain C)
 
 #include "xrt/xrt_display_processor_metal.h"
 #include "xrt/xrt_display_metrics.h"
@@ -230,6 +231,28 @@ struct leia_dp_mac
 	id<MTLTexture> fill;  //!< atlas-sized compose output = the weaver's input
 	id<MTLTexture> woven; //!< target-sized weave output, read by the gate
 	bool transp_logged, transp_off_logged, transp_failed;
+
+	/*!
+	 * #206 on macOS: the runtime's per-weave forward horizon
+	 * (set_predicted_scanout, measured from the drawables' present times),
+	 * handed to the weaver before each stereo weave (leia_dp_mac_push_horizon).
+	 * The runtime calls the slot on the thread that calls process_atlas, so
+	 * these are plain fields.
+	 */
+	uint64_t fwd_horizon_us; //!< last horizon from the runtime, 0 = unknown
+	uint64_t fwd_seen_ns;    //!< when it was last non-zero (monotonic)
+	//! srWeaverSetLatency is in effect: the SDK's frame-based adaptive latency
+	//! is off until srWeaverSetLatencyInFrames restores it.
+	bool fwd_latency_pushed;
+	//! srWeaverSetLatency refused (FUNCTION_UNSUPPORTED / a failure): never again
+	//! on this weaver; it keeps its default latency.
+	bool fwd_latency_refused;
+	//! DXR_LEIA_SR_TARGET_TIME: 0 = not probed, 1 = engaged, 2 = not available.
+	//! Same life as on Windows (leia_sr_v2_common.h): probe once, then never
+	//! clear and never toggle.
+	uint32_t fwd_target_state;
+	uint64_t fwd_target_horizon_us; //!< last horizon expressed as a target
+	bool fwd_engaged_logged, fwd_stale_logged, fwd_now_failed_logged;
 };
 
 static inline struct leia_dp_mac *
@@ -905,6 +928,126 @@ maybe_capture_woven(struct leia_dp_mac *ldp, id<MTLCommandBuffer> cmd, id<MTLTex
 
 /*
  *
+ * #206 on macOS: the runtime's per-weave forward horizon.
+ *
+ */
+
+//! Has absolute-target mode engaged for this weaver? Probes at most once
+//! (DXR_LEIA_SR_TARGET_TIME opt-in only), then latches — the Windows arms' rule.
+static bool
+leia_dp_mac_target_available(struct leia_dp_mac *ldp)
+{
+	if (ldp->fwd_target_state != 0) {
+		return ldp->fwd_target_state == 1;
+	}
+	ldp->fwd_target_state = 2;
+	if (!leia_sr_forward_target_opt_in_value(getenv("DXR_LEIA_SR_TARGET_TIME"))) {
+		return false; // default: the SDK never sees a target-time call
+	}
+	// THE PROBE, on the real weaver before any real target: an older SR
+	// runtime has no slot (the loader trampoline answers
+	// SR_ERROR_FUNCTION_UNSUPPORTED), a runtime whose Metal backend has no
+	// target interface answers SR_ERROR_FEATURE_NOT_SUPPORTED. Either way the
+	// setLatency path stays. No clock gate here: the target is always SR's own
+	// srGetTimeUs plus a duration, so no other clock is involved.
+	const SrResult r = srWeaverSetTargetTime(ldp->weaver, 0);
+	if (!SR_SUCCEEDED(r)) {
+		U_LOG_W("leia_mac_dp: DXR_LEIA_SR_TARGET_TIME set but the weaver takes no absolute target (%s) - "
+		        "staying on srWeaverSetLatency",
+		        leia_mac_sr_result_str(r));
+		return false;
+	}
+	ldp->fwd_target_state = 1;
+	U_LOG_W("leia_mac_dp: absolute target time ENGAGED (DXR_LEIA_SR_TARGET_TIME) - every weave from here sets "
+	        "srGetTimeUs + the runtime's horizon; never cleared, never toggled");
+	return true;
+}
+
+//! srWeaverSetTargetTime(srGetTimeUs + @p horizon_us). On a failure the
+//! previous (sticky) target stands.
+static void
+leia_dp_mac_push_target(struct leia_dp_mac *ldp, uint64_t horizon_us)
+{
+	uint64_t now_us = 0;
+	const SrResult r = srGetTimeUs(ldp->inst, &now_us);
+	if (!SR_SUCCEEDED(r)) {
+		if (!ldp->fwd_now_failed_logged) {
+			ldp->fwd_now_failed_logged = true;
+			U_LOG_W("leia_mac_dp: srGetTimeUs failed (%s) - this weave keeps the previous target (logged once)",
+			        leia_mac_sr_result_str(r));
+		}
+		return;
+	}
+	const uint64_t target_us = leia_sr_forward_target_us(now_us, horizon_us);
+	if (target_us == 0) {
+		return; // 0 is the SDK's clear, never pushed
+	}
+	if (SR_SUCCEEDED(srWeaverSetTargetTime(ldp->weaver, target_us))) {
+		ldp->fwd_target_horizon_us = horizon_us;
+	}
+}
+
+/*!
+ * Hand the weaver this weave's horizon, right before srWeaverWeave, on the
+ * thread that weaves and reads eyes. As the D3D11 arm: a fresh horizon is
+ * clamped and pushed RAW every weave (srWeaverSetLatency, or as an absolute
+ * target when opted in). With no fresh horizon (an older runtime, its feedback
+ * switched off, not measured yet, or stopped) the weaver keeps what it does
+ * today — the SDK's frame-based latency — restored with
+ * srWeaverSetLatencyInFrames(1) if a pushed latency had replaced it.
+ */
+static void
+leia_dp_mac_push_horizon(struct leia_dp_mac *ldp)
+{
+	const uint64_t now_ns = os_monotonic_get_ns();
+	if (!leia_sr_forward_fresh(ldp->fwd_horizon_us, ldp->fwd_seen_ns, now_ns)) {
+		if (ldp->fwd_target_state == 1 && ldp->fwd_target_horizon_us != 0) {
+			// A target is sticky and must not age: keep expressing the last
+			// horizon as now + horizon (Windows: the fallback horizon is
+			// expressed as a target, never a clear).
+			leia_dp_mac_push_target(ldp, ldp->fwd_target_horizon_us);
+		} else if (ldp->fwd_latency_pushed) {
+			ldp->fwd_latency_pushed = false;
+			// The SDK default a fresh weaver starts with: 1 frame, adaptive.
+			const SrResult r = srWeaverSetLatencyInFrames(ldp->weaver, 1);
+			if (!ldp->fwd_stale_logged) {
+				ldp->fwd_stale_logged = true;
+				U_LOG_W("leia_mac_dp: #206 forward horizon stale - back to the SDK's frame-based latency (%s; "
+				        "logged once)",
+				        leia_mac_sr_result_str(r));
+			}
+		}
+		return;
+	}
+
+	const uint64_t latency_us = leia_sr_forward_latency_us(ldp->fwd_horizon_us);
+	if (leia_dp_mac_target_available(ldp)) {
+		leia_dp_mac_push_target(ldp, latency_us);
+		return;
+	}
+	if (ldp->fwd_latency_refused) {
+		return;
+	}
+	const SrResult r = srWeaverSetLatency(ldp->weaver, latency_us);
+	if (!SR_SUCCEEDED(r)) {
+		// SR_ERROR_FUNCTION_UNSUPPORTED: an SR runtime with an empty slot.
+		// Never asked again on this weaver; it keeps its default latency.
+		ldp->fwd_latency_refused = true;
+		U_LOG_W("leia_mac_dp: srWeaverSetLatency refused (%s) - the weaver keeps its default latency",
+		        leia_mac_sr_result_str(r));
+		return;
+	}
+	ldp->fwd_latency_pushed = true;
+	if (!ldp->fwd_engaged_logged) {
+		ldp->fwd_engaged_logged = true;
+		U_LOG_W("leia_mac_dp: #206 FORWARD per-weave horizon engaged (%llu us this weave; raw, no smoothing, "
+		        "no deadband)",
+		        (unsigned long long)latency_us);
+	}
+}
+
+/*
+ *
  * Vtable.
  *
  */
@@ -1014,6 +1157,7 @@ leia_dp_mac_process_atlas(struct xrt_display_processor_metal *xdp,
 	if (SR_SUCCEEDED(res)) {
 		(void)srWeaverSetViewportMetal(ldp->weaver, cx, cy, cx + (int32_t)cw, cy + (int32_t)ch);
 		(void)srWeaverSetScissorRectMetal(ldp->weaver, cx, cy, cx + (int32_t)cw, cy + (int32_t)ch);
+		leia_dp_mac_push_horizon(ldp); // #206: this weave's horizon, before the weave predicts
 		res = srWeaverWeave(ldp->weaver);
 	}
 	if (SR_FAILED(res)) {
@@ -1038,6 +1182,20 @@ leia_dp_mac_process_atlas(struct xrt_display_processor_metal *xdp,
 		        (unsigned long)target.pixelFormat, cx, cy, cw, ch);
 	}
 }
+
+#ifdef XRT_DP_METAL_HAS_PREDICTED_SCANOUT
+//! #206: the runtime's forward horizon for the next weave (a DURATION; 0 =
+//! unknown). Only stored: the next stereo weave hands it to the weaver.
+static void
+leia_dp_mac_set_predicted_scanout(struct xrt_display_processor_metal *xdp, uint64_t predicted_weave_to_scanout_ns)
+{
+	struct leia_dp_mac *ldp = leia_dp_mac(xdp);
+	ldp->fwd_horizon_us = leia_sr_forward_horizon_us(predicted_weave_to_scanout_ns);
+	if (ldp->fwd_horizon_us > 0) {
+		ldp->fwd_seen_ns = os_monotonic_get_ns();
+	}
+}
+#endif
 
 //! The runtime's background for the next process_atlas (file header): retained
 //! until replaced; NULL clears it (opaque content, or no capture).
@@ -1593,6 +1751,9 @@ leia_dp_mac_create(void *metal_device,
 #endif
 #ifdef XRT_DP_METAL_HAS_SNAP_WINDOW_RECT
 	ldp->base.snap_window_rect = leia_dp_mac_snap_window_rect;
+#endif
+#ifdef XRT_DP_METAL_HAS_PREDICTED_SCANOUT
+	ldp->base.set_predicted_scanout = leia_dp_mac_set_predicted_scanout; // #206 per-weave forward horizon
 #endif
 	// Left NULL, as on the Linux arm's first cut: get_window_metrics (the
 	// Metal compositor computes it from the view), is_alpha_native (a weave is
