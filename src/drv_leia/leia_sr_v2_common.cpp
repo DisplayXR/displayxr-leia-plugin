@@ -134,6 +134,41 @@ leia_sr_target_time_opt_in(void)
 	return cached == 1;
 }
 
+bool
+leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm)
+{
+	const char *v = getenv("DXR_LEIA_SR_TARGET_TIME");
+	if (v != nullptr && v[0] != '\0') {
+		// Explicit: the opt-in as it always was, or an explicit opt-out.
+		return leia_sr_target_time_opt_in();
+	}
+	const char *why = "this plug-in was built against an SR SDK without srWeaverGetPanelTiming";
+	bool want = false;
+#ifdef DXR_LEIA_HAS_SR_PANEL_TIMING
+	SrPanelTiming pt{};
+	pt.sType = SR_TYPE_PANEL_TIMING;
+	const SrResult r = weaver != nullptr ? srWeaverGetPanelTiming(weaver, &pt) : SR_ERROR_HANDLE_INVALID;
+	want = SR_SUCCEEDED(r);
+	why = want ? "the installed SR runtime answers srWeaverGetPanelTiming" : leia_sr_v2_result_str(r);
+#else
+	(void)weaver;
+#endif
+	// Once per arm name; arms are string literals, a handful per process.
+	static const char *logged[8] = {};
+	for (int i = 0; i < 8; i++) {
+		if (logged[i] == arm) {
+			return want;
+		}
+		if (logged[i] == nullptr) {
+			logged[i] = arm;
+			break;
+		}
+	}
+	U_LOG_W("Leia %s target time: default %s (%s); DXR_LEIA_SR_TARGET_TIME=1|0 overrides", arm,
+	        want ? "ON" : "OFF - adaptive setLatency path", why);
+	return want;
+}
+
 uint64_t
 leia_sr_target_horizon_override_us(void)
 {
@@ -328,6 +363,12 @@ leia_sr_v2_now_us(SrInstance instance, uint64_t *out_now_us, const char *arm, st
 	}
 	*out_now_us = now_us;
 	return true;
+}
+
+bool
+leia_sr_v2_qpc_now_us(uint64_t *out_us)
+{
+	return out_us != nullptr && qpc_since_boot_us(out_us);
 }
 
 void
@@ -1781,5 +1822,60 @@ leia_win_sr_set_rescan_listener(void (*fn)(const char *reason))
 }
 
 #endif // DXR_LEIA_HAS_SR_DISPLAY_ENUM
+
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+void
+leia_sr_v2_log_prediction_info(SrWeaver weaver)
+{
+	// -1 unprobed, 0 off, 1 on. One writer per process is enough for a
+	// diagnostic: weaves of one session come from one thread at a time.
+	static std::atomic<int> state{-1};
+	static FILE *f = nullptr;
+	static LARGE_INTEGER freq = {};
+	const int st = state.load(std::memory_order_relaxed);
+	if (st == 0) {
+		return;
+	}
+	if (st < 0) {
+		const char *prefix = std::getenv("DXR_WEAVE_LATENCY_CSV");
+		if (prefix == nullptr || prefix[0] == 0) {
+			state.store(0, std::memory_order_relaxed);
+			return;
+		}
+		char path[1024];
+		std::snprintf(path, sizeof(path), "%s.pred.csv", prefix);
+		f = std::fopen(path, "w");
+		QueryPerformanceFrequency(&freq);
+		if (f == nullptr || freq.QuadPart == 0) {
+			state.store(0, std::memory_order_relaxed);
+			return;
+		}
+		std::fputs("H,us\n", f);
+		state.store(1, std::memory_order_relaxed);
+		U_LOG_W("Leia SR: per-weave prediction info -> %s (srWeaverGetPredictionInfo)", path);
+	}
+	SrPredictionInfo pi{};
+	const SrResult r = srWeaverGetPredictionInfo(weaver, &pi);
+	if (!SR_SUCCEEDED(r)) {
+		U_LOG_W("Leia SR: srWeaverGetPredictionInfo failed (%d): the installed SR runtime predates it; "
+		        "prediction info off for this process",
+		        (int)r);
+		std::fclose(f);
+		f = nullptr;
+		state.store(0, std::memory_order_relaxed);
+		return;
+	}
+	// The srGetTimeUs clock is QPC since boot in microseconds.
+	LARGE_INTEGER q = {};
+	QueryPerformanceCounter(&q);
+	const unsigned long long now_us =
+	    (unsigned long long)(q.QuadPart / freq.QuadPart) * 1000000ull +
+	    (unsigned long long)(q.QuadPart % freq.QuadPart) * 1000000ull / (unsigned long long)freq.QuadPart;
+	std::fprintf(f, "I,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", now_us, (unsigned long long)pi.weaveSampleTimeUs,
+	             (unsigned long long)pi.weavePredictedAtUs, (unsigned long long)pi.weaveTargetTimeUs,
+	             (unsigned long long)pi.predictAtSampleTimeUs, (unsigned long long)pi.predictAtPredictedAtUs,
+	             (unsigned long long)pi.predictAtTargetTimeUs);
+}
+#endif
 
 #endif // DXR_LEIA_HAS_SR_V2

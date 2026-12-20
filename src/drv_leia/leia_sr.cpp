@@ -194,7 +194,15 @@ struct leiasr
 	// quantise the very signal).
 	uint64_t forward_horizon_us = 0;
 	uint64_t forward_seen_ns = 0;
+	uint64_t forward_stamp_us = 0;       //!< QPC us (srGetTimeUs clock) when the horizon arrived; 0 = unknown
 	bool     forward_logged = false;
+	bool     target_fallback_logged = false; //!< one WARN: heuristic ran in target mode
+	// DXR_LEIA_SR_TARGET_STATS=1: per-5-s summary of the horizon pushed as the
+	// target (this arm has no predict trace). Diagnostic only.
+	int tstats_on = -1;
+	uint32_t tstats_n = 0, tstats_forward = 0;
+	double tstats_sum_us = 0.0, tstats_min_us = 0.0, tstats_max_us = 0.0;
+	uint64_t tstats_last_us = 0;
 	double   measured_ema_us = 0.0;
 
 	// --- Absolute weave target time (SR 1584; opt-in) ---------------------
@@ -208,6 +216,10 @@ struct leiasr
 	uint64_t target_pending_us = 0;         //!< the absolute target we set
 	uint64_t target_pending_horizon_us = 0; //!< the horizon it was built from
 	struct leia_sr_v2_warn_latches target_warn = {}; //!< per-weaver one-shot WARN latches
+	//! srWeaverPredictEyePositionsAt: 0 not yet asked, 1 usable, 2 not.
+	std::atomic<int> predict_at_state{0};
+	std::atomic<bool> predict_at_past_logged{false};
+	std::atomic<bool> predict_at_far_logged{false};
 
 	// --- #158 SR platform restart detection -------------------------------
 	// Reporting only on this arm. Unlike D3D11 — which rebuilds its SDK
@@ -785,7 +797,8 @@ w_target_time_available(leiasr *sr)
 	// v1 backends leave the slot NULL; the opt-in is checked before anything is
 	// touched, so default OFF means the SDK never sees a target-time call.
 	if (sr->instance_v2 == nullptr || sr->weaver == nullptr || sr->weaver_ops == nullptr ||
-	    sr->weaver_ops->set_target_time == nullptr || !leia_sr_target_time_opt_in()) {
+	    sr->weaver_ops->set_target_time == nullptr ||
+	    !leia_sr_v2_target_time_wanted(static_cast<SrWeaver>(sr->weaver), "VK")) {
 		sr->target_state = LEIA_SR_TARGET_UNAVAILABLE;
 		return false;
 	}
@@ -825,7 +838,7 @@ w_target_time_available(leiasr *sr)
  * Weave thread only. On failure the previous (sticky) target stands.
  */
 void
-w_push_target_time(leiasr *sr, uint64_t horizon_us)
+w_push_target_time(leiasr *sr, uint64_t horizon_us, uint64_t base_us)
 {
 #ifdef DXR_LEIA_HAS_SR_V2
 	// Clamp OURSELVES -- the SDK documents the same 150 ms ceiling but its
@@ -834,8 +847,12 @@ w_push_target_time(leiasr *sr, uint64_t horizon_us)
 	                             ? (uint64_t)LEIA_SR_TARGET_MAX_HORIZON_US
 	                             : horizon_us;
 
-	uint64_t now_us = 0;
-	if (!leia_sr_v2_now_us(sr->instance_v2, &now_us, "VK", &sr->target_warn)) {
+	// base_us != 0: the instant the runtime's horizon was measured from
+	// (stamped on arrival, same clock) -- the target is then the vblank the
+	// runtime computed, with no second clock read. 0: the horizon is the
+	// plug-in's own estimate, anchored to now.
+	uint64_t now_us = base_us;
+	if (now_us == 0 && !leia_sr_v2_now_us(sr->instance_v2, &now_us, "VK", &sr->target_warn)) {
 		return;
 	}
 
@@ -865,6 +882,7 @@ w_push_target_time(leiasr *sr, uint64_t horizon_us)
 #else
 	(void)sr;
 	(void)horizon_us;
+	(void)base_us;
 #endif
 }
 
@@ -1442,6 +1460,13 @@ leiasr_set_predicted_scanout(struct leiasr *leiasr, uint64_t predicted_weave_to_
 	leiasr->forward_horizon_us = predicted_weave_to_scanout_ns / 1000;
 	if (predicted_weave_to_scanout_ns > 0) {
 		leiasr->forward_seen_ns = os_monotonic_get_ns();
+#ifdef DXR_LEIA_HAS_SR_V2
+		// The runtime measured this horizon from a QPC read it made just
+		// before this call; stamp the arrival so the target is that instant.
+		if (!leia_sr_v2_qpc_now_us(&leiasr->forward_stamp_us)) {
+			leiasr->forward_stamp_us = 0;
+		}
+#endif
 	}
 }
 
@@ -1591,9 +1616,30 @@ leiasr_weave(struct leiasr *leiasr,
 				        : a * (double)leiasr->measured_r_us + (1.0 - a) * leiasr->measured_ema_us;
 				horizon_us = leiasr->measured_ema_us;
 			} else {
-				horizon_us = (double)leiasr->latency_frames_factor *
-				                 leiasr->ema_interval_ns / 1000.0 +
-				             (double)leiasr->display_term_us;
+				// Vblank contract: in target mode the instant handed to SR is
+				// the scan-out start, and SR adds the panel term (stamp-to-light)
+				// itself. The display term below is this plug-in's own stand-in
+				// for that term on the setLatency path; adding it under a target
+				// would count the panel twice.
+#ifdef DXR_LEIA_HAS_SR_V2
+				const bool target_engaged = leiasr->target_state == LEIA_SR_TARGET_AVAILABLE;
+#else
+				const bool target_engaged = false; // no target-time surface without SR v2
+#endif
+				// With no runtime horizon (the first weaves of a chain, before its
+				// frame statistics exist) the frame interval says nothing about the
+				// distance to scan-out: the first interval is start-up cost and gave
+				// a 50-60 ms first target. Under a target, ask one panel period.
+				horizon_us = target_engaged
+				                 ? (double)leiasr->display_term_us
+				                 : (double)leiasr->latency_frames_factor * leiasr->ema_interval_ns / 1000.0 +
+				                       (double)leiasr->display_term_us;
+				if (target_engaged && !leiasr->target_fallback_logged) {
+					leiasr->target_fallback_logged = true;
+					U_LOG_W("Leia VK target time: no runtime horizon for this weave - heuristic "
+					        "fallback: one panel period (%u us) as the target",
+					        (unsigned)leiasr->display_term_us);
+				}
 			}
 			if (horizon_us < (double)leiasr->latency_min_us)
 				horizon_us = (double)leiasr->latency_min_us;
@@ -1644,8 +1690,44 @@ leiasr_weave(struct leiasr *leiasr,
 			 * confirmed load-bearing by the SDK author on PR #245.
 			 */
 			if (w_target_time_available(leiasr)) {
-				w_push_target_time(leiasr, push_us);
+				w_push_target_time(leiasr, push_us, (forward_fresh) ? leiasr->forward_stamp_us : 0);
 				leiasr->last_set_latency_us = push_us;
+#ifdef DXR_LEIA_HAS_SR_V2
+				if (leiasr->tstats_on < 0) {
+					const char *e = getenv("DXR_LEIA_SR_TARGET_STATS");
+					leiasr->tstats_on = (e != nullptr && e[0] == '1') ? 1 : 0;
+				}
+				if (leiasr->tstats_on == 1) {
+					const double h = (double)push_us;
+					if (leiasr->tstats_n == 0 || h < leiasr->tstats_min_us) {
+						leiasr->tstats_min_us = h;
+					}
+					if (leiasr->tstats_n == 0 || h > leiasr->tstats_max_us) {
+						leiasr->tstats_max_us = h;
+					}
+					leiasr->tstats_sum_us += h;
+					leiasr->tstats_n++;
+					if (forward_fresh) {
+						leiasr->tstats_forward++;
+					}
+					uint64_t now_us = 0;
+					if (leia_sr_v2_qpc_now_us(&now_us)) {
+						if (leiasr->tstats_last_us == 0) {
+							leiasr->tstats_last_us = now_us;
+						} else if (now_us - leiasr->tstats_last_us >= 5000000ULL) {
+							U_LOG_W("Leia VK target stats: horizon avg %.2f ms (min %.2f, max %.2f) over "
+							        "%u weaves, %u from the runtime's forward horizon",
+							        leiasr->tstats_sum_us / leiasr->tstats_n / 1000.0,
+							        leiasr->tstats_min_us / 1000.0, leiasr->tstats_max_us / 1000.0,
+							        leiasr->tstats_n, leiasr->tstats_forward);
+							leiasr->tstats_n = 0;
+							leiasr->tstats_forward = 0;
+							leiasr->tstats_sum_us = 0.0;
+							leiasr->tstats_last_us = now_us;
+						}
+					}
+				}
+#endif
 			} else if (!deadband_applies || deadband_pass) {
 				leiasr->weaver_ops->set_latency(leiasr->weaver, push_us);
 				leiasr->last_set_latency_us = push_us;
@@ -1717,6 +1799,84 @@ leiasr_weave(struct leiasr *leiasr,
 	// horizon inside srWeaverWeave, so this reports what THIS weave predicted
 	// against. One line, once per weaver.
 	w_log_target_acceptance(leiasr);
+}
+
+bool
+leiasr_predict_eye_positions_at(struct leiasr *leiasr, uint64_t target_ns, float out_left_eye[3], float out_right_eye[3])
+{
+#ifdef DXR_LEIA_HAS_SR_V2
+	if (leiasr == nullptr || leiasr->weaver == nullptr || leiasr->weaver_ops == nullptr ||
+	    leiasr->instance_v2 == nullptr) {
+		return false;
+	}
+	int st = leiasr->predict_at_state.load(std::memory_order_relaxed);
+	if (st == 2) {
+		return false;
+	}
+	if (st == 0) {
+		static const bool off = []() {
+			const char *e = getenv("DXR_LEIA_SR_PREDICT_AT");
+			return e != nullptr && e[0] == '0';
+		}();
+		const bool no_call = leiasr->weaver_ops->predict_eye_positions_at == nullptr;
+		// The target is handed over on srGetTimeUs' clock: refuse unless that
+		// is the clock it documents (same gate as the weave's target time).
+		if (off || no_call || !leia_sr_v2_clock_gate(leiasr->instance_v2, "VK")) {
+			leiasr->predict_at_state.store(2, std::memory_order_relaxed);
+			U_LOG_W("Leia VK eyes-at: not used (%s) - the weaver's own predicted eyes are reported",
+			        off       ? "DXR_LEIA_SR_PREDICT_AT=0"
+			        : no_call ? "this weaver backend or SR SDK has no srWeaverPredictEyePositionsAt"
+			                  : "srGetTimeUs is not the documented clock");
+			return false;
+		}
+	}
+	uint64_t now_us = 0;
+	if (!leia_sr_v2_now_us(leiasr->instance_v2, &now_us, "VK", &leiasr->target_warn)) {
+		return false;
+	}
+	const int64_t ahead_us = ((int64_t)target_ns - (int64_t)os_monotonic_get_ns()) / 1000;
+	if (ahead_us <= 0 && !leiasr->predict_at_past_logged.exchange(true)) {
+		U_LOG_W("Leia VK eyes-at: asked for a time %.2f ms in the PAST - SR answers for 'now' "
+		        "(srWeaverPredictEyePositionsAt; logged once)",
+		        (double)-ahead_us / 1000.0);
+	}
+	if (ahead_us > 150000 && !leiasr->predict_at_far_logged.exchange(true)) {
+		U_LOG_W("Leia VK eyes-at: asked for %.1f ms ahead - SR stops at 150 ms "
+		        "(srWeaverPredictEyePositionsAt; logged once)",
+		        (double)ahead_us / 1000.0);
+	}
+	const uint64_t target_us = (uint64_t)((int64_t)now_us + (ahead_us > 0 ? ahead_us : 0));
+	float l_mm[3], r_mm[3];
+	const SrResult res =
+	    (SrResult)leiasr->weaver_ops->predict_eye_positions_at(leiasr->weaver, target_us, l_mm, r_mm);
+	if (st == 0) {
+		const bool usable = SR_SUCCEEDED(res);
+		leiasr->predict_at_state.store(usable ? 1 : 2, std::memory_order_relaxed);
+		if (usable) {
+			U_LOG_W("Leia VK eyes-at: srWeaverPredictEyePositionsAt in use - eyes are predicted for the "
+			        "time the runtime names (first ask: %.2f ms ahead)",
+			        (double)ahead_us / 1000.0);
+		} else {
+			U_LOG_W("Leia VK eyes-at: srWeaverPredictEyePositionsAt not available on this SR runtime "
+			        "(%s, %d) - the weaver's own predicted eyes are reported",
+			        leia_sr_v2_result_str(res), (int)res);
+		}
+	}
+	if (!SR_SUCCEEDED(res)) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		out_left_eye[i] = l_mm[i] / 1000.0f;
+		out_right_eye[i] = r_mm[i] / 1000.0f;
+	}
+	return true;
+#else
+	(void)leiasr;
+	(void)target_ns;
+	(void)out_left_eye;
+	(void)out_right_eye;
+	return false;
+#endif
 }
 
 bool

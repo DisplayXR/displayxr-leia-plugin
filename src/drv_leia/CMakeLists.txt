@@ -281,6 +281,42 @@ endif()
 # multiViewerWeave at run time, the setting is honoured and, against runtime
 # headers with the declared-list contract (runtime ADR-066 C1, v2.70.7+), the
 # device declares a third entry, the "LeiaSR multi-viewer" 3D mode.
+# Eye prediction for a caller-given scan-out time: srWeaverPredictEyePositionsAt
+# (sr_weaver.h). Header grep like the gates above; the installed SR runtime may
+# still lack the slot, which the plug-in handles at run time
+# (SR_ERROR_FUNCTION_UNSUPPORTED => the weaver's own predicted eyes, as before).
+set(LEIA_SR_PREDICT_AT_AVAILABLE FALSE)
+if(EXISTS "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h")
+    file(READ "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h" _leia_sr_pa_h)
+    if(_leia_sr_pa_h MATCHES "srWeaverPredictEyePositionsAt")
+        set(LEIA_SR_PREDICT_AT_AVAILABLE TRUE)
+    endif()
+    unset(_leia_sr_pa_h)
+endif()
+message(STATUS "SR v2 srWeaverPredictEyePositionsAt: ${LEIA_SR_PREDICT_AT_AVAILABLE}")
+# Panel timing readback: srWeaverGetPanelTiming (sr_weaver.h). Its presence in
+# the INSTALLED runtime is what turns the absolute weave target on by default
+# (see leia_sr_v2_target_time_wanted); the header grep only decides whether the
+# plug-in can ask.
+set(LEIA_SR_PANEL_TIMING_AVAILABLE FALSE)
+if(EXISTS "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h")
+    file(READ "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h" _leia_sr_pt_h)
+    if(_leia_sr_pt_h MATCHES "srWeaverGetPanelTiming")
+        set(LEIA_SR_PANEL_TIMING_AVAILABLE TRUE)
+    endif()
+    unset(_leia_sr_pt_h)
+endif()
+message(STATUS "SR v2 srWeaverGetPanelTiming: ${LEIA_SR_PANEL_TIMING_AVAILABLE}")
+# srWeaverGetPredictionInfo (LeiaSR ST-6036): which eye sample each prediction
+# used and for which instant. Diagnostics only (the per-weave .pred.csv).
+set(LEIA_SR_PREDICTION_INFO_AVAILABLE FALSE)
+if(EXISTS "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h")
+    file(STRINGS "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h" _dxr_sr_pi REGEX "srWeaverGetPredictionInfo")
+    if(_dxr_sr_pi)
+        set(LEIA_SR_PREDICTION_INFO_AVAILABLE TRUE)
+    endif()
+endif()
+message(STATUS "SR v2 srWeaverGetPredictionInfo: ${LEIA_SR_PREDICTION_INFO_AVAILABLE}")
 set(LEIA_SR_MULTI_VIEWER_AVAILABLE FALSE)
 if(LEIA_SR_MULTI_WIN_AVAILABLE
    AND EXISTS "${LEIASR_V2_SDKROOT}/include/sr/sr_viewer_tracker.h"
@@ -553,6 +589,15 @@ if(LEIA_SR_V2_AVAILABLE)
     # its probe.
     if(LEIA_SR_COMPOSE_AVAILABLE)
         target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_COMPOSE=1)
+    endif()
+    if(LEIA_SR_PREDICT_AT_AVAILABLE)
+        target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_PREDICT_AT=1)
+    endif()
+    if(LEIA_SR_PANEL_TIMING_AVAILABLE)
+        target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_PANEL_TIMING=1)
+    endif()
+    if(LEIA_SR_PREDICTION_INFO_AVAILABLE)
+        target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_PREDICTION_INFO=1)
     endif()
     if(LEIA_SR_COMPOSE_UNCHANGED_AVAILABLE)
         target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_COMPOSE_UNCHANGED=1)

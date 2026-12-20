@@ -127,11 +127,15 @@ set SR_VKSTAMP_TAG=sr-sdk-v1.36.4.17537-vkstamp
 :: 126 DisplayGetRecommendedViewScale (SR_HAS_DISPLAY_RECOMMENDED_VIEW_SCALE, q4 #974), so
 :: the per-view size comes from the explicit scale call where the runtime has it (#607 keeps
 :: the texture-size fallback for older runtimes, which answer FUNCTION_UNSUPPORTED).
-set SR_V2_TAG=sr-sdk-v2-1.40.0.3810
-set SR_V2_DIR=LeiaSR-SDK-1.40.0+3810.c4d8313a01-win64-Release
+:: 4868 = the same 1.40 line at b5a584af5 (sr-sdk-v2-1.40.0.4868, win64 only). A superset of
+:: 3810: its 127 dispatch slots (0-126) unchanged and in order, appends 127
+:: WeaverPredictEyePositionsAt, 128 WeaverGetPanelTiming, 129 WeaverGetPredictionInfo. The first
+:: two light up eye positions for a given scan-out time and the default-on absolute weave target.
+set SR_V2_TAG=sr-sdk-v2-1.40.0.4868
+set SR_V2_DIR=LeiaSR-SDK-1.40.0+4868.b5a584af51-win64-Release
 :: sha256 of the SR_V2_DIR zip -- the download is refused on a mismatch. KEEP IN SYNC
 :: with build-windows.yml (check_sr_pins.py asserts it).
-set SR_V2_SHA256=4e035f752c9bda6c20e06154e742624ee7178ce8c07b38c038cb0772d7efa321
+set SR_V2_SHA256=d77e5d44a785750a2f5622fb6cb21e59dbe38d71e5ac7ea29d8bc7a0737b426c
 set TARGET=%~1
 if "%TARGET%"=="" set TARGET=all
 

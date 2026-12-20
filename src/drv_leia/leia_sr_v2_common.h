@@ -321,6 +321,42 @@ bool
 leia_sr_target_time_opt_in(void);
 
 /*!
+ * Should THIS weaver use the absolute target? The per-weaver decision the
+ * arms gate on (the probe and the clock gate still follow it).
+ *
+ *  - `DXR_LEIA_SR_TARGET_TIME` = `1` / `true` / `on`: yes, as before.
+ *  - `DXR_LEIA_SR_TARGET_TIME` = `0` / `false` / `off`: no.
+ *  - unset: yes only when the installed SR runtime answers
+ *    `srWeaverGetPanelTiming` for this weaver. That call arrived with the
+ *    runtime generation that takes the bare scan-out instant as the target
+ *    and accounts for the panel itself, and that no longer has the 1584
+ *    state-machine defects described above; an older runtime answers
+ *    SR_ERROR_FUNCTION_UNSUPPORTED and stays on the adaptive `setLatency`
+ *    path, exactly as before this default existed.
+ *
+ * Logs the decision once per arm. @p weaver must be a live v2 weaver.
+ */
+bool
+leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm);
+
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+/*!
+ * Diagnostics: after a weave, append one row to `<DXR_WEAVE_LATENCY_CSV>.pred.csv`
+ * with what srWeaverGetPredictionInfo reports (LeiaSR ST-6036). No-op unless
+ * that variable is set (the same prefix the runtime's own CSVs use), and off
+ * for the session after the first failed call (an older SR runtime).
+ *
+ * Row: `I,now_us,weave_sample_us,weave_predicted_at_us,weave_target_us,
+ * at_sample_us,at_predicted_at_us,at_target_us`, all microseconds on the
+ * srGetTimeUs clock (QPC since boot), so they join the runtime's QPC columns.
+ * Eye-sample age at a weave = weave_predicted_at - weave_sample; a sample of 0
+ * means none yet.
+ */
+void
+leia_sr_v2_log_prediction_info(SrWeaver weaver);
+#endif
+
+/*!
  * DIAGNOSTIC ONLY: `DXR_LEIA_SR_TARGET_HORIZON_OVERRIDE_US` replaces the
  * horizon the converged push block would have handed to the TARGET branch,
  * so a run can ask for a far-forward target (e.g. 140000) and the predict-trace
@@ -396,6 +432,18 @@ leia_sr_v2_clock_gate_last_delta(int64_t *out_delta_us);
  */
 bool
 leia_sr_v2_now_us(SrInstance instance, uint64_t *out_now_us, const char *arm, struct leia_sr_v2_warn_latches *w);
+
+/*!
+ * This process's QPC in microseconds since boot: the clock `srGetTimeUs`
+ * documents and the clock gate verifies (delta 0 us), read without an SDK call.
+ *
+ * Used to stamp the moment the runtime's forward horizon ARRIVES
+ * (`set_predicted_scanout`), so the absolute target is `stamp + horizon` -- the
+ * vblank the runtime computed -- rather than `clock-at-push + horizon`, which
+ * moves the instant later by however long the plug-in took to reach the push.
+ */
+bool
+leia_sr_v2_qpc_now_us(uint64_t *out_us);
 
 /*!
  * One-shot acceptance log for the first target a weaver accepts.
