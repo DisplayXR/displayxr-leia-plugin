@@ -281,7 +281,13 @@ env:
   # default (CNSDK #805), and a start-up jump of the viewer position is fixed (#803). API:
   # the released headers are identical to 0.10.124 apart from version.h, and
   # libleiaCore-loader.so exports the same 183 symbols. (v0.10.125 has not been pinned.)
-  CNSDK_TAG: v0.10.126
+  #
+  # 0.10.129 (cnsdk-android-0.10.129+235.5a2a2d6): the landmark model runs on the NPU by
+  # default in every process, with the CPU as fallback (CNSDK #808; debug.cnsdk.npu=0
+  # forces the CPU). API: the released headers are identical to 0.10.126 apart from
+  # version.h, and libleiaCore-loader.so exports the same 183 symbols. (v0.10.127 and
+  # v0.10.128 have not been pinned.)
+  CNSDK_TAG: v0.10.129
 
 jobs:
   Android:
