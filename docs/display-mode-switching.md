@@ -46,11 +46,11 @@ screen's **3D mode** names (runtime ADR-066 C1).
 
 The Leia plug-in declares:
 
-| Entry | Name (three entries) | Name (two entries) | Choice name | Views | Weaver multi-viewer override | Declared |
-|---|---|---|---|---|---|---|
-| 0 | `2D` | `2D` | `2d` | 1 | (lens off) | always |
-| 1 | `Default (primary viewer)` | `LeiaSR` | `default_primary_viewer` / `leiasr` | 2 | none (follows the LeiaSR system setting), or `OFF` with `MULTI_VIEWER=off` | always |
-| 2 | `Multi-viewer` | — | `multi_viewer` | 2 | `SR_MULTI_VIEWER_MODE_ON` | Windows, when the LeiaSR runtime can weave for several viewers |
+| Entry | Name (three entries) | Name (two entries) | Choice name | Views | Weaver multi-viewer override | Weaver weight policy | Declared |
+|---|---|---|---|---|---|---|---|
+| 0 | `2D` | `2D` | `2d` | 1 | (lens off) | (lens off) | always |
+| 1 | `Default (primary viewer)` | `LeiaSR` | `default_primary_viewer` / `leiasr` | 2 | none (follows the LeiaSR system setting), or `OFF` with `MULTI_VIEWER=off` | none (LeiaSR's own weights) | always |
+| 2 | `Multi-viewer` | — | `multi_viewer` | 2 | `SR_MULTI_VIEWER_MODE_ON` | `SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION` | Windows, when the LeiaSR runtime can weave for several viewers |
 
 Entry 1 is called `LeiaSR` only in a two-entry list, where there is no second 3D mode to tell it
 apart from. Entry 2 is the same atlas as entry 1 (views, scale, tiles, lens, tracking). Only the SR v2
@@ -81,19 +81,31 @@ with no swapchain change.
   (`Default (primary viewer)`, or `Multi-viewer` with `MULTI_VIEWER=on`) and the stored value
   is left in place, unused. A user who had picked multi-viewer for a screen picks `Multi-viewer`
   once more. On a two-entry list `leiasr` still matches entry 1.
-- **Which graphics APIs.** The SR **D3D11** and **Vulkan** weavers weave for several viewers.
-  The SR **D3D12** and **OpenGL** weavers weave for one: they refuse the override
-  (`SR_ERROR_FEATURE_NOT_SUPPORTED`), log one WARN per weaver, and keep weaving the primary
-  viewer. So the mode takes effect for D3D11 and Vulkan apps (and for apps the runtime weaves
-  through its D3D11 path, such as service clients); D3D12 and OpenGL apps on their own weaver
-  stay single-viewer for now. The SR capability is runtime-wide, so the entry is offered
-  whatever API an app uses.
+- **Which graphics APIs.** The installed LeiaSR runtime decides, per weaver. The SR 1.40 SDK
+  this plug-in is built with documents several viewers for the **D3D11**, **D3D12**, **OpenGL**
+  and **Vulkan** weavers. On older runtimes the D3D12 and OpenGL weavers weave for one: they
+  refuse the override (`SR_ERROR_FEATURE_NOT_SUPPORTED`), the plug-in logs one WARN per weaver,
+  and they keep weaving the primary viewer (D3D11 and Vulkan apps, and apps the runtime weaves
+  through its D3D11 path, are not affected). The SR capability is runtime-wide, so the entry is
+  offered whatever API an app uses.
 - **What it does.** With one person in front the picture is the same as `Default (primary viewer)`; the weaver's
   multi-viewer path engages with two or more tracked viewers. The app still renders one stereo
   pair. The `ON` override weaves every tracked viewer, up to four, and does not apply the
   viewer cap of the LeiaSR system setting; `Default (primary viewer)` (no override) honours the
   system setting.
   The override is per weaver, so it does not change the system setting or other apps.
+- **How viewers are weighed.** With several viewers woven, the weaver shares the picture between
+  them by weight. In `Multi-viewer` the plug-in also calls `srWeaverSetViewerWeightPolicy` with
+  `SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION`: every viewer counts the same, scaled by attention,
+  from 1 (watching the screen) down to 0.1 (looking away); always 1 with a tracker that reports
+  no attention. `Default (primary viewer)` sets no policy, so LeiaSR's own weights apply. The
+  policy is per weaver too: the LeiaSR device setting (`weight_policy`, `attention`) is never
+  written, and other applications keep it.
+  It needs a plug-in built against SR SDK 1.40.0.4928 or later (`DXR_LEIA_HAS_SR_WEIGHT_POLICY`)
+  and a LeiaSR runtime with the function. An older runtime answers
+  `SR_ERROR_FUNCTION_UNSUPPORTED`: one WARN per weaver, and `Multi-viewer` keeps weaving for
+  every viewer with the LeiaSR device's weights, as before. A weaver that refused
+  `SR_MULTI_VIEWER_MODE_ON` is never given a policy.
 - **How it reaches the weavers.** For the head device's screen, the runtime names the entry
   through the device's `OUTPUT_MODE` property (`leia_hmd_set_property`, `leia_device.c`), kept
   process-wide. A display processor made for one screen (`create_dp_*_for_screen`) is told its
@@ -101,7 +113,9 @@ with no swapchain change.
   instead. Right before each weave the weaver applies the value of its entry
   (`leia_multi_viewer_wanted` → `leia_sr_v2_apply_multiviewer`), on change only. Going back to
   `Default (primary viewer)` sets `SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG`, which removes the override; no weaver is
-  recreated. The 2D entry changes nothing (the lens is off). Weavers pinned to a simulated
+  recreated. The weight policy follows in the same call, with its own state
+  (`leia_multi_viewer_weights`, `leia_mv_weights_*`): set once `ON` is in effect, removed with
+  `SR_WEAVER_WEIGHT_POLICY_FOLLOW_CONFIG` on the way back. The 2D entry changes nothing (the lens is off). Weavers pinned to a simulated
   viewer (untracked secondary screens) are left alone, so the mode has no effect there.
 
 ### The `MULTI_VIEWER` setting (an alias)
@@ -117,7 +131,7 @@ displayxr-cli dp unset leia-sr MULTI_VIEWER    REM back to the default
 | Value | Where entry 2 is declared | Where it is not (two entries) |
 |---|---|---|
 | `system` (default) | `Default (primary viewer)` is the default 3D mode; it follows the LeiaSR system setting (SDK default `FOLLOW_CONFIG`) | the weaver follows the LeiaSR system setting |
-| `on` | `Multi-viewer` is the **default** 3D mode | `SR_MULTI_VIEWER_MODE_ON` on every weaver, when the SR runtime supports it; ignored otherwise |
+| `on` | `Multi-viewer` is the **default** 3D mode | `SR_MULTI_VIEWER_MODE_ON` on every weaver, with the same weight policy as `Multi-viewer`, when the SR runtime supports it; ignored otherwise |
 | `off` | `Default (primary viewer)` is the default 3D mode and forces `SR_MULTI_VIEWER_MODE_OFF` | `SR_MULTI_VIEWER_MODE_OFF`, when the SR runtime supports it; ignored otherwise |
 
 - **A stored per-screen 3D mode wins over the setting.** The setting only names the default
@@ -142,7 +156,8 @@ displayxr-cli dp unset leia-sr MULTI_VIEWER    REM back to the default
   On a switch: `leia_plugin: 3D mode '<name>' (entry <n>; was '<name>')` for the head device,
   `Leia <backend> DP: 3D mode '<name>' for this screen (entry <n>)` for a per-screen display
   processor, and `Leia <backend>: multi-viewer weave ON|OFF|FOLLOW_CONFIG` when a weaver takes
-  the value.
+  the value. For the weights: `Leia <backend>: viewer weights EQUAL_ATTENTION|FOLLOW_CONFIG`, or
+  `Leia <backend>: equal viewer weights unavailable -- ...` where the runtime has no policy.
 
 ## Hardware vs processing (runtime ADR-028, runtime#542)
 

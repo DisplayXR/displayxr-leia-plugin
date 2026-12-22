@@ -30,9 +30,131 @@ check_parse(const char *s, bool ok, enum leia_multi_viewer want)
 	CHECK(v == want);
 }
 
+/*
+ * One weave of one weaver, as leia_sr_v2_apply_multiviewer() does the weights:
+ * what the weaver should have, and a call only when needed. @p calls counts
+ * the calls, @p answer is what the SR runtime would say.
+ */
+static void
+weave_weights(struct leia_mv_weights_state *st,
+              uint32_t entry,
+              bool on_in_effect,
+              enum leia_mv_weights_result answer,
+              int *calls)
+{
+	const enum leia_multi_viewer wanted = leia_multi_viewer_for_entry(entry, 3, LEIA_MULTI_VIEWER_SYSTEM);
+	const enum leia_mv_weights want = leia_multi_viewer_weights(wanted, on_in_effect);
+	if (leia_mv_weights_needs_set(st, want)) {
+		(*calls)++;
+		leia_mv_weights_note(st, want, answer);
+	}
+}
+
+static void
+test_weights(void)
+{
+	const uint32_t dflt = LEIA_MV_ENTRY_3D;
+	const uint32_t multi = LEIA_MV_ENTRY_MULTI_VIEWER;
+
+	// Equal weights only with multi-viewer weaving wanted AND in effect.
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_ON, true) == LEIA_MV_WEIGHTS_EQUAL_ATTENTION);
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_ON, false) == LEIA_MV_WEIGHTS_FOLLOW_CONFIG); // refused
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_SYSTEM, false) == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_OFF, false) == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	// Leaving ON failed: the mode stays, the policy still goes.
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_SYSTEM, true) == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	CHECK(leia_multi_viewer_weights(LEIA_MULTI_VIEWER_OFF, true) == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+
+	// Default on a fresh weaver: no call, ever.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_OK, &calls);
+		}
+		CHECK(calls == 0);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	}
+	// Default -> Multi-viewer -> Default -> Multi-viewer: one call per change,
+	// and Default takes the policy away.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_OK, &calls);
+		}
+		CHECK(calls == 1);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_EQUAL_ATTENTION);
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_OK, &calls);
+		}
+		CHECK(calls == 2);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+		weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 3);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_EQUAL_ATTENTION);
+	}
+	// The mode was refused: no policy call.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		weave_weights(&st, multi, false, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 0);
+	}
+	// An SR runtime without the policy: asked once per weaver, not again on a
+	// later switch.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_UNAVAILABLE, &calls);
+		}
+		weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_UNAVAILABLE, &calls);
+		weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_UNAVAILABLE, &calls);
+		CHECK(calls == 1);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	}
+	// Another failure: not retried per frame, but once more after a switch
+	// away and back.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_FAILED, &calls);
+		}
+		CHECK(calls == 1);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+		weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 1); // nothing to take away
+		weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 2);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_EQUAL_ATTENTION);
+	}
+	// Taking the policy away failed: not retried per frame, and known to be
+	// still in effect, so Multi-viewer needs no call; the next return to
+	// Default tries again.
+	{
+		struct leia_mv_weights_state st = {0};
+		int calls = 0;
+		weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_OK, &calls);
+		for (int i = 0; i < 3; i++) {
+			weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_FAILED, &calls);
+		}
+		CHECK(calls == 2);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_EQUAL_ATTENTION);
+		weave_weights(&st, multi, true, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 2);
+		weave_weights(&st, dflt, false, LEIA_MV_WEIGHTS_OK, &calls);
+		CHECK(calls == 3);
+		CHECK(st.applied == LEIA_MV_WEIGHTS_FOLLOW_CONFIG);
+	}
+}
+
 int
 main(void)
 {
+	test_weights();
+
 	// The three words, any case, surrounding blanks ignored.
 	check_parse("system", true, LEIA_MULTI_VIEWER_SYSTEM);
 	check_parse("on", true, LEIA_MULTI_VIEWER_ON);

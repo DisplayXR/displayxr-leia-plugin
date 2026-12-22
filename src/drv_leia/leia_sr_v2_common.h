@@ -429,11 +429,20 @@ leia_sr_v2_log_target_accepted(const char *arm,
  * override, and FOLLOW_CONFIG removes it, so going back from "Multi-viewer"
  * to "Default (primary viewer)" needs no weaver recreate.
  *
- * The SR runtime decides what a backend can do: the D3D11 and Vulkan weavers
- * weave several viewers; D3D12 and GL refuse ON (SR_ERROR_FEATURE_NOT_SUPPORTED)
- * and weave the primary viewer, and a runtime that predates the function
- * answers SR_ERROR_FUNCTION_UNSUPPORTED. Either refusal is logged ONCE per
- * weaver and never retried per frame.
+ * The SR runtime decides what a backend can do: a weaver that weaves one
+ * viewer refuses ON (SR_ERROR_FEATURE_NOT_SUPPORTED; D3D12 and GL on older
+ * runtimes) and weaves the primary viewer, and a runtime that predates the
+ * function answers SR_ERROR_FUNCTION_UNSUPPORTED. Either refusal is logged
+ * ONCE per weaver and never retried per frame.
+ *
+ * While ON is in effect the weaver also gets a weight policy of its own,
+ * SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION: equal weights scaled by each
+ * viewer's screen attention (DXR_LEIA_HAS_SR_WEIGHT_POLICY, SR SDK
+ * 1.40.0.4928+). Leaving ON sets FOLLOW_CONFIG, which removes it. The rules
+ * are leia_multi_viewer_weights() / leia_mv_weights_*(), with a state apart
+ * from the mode's: an SR runtime without srWeaverSetViewerWeightPolicy, or a
+ * refusal, leaves multi-viewer weaving on with LeiaSR's own weights, and is
+ * logged once per weaver.
  * ------------------------------------------------------------------ */
 
 /*!
@@ -449,10 +458,12 @@ struct leia_sr_v2_mv_state
 	int32_t failed;    //!< mode whose set failed for another reason; not retried until the value changes
 	bool on_refused;   //!< ON refused (backend weaves one viewer): never asked again on this weaver
 	bool unsupported;  //!< SR runtime predates the function: never called again on this weaver
+	struct leia_mv_weights_state weights; //!< the weight policy's own state (leia_multi_viewer.h)
 };
 
 /*!
- * Apply the multi-viewer override to @p w if it is not in effect yet. Call
+ * Apply the multi-viewer override, and the weight policy that goes with it, to
+ * @p w where they are not in effect yet. Call
  * right before the weave, on the weave thread, with leia_multi_viewer_wanted()
  * of the weaver's entry.
  * Never throws; never logs per frame (one WARN per actual change, one per

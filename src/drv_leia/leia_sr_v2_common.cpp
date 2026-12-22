@@ -363,24 +363,10 @@ mv_mode_str(int32_t m)
 	}
 }
 
-void
-leia_sr_v2_apply_multiviewer(SrWeaver w,
-                             enum leia_multi_viewer setting,
-                             struct leia_sr_v2_mv_state *st,
-                             const char *backend)
+//! The mode half of leia_sr_v2_apply_multiviewer(): who is woven.
+static void
+mv_apply_mode(SrWeaver w, enum leia_multi_viewer setting, struct leia_sr_v2_mv_state *st, const char *backend)
 {
-	if (w == nullptr || st == nullptr) {
-		return;
-	}
-	if (st->weaver != w) {
-		// A weaver we have not touched (first weave, or a recreated weaver):
-		// it starts at the SDK default, so "follow the system" costs no call.
-		st->weaver = w;
-		st->applied = SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG;
-		st->failed = -1;
-		st->on_refused = false;
-		st->unsupported = false;
-	}
 	if (st->unsupported) {
 		return;
 	}
@@ -433,6 +419,76 @@ leia_sr_v2_apply_multiviewer(SrWeaver w,
 		U_LOG_W("Leia %s: srWeaverSetMultiViewerMode(%s) failed: %s (%d) -- not retried on this weaver",
 		        backend, mv_mode_str((int32_t)want), leia_sr_v2_result_str(r), (int)r);
 	}
+}
+
+#ifdef DXR_LEIA_HAS_SR_WEIGHT_POLICY
+//! The weights half of leia_sr_v2_apply_multiviewer(): how much each woven viewer counts.
+static void
+mv_apply_weights(SrWeaver w, enum leia_multi_viewer setting, struct leia_sr_v2_mv_state *st, const char *backend)
+{
+	const enum leia_mv_weights want =
+	    leia_multi_viewer_weights(setting, st->applied == (int32_t)SR_MULTI_VIEWER_MODE_ON);
+	if (!leia_mv_weights_needs_set(&st->weights, want)) {
+		return;
+	}
+
+	const bool equal = want == LEIA_MV_WEIGHTS_EQUAL_ATTENTION;
+	const char *name = equal ? "EQUAL_ATTENTION" : "FOLLOW_CONFIG";
+	SrResult r = SR_SUCCESS;
+	bool threw = false;
+	try {
+		r = srWeaverSetViewerWeightPolicy(w, equal ? SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION
+		                                           : SR_WEAVER_WEIGHT_POLICY_FOLLOW_CONFIG);
+	} catch (...) {
+		threw = true;
+	}
+
+	if (!threw && SR_SUCCEEDED(r)) {
+		leia_mv_weights_note(&st->weights, want, LEIA_MV_WEIGHTS_OK);
+		U_LOG_W("Leia %s: viewer weights %s", backend, name);
+		return;
+	}
+	if (!threw && equal && (r == SR_ERROR_FUNCTION_UNSUPPORTED || r == SR_ERROR_FEATURE_NOT_SUPPORTED)) {
+		leia_mv_weights_note(&st->weights, want, LEIA_MV_WEIGHTS_UNAVAILABLE);
+		U_LOG_W("Leia %s: equal viewer weights unavailable -- %s (%s); multi-viewer weaving stays on with "
+		        "LeiaSR's own weights",
+		        backend,
+		        r == SR_ERROR_FUNCTION_UNSUPPORTED
+		            ? "the installed SR runtime predates srWeaverSetViewerWeightPolicy"
+		            : "refused by the SR runtime for this backend",
+		        leia_sr_v2_result_str(r));
+		return;
+	}
+	leia_mv_weights_note(&st->weights, want, LEIA_MV_WEIGHTS_FAILED);
+	U_LOG_W("Leia %s: srWeaverSetViewerWeightPolicy(%s) %s: %s (%d) -- not retried until the 3D mode changes",
+	        backend, name, threw ? "threw" : "failed", threw ? "exception" : leia_sr_v2_result_str(r), (int)r);
+}
+#endif // DXR_LEIA_HAS_SR_WEIGHT_POLICY
+
+void
+leia_sr_v2_apply_multiviewer(SrWeaver w,
+                             enum leia_multi_viewer setting,
+                             struct leia_sr_v2_mv_state *st,
+                             const char *backend)
+{
+	if (w == nullptr || st == nullptr) {
+		return;
+	}
+	if (st->weaver != w) {
+		// A weaver we have not touched (first weave, or a recreated weaver):
+		// it starts at the SDK default, so "follow the system" costs no call.
+		st->weaver = w;
+		st->applied = SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG;
+		st->failed = -1;
+		st->on_refused = false;
+		st->unsupported = false;
+		st->weights = {};
+	}
+	// The mode first: the weight policy depends on whether ON is in effect.
+	mv_apply_mode(w, setting, st, backend);
+#ifdef DXR_LEIA_HAS_SR_WEIGHT_POLICY
+	mv_apply_weights(w, setting, st, backend);
+#endif
 }
 #endif // DXR_LEIA_HAS_SR_MULTI_VIEWER
 

@@ -139,3 +139,34 @@ leia_multi_viewer_for_entry(uint32_t entry, uint32_t entry_count, enum leia_mult
 	// "Default (primary viewer)" follows the system setting.
 	return effective == LEIA_MULTI_VIEWER_OFF ? LEIA_MULTI_VIEWER_OFF : LEIA_MULTI_VIEWER_SYSTEM;
 }
+
+enum leia_mv_weights
+leia_multi_viewer_weights(enum leia_multi_viewer wanted, bool on_in_effect)
+{
+	return (wanted == LEIA_MULTI_VIEWER_ON && on_in_effect) ? LEIA_MV_WEIGHTS_EQUAL_ATTENTION
+	                                                        : LEIA_MV_WEIGHTS_FOLLOW_CONFIG;
+}
+
+bool
+leia_mv_weights_needs_set(struct leia_mv_weights_state *st, enum leia_mv_weights want)
+{
+	if (st->has_failed && st->failed != want) {
+		st->has_failed = false; // something else is wanted now: the next change may try again
+	}
+	return !st->unavailable && !st->has_failed && want != st->applied;
+}
+
+void
+leia_mv_weights_note(struct leia_mv_weights_state *st, enum leia_mv_weights want, enum leia_mv_weights_result result)
+{
+	st->has_failed = false;
+	switch (result) {
+	case LEIA_MV_WEIGHTS_OK: st->applied = want; break;
+	case LEIA_MV_WEIGHTS_UNAVAILABLE: st->unavailable = true; break;
+	case LEIA_MV_WEIGHTS_FAILED:
+	default:
+		st->failed = want;
+		st->has_failed = true;
+		break;
+	}
+}
