@@ -418,16 +418,16 @@ leia_sr_v2_log_target_accepted(const char *arm,
  * Multi-viewer weaving (#446) -- ONE body for every backend.
  *
  * What a weaver applies is the value of the 3D entry it draws
- * (leia_multi_viewer.h, leia_multi_viewer_wanted()): "LeiaSR multi-viewer"
- * sets the weaver's override to SR_MULTI_VIEWER_MODE_ON; "LeiaSR" follows the
- * MULTI_VIEWER setting, `off` = SR_MULTI_VIEWER_MODE_OFF and `system` = the
+ * (leia_multi_viewer.h, leia_multi_viewer_wanted()): "Multi-viewer" sets the
+ * weaver's override to SR_MULTI_VIEWER_MODE_ON; "Default (primary viewer)"
+ * follows the MULTI_VIEWER setting, `off` = SR_MULTI_VIEWER_MODE_OFF and `system` = the
  * SDK default (SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG, which costs no call on a
  * fresh weaver). Where the list has no multi-viewer entry the setting alone
  * decides (`on` = ON). The override is sticky per weaver, so it is applied on
  * a weaver's first weave and on CHANGE only after that. A change is a live
  * switch of the screen's 3D mode: srWeaverSetMultiViewerMode only stores the
- * override, and FOLLOW_CONFIG removes it, so going back from "LeiaSR
- * multi-viewer" to "LeiaSR" needs no weaver recreate.
+ * override, and FOLLOW_CONFIG removes it, so going back from "Multi-viewer"
+ * to "Default (primary viewer)" needs no weaver recreate.
  *
  * The SR runtime decides what a backend can do: the D3D11 and Vulkan weavers
  * weave several viewers; D3D12 and GL refuse ON (SR_ERROR_FEATURE_NOT_SUPPORTED)

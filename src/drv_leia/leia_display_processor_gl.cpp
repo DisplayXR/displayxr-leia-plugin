@@ -2220,7 +2220,7 @@ leia_dp_gl_get_scanout_caps(struct xrt_display_processor_gl *xdp, struct xrt_dp_
 /*!
  * Appended slot set_output_entry (runtime ADR-047 Amendment 10, ADR-066 C1):
  * which entry of the plug-in's declared list (leia_multi_viewer.h: 0 = 2D,
- * 1 = "LeiaSR", 2 = "LeiaSR multi-viewer") this DP's screen shows. The two 3D
+ * 1 = "Default (primary viewer)", 2 = "Multi-viewer") this DP's screen shows. The two 3D
  * entries are the same atlas; they differ in the weaver's multi-viewer
  * override, applied before the next weave. The 2D entry changes nothing here:
  * weave vs flat blit follows the atlas grid, as before. The

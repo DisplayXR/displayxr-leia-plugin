@@ -3,7 +3,7 @@
 /*!
  * @file
  * @brief  The MULTI_VIEWER setting's parse / resolve rules (#446) and the
- *         rules of the "LeiaSR multi-viewer" 3D entry. Plain C, no SR or
+ *         rules of the "Multi-viewer" 3D entry. Plain C, no SR or
  *         runtime types; host-tested by tests/test_multi_viewer.c.
  * @ingroup drv_leia
  */
@@ -134,19 +134,8 @@ leia_multi_viewer_for_entry(uint32_t entry, uint32_t entry_count, enum leia_mult
 	if (entry == LEIA_MV_ENTRY_MULTI_VIEWER) {
 		return LEIA_MULTI_VIEWER_ON;
 	}
-	// "LeiaSR" (and anything else): the setting's system or off. `on` only
-	// names the default entry here, so a screen put back on "LeiaSR" follows
-	// the system setting.
+	// "Default (primary viewer)" (and anything else): the setting's system or
+	// off. `on` only names the default entry here, so a screen put back on
+	// "Default (primary viewer)" follows the system setting.
 	return effective == LEIA_MULTI_VIEWER_OFF ? LEIA_MULTI_VIEWER_OFF : LEIA_MULTI_VIEWER_SYSTEM;
-}
-
-const char *
-leia_multi_viewer_entry_name(uint32_t entry)
-{
-	switch (entry) {
-	case LEIA_MV_ENTRY_2D: return LEIA_MV_NAME_2D;
-	case LEIA_MV_ENTRY_3D: return LEIA_MV_NAME_3D;
-	case LEIA_MV_ENTRY_MULTI_VIEWER: return LEIA_MV_NAME_MULTI_VIEWER;
-	default: return "?";
-	}
 }

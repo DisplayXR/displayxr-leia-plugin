@@ -25,13 +25,13 @@
 #include "xrt/xrt_device.h"
 
 /*
- * The "LeiaSR multi-viewer" 3D entry (leia_multi_viewer.h): Windows only, and
+ * The "Multi-viewer" 3D entry (leia_multi_viewer.h): Windows only, and
  * only against runtime headers with the declared-list contract (runtime
  * ADR-066 C1, v2.70.7+; XRT_RENDERING_MODE_FLAG_START_UP_ONLY landed with the
  * CONFIGURED_3D_MODE property used below). Everywhere else the device is the
  * two modes it always was, with no property interface.
  */
-#include "leia_multi_viewer.h" /* the entry names (macros only here: the Linux / macOS arms do not link its .c) */
+#include "leia_multi_viewer.h" /* the entry names (macros + an inline: the Linux / macOS arms do not link its .c) */
 #if defined(_WIN32) && defined(XRT_RENDERING_MODE_FLAG_START_UP_ONLY)
 #define LEIA_HMD_HAS_3D_ENTRIES 1
 #endif
@@ -431,17 +431,17 @@ leia_hmd_fill_rendering_modes(struct xrt_rendering_mode *out_modes, uint32_t ent
 	out_modes[0].tile_rows = 1;
 	out_modes[0].mode_flags = 0;
 
-	// Entry 1: LeiaSR (two views, 2×1 tile atlas, scale from the ONE derivation in
+	// Entry 1: "LeiaSR", or "Default (primary viewer)" in a three-entry list
+	// (two views, 2×1 tile atlas, scale from the ONE derivation in
 	// leia_view_scale_get() — the same pair leia_plugin_get_display_info() reports
 	// as recommended_view_scale_x/y, never a second hardcoded number).
 	// Consumes live SR eye tracking → HAS_TRACKING (#441 ABI v3).
-	// Entry 2 (Windows, when offered): LeiaSR multi-viewer. The same atlas —
+	// Entry 2 (Windows, when offered): "Multi-viewer". The same atlas —
 	// views, scale, tiles, lens and tracking — woven for every tracked viewer,
 	// so the runtime switches between the two live (no START_UP_ONLY flag).
 	for (uint32_t i = LEIA_MODE_3D; i < n; i++) {
 		out_modes[i].mode_index = i;
-		snprintf(out_modes[i].mode_name, XRT_DEVICE_NAME_LEN, "%s",
-		         i == LEIA_MODE_3D ? LEIA_MV_NAME_3D : LEIA_MV_NAME_MULTI_VIEWER);
+		snprintf(out_modes[i].mode_name, XRT_DEVICE_NAME_LEN, "%s", leia_multi_viewer_entry_name(i, n));
 		out_modes[i].view_count = 2;
 		leia_view_scale_get(&out_modes[i].view_scale_x, &out_modes[i].view_scale_y);
 		out_modes[i].hardware_display_3d = true;
@@ -455,7 +455,7 @@ leia_hmd_fill_rendering_modes(struct xrt_rendering_mode *out_modes, uint32_t ent
 /*
  *
  * Generic property interface. Installed only on a device that declares the
- * "LeiaSR multi-viewer" entry: the runtime then names, in this table's own
+ * "Multi-viewer" entry: the runtime then names, in this table's own
  * numbering, the entry its 3D slot is mapped to (runtime ADR-066 C1).
  *
  */
@@ -594,11 +594,12 @@ leia_hmd_create(void)
 	snprintf(hmd->base.serial, XRT_DEVICE_NAME_LEN, "leia_display_0");
 
 	// Rendering modes: mode 0 = 2D and mode 1 = "LeiaSR" on every platform. On
-	// Windows a third entry, "LeiaSR multi-viewer" (#446), follows when the
+	// Windows a third entry, "Multi-viewer" (#446), follows when the
 	// installed LeiaSR runtime weaves for several viewers (decided by
 	// leia_plugin.c right before this call) and the runtime headers carry the
-	// declared-list contract (runtime ADR-066 C1): apps still see two modes,
-	// and the runtime maps its 3D slot to the entry the screen's "3D mode"
+	// declared-list contract (runtime ADR-066 C1), and mode 1 is then named
+	// "Default (primary viewer)" (leia_multi_viewer_entry_name()). Apps still
+	// see two modes, and the runtime maps its 3D slot to the entry the screen's "3D mode"
 	// names. Otherwise multi-viewer weaving is only the MULTI_VIEWER setting
 	// (leia_multi_viewer.h), as it has been since the two-mode contract
 	// (displayxr-runtime#2766).
@@ -620,7 +621,7 @@ leia_hmd_create(void)
 	// app starts in (runtime ADR-065 Amendment 1, runtime #2857): it starts every
 	// app in slot 1 and maps slot 1 to the screen's chosen 3D entry from
 	// CONFIGURED_3D_MODE / the stored choice, so the index written here never
-	// picks between "LeiaSR" and "LeiaSR multi-viewer".
+	// picks between "Default (primary viewer)" and "Multi-viewer".
 	hmd->base.hmd->active_rendering_mode_index = LEIA_MODE_3D;
 
 	// Head pose input.
