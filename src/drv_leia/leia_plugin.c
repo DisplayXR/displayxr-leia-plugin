@@ -162,8 +162,9 @@ leia_multi_viewer_set_head_entry(uint32_t entry)
 	const uint32_t next = leia_multi_viewer_latch_entry(cur, entry, leia_multi_viewer_declared_entries());
 	if (next != cur) {
 		InterlockedExchange(&g_leia_mv_head_entry, (LONG)next);
-		U_LOG_W("leia_plugin: 3D mode '%s' (entry %u; was '%s')", leia_multi_viewer_entry_name(next), next,
-		        leia_multi_viewer_entry_name(cur));
+		const uint32_t count = leia_multi_viewer_declared_entries();
+		U_LOG_W("leia_plugin: 3D mode '%s' (entry %u; was '%s')", leia_multi_viewer_entry_name(next, count),
+		        next, leia_multi_viewer_entry_name(cur, count));
 	}
 }
 
@@ -173,7 +174,7 @@ leia_multi_viewer_dp_entry(uint32_t current, uint32_t incoming, const char *back
 	const uint32_t next = leia_multi_viewer_latch_entry(current, incoming, leia_multi_viewer_declared_entries());
 	if (next != current) {
 		U_LOG_W("Leia %s DP: 3D mode '%s' for this screen (entry %u)", backend,
-		        leia_multi_viewer_entry_name(next), next);
+		        leia_multi_viewer_entry_name(next, leia_multi_viewer_declared_entries()), next);
 	}
 	return next;
 }
@@ -225,7 +226,7 @@ leia_plugin_read_multi_viewer(bool *out_set, bool warn)
  * any display processor or weaver exists for it. Called after the SR client
  * DLLs are bound (the capability query reaches SR).
  *
- * The list has the "LeiaSR multi-viewer" entry when this build and the
+ * The list has the "Multi-viewer" entry when this build and the
  * installed SR runtime can weave for several viewers and the runtime headers
  * carry the declared-list contract; MULTI_VIEWER=on then names the default 3D
  * entry. Otherwise the list is 2D + LeiaSR and the setting is the only switch,
@@ -273,7 +274,7 @@ leia_plugin_resolve_multi_viewer(void)
 	        leia_multi_viewer_name(leia_multi_viewer_active()), leia_multi_viewer_name(setting),
 	        set ? "" : ", default", count,
 	        count > LEIA_MV_ENTRY_MULTI_VIEWER ? " ('" LEIA_MV_NAME_MULTI_VIEWER "' offered)" : "",
-	        leia_multi_viewer_entry_name(entry));
+	        leia_multi_viewer_entry_name(entry, count));
 }
 
 uint32_t
@@ -1328,7 +1329,7 @@ static struct xrt_plugin_iface g_leia_iface = {
     .get_setting_status = leia_plugin_get_setting_status,
 #endif
 #if LEIA_HAS_ENTRY_CONTRACT
-    /* ADR-066 C1 / ADR-047 Amendment 10: the per-monitor 3D-mode list ("LeiaSR multi-viewer"). */
+    /* ADR-066 C1 / ADR-047 Amendment 10: the per-monitor 3D-mode list ("Multi-viewer"). */
     .get_rendering_modes_for_monitor = leia_plugin_get_rendering_modes_for_monitor,
 #endif
 };

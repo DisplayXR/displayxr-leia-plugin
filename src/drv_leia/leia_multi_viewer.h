@@ -3,30 +3,41 @@
 /*!
  * @file
  * @brief  Multi-viewer weaving on the Windows SR v2 weavers (#446): the
- *         "LeiaSR multi-viewer" 3D mode and the MULTI_VIEWER setting.
+ *         "Multi-viewer" 3D mode and the MULTI_VIEWER setting.
  *
- * Multi-viewer weaving is the same atlas as "LeiaSR" (two views, 2x1) with the
- * weaver told to weave for every tracked viewer. It is offered two ways:
+ * Multi-viewer weaving is the same atlas as the plain 3D mode (two views, 2x1)
+ * with the weaver told to weave for every tracked viewer. It is offered two
+ * ways:
  *
  * 1. As a 3D MODE (runtime ADR-066 C1, runtime v2.70.7+). When the installed
  *    LeiaSR runtime reports multi-viewer weaving, the plug-in declares three
  *    rendering-mode entries instead of two:
  *
- *    | entry | name                | views | weaver override                    |
- *    |-------|---------------------|-------|------------------------------------|
- *    | 0     | 2D                  | 1     | (lens off)                         |
- *    | 1     | LeiaSR              | 2     | none, or OFF with MULTI_VIEWER=off |
- *    | 2     | LeiaSR multi-viewer | 2     | ON                                 |
+ *    | entry | name                     | choice name            | views | weaver override                    |
+ *    |-------|--------------------------|------------------------|-------|------------------------------------|
+ *    | 0     | 2D                       | 2d                     | 1     | (lens off)                         |
+ *    | 1     | Default (primary viewer) | default_primary_viewer | 2     | none, or OFF with MULTI_VIEWER=off |
+ *    | 2     | Multi-viewer             | multi_viewer           | 2     | ON                                 |
  *
  *    Apps still see two modes (0 = 2D, 1 = 3D). Which entry the 3D slot shows
  *    is the screen's "3D mode": the DisplayXR Dashboard's picker, or
  *
- *        displayxr-cli dp mode set leiasr_multi_viewer --screen <key>
+ *        displayxr-cli dp mode set multi_viewer --screen <key>
  *
- *    The two 3D entries have the same view count, scale and tiles, so the
- *    switch applies live to running apps. On a machine whose LeiaSR runtime
- *    does not report multi-viewer weaving, and on a build against runtime
- *    headers older than v2.70.7, the list is the two entries it always was.
+ *    "Default (primary viewer)" sets no weaver override: it follows LeiaSR's
+ *    own choice (the LeiaSR device setting). The two 3D entries have the
+ *    same view count, scale and tiles, so the switch applies live to running
+ *    apps. On a machine whose LeiaSR runtime does not report multi-viewer
+ *    weaving, and on a build against runtime headers older than v2.70.7, the
+ *    list is the two entries it always was: 2D and "LeiaSR".
+ *
+ *    The entries were named "LeiaSR" and "LeiaSR multi-viewer" (choice names
+ *    `leiasr`, `leiasr_multi_viewer`) in plug-in releases before the rename.
+ *    The runtime matches a stored choice by its name only, so an old stored
+ *    choice names no entry of a three-entry list: that screen gets the
+ *    plug-in's default 3D entry (leia_multi_viewer_default_entry()) until the
+ *    user picks a mode again. A two-entry list still calls entry 1 "LeiaSR",
+ *    so `leiasr` keeps matching there.
  *
  * 2. As the MULTI_VIEWER SETTING, kept as an alias:
  *
@@ -36,15 +47,17 @@
  *    the hosting process's environment wins over the per-user store, which
  *    wins over the machine store). Values:
  *
- *    - `system` (default): "LeiaSR" follows the LeiaSR system setting (no
- *      override call).
- *    - `on`: "LeiaSR multi-viewer" is the DEFAULT 3D mode of a screen with no
+ *    - `system` (default): "Default (primary viewer)" (or "LeiaSR" in a
+ *      two-entry list) follows the LeiaSR system setting (no override call).
+ *    - `on`: "Multi-viewer" is the DEFAULT 3D mode of a screen with no
  *      stored choice. Where the mode list has two entries (see above), it
  *      forces multi-viewer weaving on, as before.
- *    - `off`: "LeiaSR" forces multi-viewer weaving off.
+ *    - `off`: "Default (primary viewer)" (or "LeiaSR") forces multi-viewer
+ *      weaving off.
  *
  *    A stored per-screen 3D mode wins over the setting: with `on` and
- *    "LeiaSR" chosen for a screen, that screen follows the system setting.
+ *    "Default (primary viewer)" chosen for a screen, that screen follows the
+ *    system setting.
  *
  * When this build's SR SDK or the installed SR runtime cannot weave for more
  * than one viewer, a non-default value is ignored with one WARN at device
@@ -73,8 +86,8 @@ extern "C" {
 #define LEIA_MULTI_VIEWER_DEFAULT "system"
 //! One line of help for `displayxr-cli dp options leia-sr` (enum: the words).
 #define LEIA_MULTI_VIEWER_HELP                                                                                         \
-	"system|on|off -- multi-viewer weaving: follow the LeiaSR system setting, make 'LeiaSR multi-viewer' the "   \
-	"default 3D mode, or force it off in 'LeiaSR' (Windows SR v2 weavers)"
+	"system|on|off -- multi-viewer weaving: follow the LeiaSR system setting, make 'Multi-viewer' the default "  \
+	"3D mode, or force it off in 'Default (primary viewer)' (Windows SR v2 weavers)"
 
 /*!
  * The MULTI_VIEWER values. Numeric values are internal only (never stored).
@@ -118,21 +131,28 @@ leia_multi_viewer_name(enum leia_multi_viewer v);
 
 //! Declared entry 0: the flat 2D entry.
 #define LEIA_MV_ENTRY_2D 0u
-//! Declared entry 1: "LeiaSR".
+//! Declared entry 1: "Default (primary viewer)" in a three-entry list,
+//! "LeiaSR" in a two-entry list.
 #define LEIA_MV_ENTRY_3D 1u
-//! Declared entry 2: "LeiaSR multi-viewer", only in a three-entry list.
+//! Declared entry 2: "Multi-viewer", only in a three-entry list.
 #define LEIA_MV_ENTRY_MULTI_VIEWER 2u
 
-//! The entry names apps and the Dashboard see. The runtime's choice names
-//! (`dp mode set <name>`) are their slugs: `leiasr`, `leiasr_multi_viewer`.
+//! The entry names apps and the Dashboard see (leia_multi_viewer_entry_name()).
+//! The runtime's choice names (`dp mode set <name>`) are their slugs: `2d`,
+//! `leiasr` (two entries); `default_primary_viewer`, `multi_viewer` (three).
 #define LEIA_MV_NAME_2D "2D"
+//! Entry 1 of a two-entry list: no second 3D mode to tell it apart from.
 #define LEIA_MV_NAME_3D "LeiaSR"
-#define LEIA_MV_NAME_MULTI_VIEWER "LeiaSR multi-viewer"
+//! Entry 1 of a three-entry list: no weaver override (the LeiaSR setting).
+#define LEIA_MV_NAME_DEFAULT "Default (primary viewer)"
+//! Entry 2 of a three-entry list: weaves for every tracked viewer.
+#define LEIA_MV_NAME_MULTI_VIEWER "Multi-viewer"
 
 /*!
- * How many rendering-mode entries the plug-in declares: 3 (2D, LeiaSR, LeiaSR
- * multi-viewer) when the SR runtime weaves for several viewers AND the runtime
- * headers carry the declared-list contract, else 2 (2D, LeiaSR), as before.
+ * How many rendering-mode entries the plug-in declares: 3 (2D, Default
+ * (primary viewer), Multi-viewer) when the SR runtime weaves for several
+ * viewers AND the runtime headers carry the declared-list contract, else 2
+ * (2D, LeiaSR), as before.
  *
  * @param weave_supported     This build's SR SDK has multi-viewer weaving and
  *                            the installed SR runtime reports it.
@@ -144,8 +164,8 @@ leia_multi_viewer_entry_count(bool weave_supported, bool has_entry_contract);
 
 /*!
  * The entry the plug-in's own configuration puts in the 3D slot of a screen
- * with no stored choice: "LeiaSR multi-viewer" for MULTI_VIEWER=on in a
- * three-entry list, else "LeiaSR".
+ * with no stored choice (or a stored choice that names no entry): entry 2
+ * ("Multi-viewer") for MULTI_VIEWER=on in a three-entry list, else entry 1.
  */
 uint32_t
 leia_multi_viewer_default_entry(enum leia_multi_viewer setting, uint32_t entry_count);
@@ -167,16 +187,32 @@ leia_multi_viewer_latch_entry(uint32_t current, uint32_t incoming, uint32_t entr
  * @param effective    leia_multi_viewer_effective() of the setting.
  *
  * In a two-entry list the setting decides, as before. In a three-entry list
- * "LeiaSR multi-viewer" is ON whatever the setting says, and "LeiaSR" is the
- * setting's `system` or `off`; with the setting `on` (which only names the
- * default entry there) "LeiaSR" follows the system setting.
+ * "Multi-viewer" is ON whatever the setting says, and "Default (primary
+ * viewer)" is the setting's `system` or `off`; with the setting `on` (which
+ * only names the default entry there) "Default (primary viewer)" follows the
+ * system setting.
  */
 enum leia_multi_viewer
 leia_multi_viewer_for_entry(uint32_t entry, uint32_t entry_count, enum leia_multi_viewer effective);
 
-//! "2D" / "LeiaSR" / "LeiaSR multi-viewer", "?" for anything else.
-const char *
-leia_multi_viewer_entry_name(uint32_t entry);
+/*!
+ * The declared name of @p entry in a list of @p entry_count entries: "2D";
+ * then "Default (primary viewer)" and "Multi-viewer" in a three-entry list,
+ * or "LeiaSR" in a shorter one; "?" for an entry the list does not have.
+ * Inline: leia_device.c fills the list with it on every arm, and the Linux /
+ * macOS arms do not link leia_multi_viewer.c.
+ */
+static inline const char *
+leia_multi_viewer_entry_name(uint32_t entry, uint32_t entry_count)
+{
+	const bool three = entry_count > LEIA_MV_ENTRY_MULTI_VIEWER;
+	switch (entry) {
+	case LEIA_MV_ENTRY_2D: return LEIA_MV_NAME_2D;
+	case LEIA_MV_ENTRY_3D: return three ? LEIA_MV_NAME_DEFAULT : LEIA_MV_NAME_3D;
+	case LEIA_MV_ENTRY_MULTI_VIEWER: return three ? LEIA_MV_NAME_MULTI_VIEWER : "?";
+	default: return "?";
+	}
+}
 
 
 /*

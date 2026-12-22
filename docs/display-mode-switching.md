@@ -37,7 +37,7 @@ is shaped as a *request* (returning `XR_SUCCESS` on acceptance, not on physical 
 On Android, `leia_core_set_backlight` is direct: enabling the backlight engages the lightfield
 optics, disabling it returns the panel to conventional 2D.
 
-## Rendering modes; "LeiaSR multi-viewer" is a second 3D mode (Windows)
+## Rendering modes; "Multi-viewer" is a second 3D mode (Windows)
 
 Apps always see two rendering modes: **mode 0 = 2D** (one view, 1×1, lens off) and **mode 1 =
 3D** (two views, 2×1). That is the runtime's two-slot contract (runtime ADR-065). Behind it, a
@@ -46,13 +46,14 @@ screen's **3D mode** names (runtime ADR-066 C1).
 
 The Leia plug-in declares:
 
-| Entry | Name | Views | Weaver multi-viewer override | Declared |
-|---|---|---|---|---|
-| 0 | `2D` | 1 | (lens off) | always |
-| 1 | `LeiaSR` | 2 | none (follows the LeiaSR system setting), or `OFF` with `MULTI_VIEWER=off` | always |
-| 2 | `LeiaSR multi-viewer` | 2 | `SR_MULTI_VIEWER_MODE_ON` | Windows, when the LeiaSR runtime can weave for several viewers |
+| Entry | Name (three entries) | Name (two entries) | Choice name | Views | Weaver multi-viewer override | Declared |
+|---|---|---|---|---|---|---|
+| 0 | `2D` | `2D` | `2d` | 1 | (lens off) | always |
+| 1 | `Default (primary viewer)` | `LeiaSR` | `default_primary_viewer` / `leiasr` | 2 | none (follows the LeiaSR system setting), or `OFF` with `MULTI_VIEWER=off` | always |
+| 2 | `Multi-viewer` | — | `multi_viewer` | 2 | `SR_MULTI_VIEWER_MODE_ON` | Windows, when the LeiaSR runtime can weave for several viewers |
 
-Entry 2 is the same atlas as entry 1 (views, scale, tiles, lens, tracking). Only the SR v2
+Entry 1 is called `LeiaSR` only in a two-entry list, where there is no second 3D mode to tell it
+apart from. Entry 2 is the same atlas as entry 1 (views, scale, tiles, lens, tracking). Only the SR v2
 weaver's option differs, so the runtime switches between the two **live**, under running apps,
 with no swapchain change.
 
@@ -66,13 +67,20 @@ with no swapchain change.
 
   ```bat
   displayxr-cli dp mode list                                       REM each screen's choices
-  displayxr-cli dp mode set leiasr_multi_viewer --screen <key>     REM applies now
-  displayxr-cli dp mode set leiasr --screen <key>
+  displayxr-cli dp mode set multi_viewer --screen <key>            REM applies now
+  displayxr-cli dp mode set default_primary_viewer --screen <key>
   displayxr-cli dp mode reset --screen <key>                       REM back to the default
   ```
 
-  The choice names are the runtime's slugs of the entry names: `leiasr`, `leiasr_multi_viewer`.
-  The choice is stored by the runtime, per screen.
+  The choice names are the runtime's slugs of the entry names: `default_primary_viewer`,
+  `multi_viewer`. The choice is stored by the runtime, per screen.
+- **Choices stored before the rename.** Plug-in releases before the rename called the two 3D
+  entries `LeiaSR` and `LeiaSR multi-viewer` (choice names `leiasr`, `leiasr_multi_viewer`). The
+  runtime matches a stored choice by the entry's name and nothing else, so such a choice names
+  no entry of the three-entry list: the screen falls back to the plug-in's default 3D entry
+  (`Default (primary viewer)`, or `Multi-viewer` with `MULTI_VIEWER=on`) and the stored value
+  is left in place, unused. A user who had picked multi-viewer for a screen picks `Multi-viewer`
+  once more. On a two-entry list `leiasr` still matches entry 1.
 - **Which graphics APIs.** The SR **D3D11** and **Vulkan** weavers weave for several viewers.
   The SR **D3D12** and **OpenGL** weavers weave for one: they refuse the override
   (`SR_ERROR_FEATURE_NOT_SUPPORTED`), log one WARN per weaver, and keep weaving the primary
@@ -80,10 +88,11 @@ with no swapchain change.
   through its D3D11 path, such as service clients); D3D12 and OpenGL apps on their own weaver
   stay single-viewer for now. The SR capability is runtime-wide, so the entry is offered
   whatever API an app uses.
-- **What it does.** With one person in front the picture is the same as `LeiaSR`; the weaver's
+- **What it does.** With one person in front the picture is the same as `Default (primary viewer)`; the weaver's
   multi-viewer path engages with two or more tracked viewers. The app still renders one stereo
   pair. The `ON` override weaves every tracked viewer, up to four, and does not apply the
-  viewer cap of the LeiaSR system setting; `LeiaSR` (no override) honours the system setting.
+  viewer cap of the LeiaSR system setting; `Default (primary viewer)` (no override) honours the
+  system setting.
   The override is per weaver, so it does not change the system setting or other apps.
 - **How it reaches the weavers.** For the head device's screen, the runtime names the entry
   through the device's `OUTPUT_MODE` property (`leia_hmd_set_property`, `leia_device.c`), kept
@@ -91,7 +100,7 @@ with no swapchain change.
   own entry through its `set_output_entry` slot (D3D11, D3D12, GL, Vulkan) and uses that
   instead. Right before each weave the weaver applies the value of its entry
   (`leia_multi_viewer_wanted` → `leia_sr_v2_apply_multiviewer`), on change only. Going back to
-  `LeiaSR` sets `SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG`, which removes the override; no weaver is
+  `Default (primary viewer)` sets `SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG`, which removes the override; no weaver is
   recreated. The 2D entry changes nothing (the lens is off). Weavers pinned to a simulated
   viewer (untracked secondary screens) are left alone, so the mode has no effect there.
 
@@ -107,12 +116,12 @@ displayxr-cli dp unset leia-sr MULTI_VIEWER    REM back to the default
 
 | Value | Where entry 2 is declared | Where it is not (two entries) |
 |---|---|---|
-| `system` (default) | `LeiaSR` is the default 3D mode; it follows the LeiaSR system setting (SDK default `FOLLOW_CONFIG`) | the weaver follows the LeiaSR system setting |
-| `on` | `LeiaSR multi-viewer` is the **default** 3D mode | `SR_MULTI_VIEWER_MODE_ON` on every weaver, when the SR runtime supports it; ignored otherwise |
-| `off` | `LeiaSR` is the default 3D mode and forces `SR_MULTI_VIEWER_MODE_OFF` | `SR_MULTI_VIEWER_MODE_OFF`, when the SR runtime supports it; ignored otherwise |
+| `system` (default) | `Default (primary viewer)` is the default 3D mode; it follows the LeiaSR system setting (SDK default `FOLLOW_CONFIG`) | the weaver follows the LeiaSR system setting |
+| `on` | `Multi-viewer` is the **default** 3D mode | `SR_MULTI_VIEWER_MODE_ON` on every weaver, when the SR runtime supports it; ignored otherwise |
+| `off` | `Default (primary viewer)` is the default 3D mode and forces `SR_MULTI_VIEWER_MODE_OFF` | `SR_MULTI_VIEWER_MODE_OFF`, when the SR runtime supports it; ignored otherwise |
 
 - **A stored per-screen 3D mode wins over the setting.** The setting only names the default
-  for a screen with no choice. With `on` and `LeiaSR` chosen for a screen, that screen follows
+  for a screen with no choice. With `on` and `Default (primary viewer)` chosen for a screen, that screen follows
   the system setting.
 - **How it is read.** Only through the runtime's `host->get_setting("leia-sr", "MULTI_VIEWER")`
   (ADR-054 decision 7), so the runtime's precedence applies: `DXR_DP_LEIA_SR_MULTI_VIEWER` in the
@@ -129,7 +138,7 @@ displayxr-cli dp unset leia-sr MULTI_VIEWER    REM back to the default
   `multiViewerWeave`, a non-default value is ignored with one WARN at device creation, and
   `displayxr-cli dp options` reports the setting as not supported here.
 - **Log lines.** At device creation:
-  `leia_plugin: multi-viewer weave: <value> (MULTI_VIEWER <value>[, default]); <n> rendering modes[ ('LeiaSR multi-viewer' offered)], default 3D mode '<name>'`.
+  `leia_plugin: multi-viewer weave: <value> (MULTI_VIEWER <value>[, default]); <n> rendering modes[ ('Multi-viewer' offered)], default 3D mode '<name>'`.
   On a switch: `leia_plugin: 3D mode '<name>' (entry <n>; was '<name>')` for the head device,
   `Leia <backend> DP: 3D mode '<name>' for this screen (entry <n>)` for a per-screen display
   processor, and `Leia <backend>: multi-viewer weave ON|OFF|FOLLOW_CONFIG` when a weaver takes

@@ -1044,8 +1044,8 @@ w_weave(leiasr_d3d12 *sr)
 #endif
 #ifdef DXR_LEIA_HAS_SR_MULTI_VIEWER
 		// #446: the multi-viewer override of the 3D entry this weaver draws
-		// ("LeiaSR multi-viewer" = ON; "LeiaSR" = the MULTI_VIEWER setting: off
-		// = OFF, system = the SDK default), applied on this weaver's first weave
+		// ("Multi-viewer" = ON; "Default (primary viewer)" = the MULTI_VIEWER
+		// setting: off = OFF, system = the SDK default), applied on this weaver's first weave
 		// and on change only, right before the weave that uses it. A weaver pinned to a
 		// simulated viewer (an untracked secondary screen) has no tracked
 		// viewers to add and is left alone.
