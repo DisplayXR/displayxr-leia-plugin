@@ -59,6 +59,18 @@
  *    "Default (primary viewer)" chosen for a screen, that screen follows the
  *    system setting.
  *
+ * WEIGHTS. When several viewers are woven, the SR weaver shares the picture
+ * between them by weight. Every weaver that weaves with the value ON (the
+ * "Multi-viewer" entry, or MULTI_VIEWER=on in a two-entry list) also asks for
+ * equal weights scaled by screen attention: a viewer who looks away counts
+ * less than one who watches the screen
+ * (SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION, srWeaverSetViewerWeightPolicy).
+ * "Default (primary viewer)" sets no weight policy: LeiaSR's own weights
+ * apply. The policy is per weaver, so the device's LeiaSR setting and other
+ * applications are not touched. An SR runtime without the function keeps
+ * multi-viewer weaving on with the weights of the LeiaSR device setting. See
+ * leia_multi_viewer_weights() and struct leia_mv_weights_state.
+ *
  * When this build's SR SDK or the installed SR runtime cannot weave for more
  * than one viewer, a non-default value is ignored with one WARN at device
  * creation (leia_multi_viewer_effective()).
@@ -194,6 +206,67 @@ leia_multi_viewer_latch_entry(uint32_t current, uint32_t incoming, uint32_t entr
  */
 enum leia_multi_viewer
 leia_multi_viewer_for_entry(uint32_t entry, uint32_t entry_count, enum leia_multi_viewer effective);
+
+/*
+ *
+ * How the woven viewers are weighed. Pure rules.
+ *
+ */
+
+/*!
+ * The weight policy of one weaver. Numeric values are internal only.
+ */
+enum leia_mv_weights
+{
+	LEIA_MV_WEIGHTS_FOLLOW_CONFIG = 0,   //!< no policy of ours: LeiaSR's own weights
+	LEIA_MV_WEIGHTS_EQUAL_ATTENTION = 1, //!< every viewer equal, scaled by screen attention
+};
+
+//! What the SR runtime answered to setting a policy.
+enum leia_mv_weights_result
+{
+	LEIA_MV_WEIGHTS_OK = 0,          //!< in effect
+	LEIA_MV_WEIGHTS_UNAVAILABLE = 1, //!< the runtime or this backend has no weight policy
+	LEIA_MV_WEIGHTS_FAILED = 2,      //!< any other failure
+};
+
+/*!
+ * One weaver's weight-policy bookkeeping, separate from the multi-viewer
+ * mode's: a refused policy never changes the mode. Zero = a fresh weaver
+ * (LeiaSR's own weights, nothing refused); zero it again for a recreated one.
+ */
+struct leia_mv_weights_state
+{
+	enum leia_mv_weights applied; //!< in effect on the weaver
+	enum leia_mv_weights failed;  //!< valid when has_failed: not retried until the wanted value changes
+	bool has_failed;
+	bool unavailable; //!< never asked again on this weaver
+};
+
+/*!
+ * The weight policy a weaver should have: EQUAL_ATTENTION only while
+ * multi-viewer weaving is both wanted and in effect, else FOLLOW_CONFIG (so
+ * leaving "Multi-viewer" removes the policy, and a weaver whose runtime
+ * refused ON never gets one).
+ *
+ * @param wanted        The value the weaver was asked to apply.
+ * @param on_in_effect  The SR runtime accepted ON on this weaver.
+ */
+enum leia_mv_weights
+leia_multi_viewer_weights(enum leia_multi_viewer wanted, bool on_in_effect);
+
+/*!
+ * Must the weaver be told @p want now? False when it is in effect, when it
+ * failed and nothing else was wanted since, and once the policy is known to be
+ * unavailable. So: no call on a fresh weaver that follows LeiaSR, none per
+ * frame. Ask on every weave: a change of @p want forgets an earlier failure.
+ */
+bool
+leia_mv_weights_needs_set(struct leia_mv_weights_state *st, enum leia_mv_weights want);
+
+//! Record the answer to setting @p want.
+void
+leia_mv_weights_note(struct leia_mv_weights_state *st, enum leia_mv_weights want, enum leia_mv_weights_result result);
 
 /*!
  * The declared name of @p entry in a list of @p entry_count entries: "2D";

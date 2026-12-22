@@ -570,7 +570,7 @@ leia_win_sr_probe_external_routing(void);
  * (SrMultiViewerCapabilities::multiViewerWeave, chained on the runtime
  * capabilities in a query of its OWN, so an older runtime cannot cost any
  * other capability answer)? Runtime-wide: the D3D11 and Vulkan weavers honour
- * it, the D3D12 and GL weavers refuse the ON override and weave one viewer.
+ * it, a weaver of an older runtime (D3D12, GL) can refuse the ON override and weave one viewer.
  *
  * Asked on the process-wide probe instance (created on demand if
  * @ref leia_win_sr_enumerate_displays has not run yet); the answer is latched

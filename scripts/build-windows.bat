@@ -127,11 +127,18 @@ set SR_VKSTAMP_TAG=sr-sdk-v1.36.4.17537-vkstamp
 :: 126 DisplayGetRecommendedViewScale (SR_HAS_DISPLAY_RECOMMENDED_VIEW_SCALE, q4 #974), so
 :: the per-view size comes from the explicit scale call where the runtime has it (#607 keeps
 :: the texture-size fallback for older runtimes, which answer FUNCTION_UNSUPPORTED).
-set SR_V2_TAG=sr-sdk-v2-1.40.0.3810
-set SR_V2_DIR=LeiaSR-SDK-1.40.0+3810.c4d8313a01-win64-Release
+:: 4928 = the same 1.40 line at bf8efe09f (sr-sdk-v2-1.40.0.4928, win64 only). A superset of
+:: 3810. Physical index over SrDispatchTable: 127 -> 131 entries, 3810's 127 an exact ordered
+:: prefix, APPENDS ONLY: 127 WeaverPredictEyePositionsAt, 128 WeaverGetPanelTiming,
+:: 129 WeaverGetPredictionInfo, 130 WeaverSetViewerWeightPolicy; new struct tags 38-39. The
+:: plug-in uses 130 (DXR_LEIA_HAS_SR_WEIGHT_POLICY): "Multi-viewer" weighs every viewer equally,
+:: scaled by attention. The loader's API version, negotiation and imports are unchanged, so the
+:: oldest usable SR runtime does not move; older ones answer FUNCTION_UNSUPPORTED for 127-130.
+set SR_V2_TAG=sr-sdk-v2-1.40.0.4928
+set SR_V2_DIR=LeiaSR-SDK-1.40.0+4928.bf8efe09fb-win64-Release
 :: sha256 of the SR_V2_DIR zip -- the download is refused on a mismatch. KEEP IN SYNC
 :: with build-windows.yml (check_sr_pins.py asserts it).
-set SR_V2_SHA256=4e035f752c9bda6c20e06154e742624ee7178ce8c07b38c038cb0772d7efa321
+set SR_V2_SHA256=b70838d85fd01b9f994470520f024328888676ca96545ec286f1770528dcdcfa
 set TARGET=%~1
 if "%TARGET%"=="" set TARGET=all
 

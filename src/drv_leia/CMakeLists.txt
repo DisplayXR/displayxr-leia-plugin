@@ -300,6 +300,28 @@ if(LEIA_SR_MULTI_VIEWER_AVAILABLE)
 else()
     message(STATUS "SR multi-viewer weave (#446): DISABLED (SDK predates srWeaverSetMultiViewerMode) - the MULTI_VIEWER setting is ignored")
 endif()
+# The weaver's own viewer weights (sr-sdk-v2-1.40.0.4928+):
+# srWeaverSetViewerWeightPolicy (sr_weaver.h) + SrWeaverWeightPolicy
+# (sr_viewer_tracker.h). "Multi-viewer" asks for equal weights scaled by screen
+# attention with it. Same header-grep reasoning as above. Absent => multi-viewer
+# weaving keeps LeiaSR's own weights. Present => still decided at run time: an
+# older SR runtime answers SR_ERROR_FUNCTION_UNSUPPORTED and keeps them too.
+set(LEIA_SR_WEIGHT_POLICY_AVAILABLE FALSE)
+if(LEIA_SR_MULTI_VIEWER_AVAILABLE)
+    file(READ "${LEIASR_V2_SDKROOT}/include/sr/sr_viewer_tracker.h" _leia_sr_vt_h)
+    file(READ "${LEIASR_V2_SDKROOT}/include/sr/sr_weaver.h" _leia_sr_h)
+    if(_leia_sr_h MATCHES "srWeaverSetViewerWeightPolicy"
+       AND _leia_sr_vt_h MATCHES "SR_WEAVER_WEIGHT_POLICY_EQUAL_ATTENTION")
+        set(LEIA_SR_WEIGHT_POLICY_AVAILABLE TRUE)
+    endif()
+    unset(_leia_sr_vt_h)
+    unset(_leia_sr_h)
+endif()
+if(LEIA_SR_WEIGHT_POLICY_AVAILABLE)
+    message(STATUS "SR viewer weight policy: ENABLED - 'Multi-viewer' weighs viewers equally, scaled by attention, when the SR runtime has srWeaverSetViewerWeightPolicy")
+else()
+    message(STATUS "SR viewer weight policy: DISABLED (SDK predates srWeaverSetViewerWeightPolicy) - multi-viewer weaving keeps LeiaSR's own weights")
+endif()
 if(LEIA_SR_USER_PRESENCE_AVAILABLE)
     message(STATUS "SR per-display user presence (event 20): ENABLED - engages when the SR runtime reports the capability")
 else()
@@ -582,6 +604,9 @@ if(LEIA_SR_V2_AVAILABLE)
     endif()
     if(LEIA_SR_MULTI_VIEWER_AVAILABLE)
         target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_MULTI_VIEWER=1)
+    endif()
+    if(LEIA_SR_WEIGHT_POLICY_AVAILABLE)
+        target_compile_definitions(DisplayXR-LeiaSR PRIVATE DXR_LEIA_HAS_SR_WEIGHT_POLICY=1)
     endif()
 endif()
 if(LEIA_SR_COLOR_ENCODING_SDK)
