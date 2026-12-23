@@ -26,6 +26,7 @@
 #include "leia_compose_push_linux.h"
 #include "leia_screen_linux.h"
 #include "leia_display_claims_linux.h"
+#include "leia_weave_horizon_linux.h"
 
 #include "xrt/xrt_display_processor_vk.h"
 #include "xrt/xrt_display_metrics.h"
@@ -210,6 +211,14 @@ struct leia_dp_linux
 	//! Combined with the per-atlas canvas offset at weave time (present + viewport).
 	int32_t present_origin_x;
 	int32_t present_origin_y;
+
+	//! The runtime's timing feed (set_predicted_scanout / set_frame_timing) and
+	//! the horizon it yields per weave — leia_weave_horizon_linux.h. Before
+	//! these slots existed on Linux the SR weaver predicted to its own default
+	//! horizon whatever the compositor measured.
+	struct leia_weave_horizon horizon;
+	uint64_t horizon_last_us; //!< last horizon handed to the backend (0 = none yet)
+	int horizon_logged_src;   //!< last source announced (enum leia_weave_horizon_source)
 
 	//! The grid of the last process_atlas: set_overlay_2d accepts a layer only
 	//! while the content is the 2x1 stereo the SR weaver weaves (a 1x1 frame
@@ -1855,6 +1864,40 @@ dp_target_to_present(struct leia_dp_linux *ldp, VkCommandBuffer cmd, VkImage tar
  *
  */
 
+/*!
+ * This weave's prediction horizon, from the runtime's timing feed, handed to
+ * the backend right before the weave. No fresh feed = push nothing (the
+ * weaver keeps what it was last told, or its own default) — unless the
+ * absolute target engaged, which must be re-armed EVERY weave, so the last
+ * horizon is re-expressed against the current clock instead of left to age.
+ */
+static void
+dp_push_weave_horizon(struct leia_dp_linux *ldp)
+{
+	uint64_t us = 0;
+	const enum leia_weave_horizon_source src = leia_weave_horizon_pick(&ldp->horizon, dp_mono_ns(), &us);
+	if (src != LEIA_WEAVE_HORIZON_NONE) {
+		if ((int)src != ldp->horizon_logged_src) {
+			ldp->horizon_logged_src = (int)src;
+			U_LOG_W("Leia Linux weave horizon: %s engaged (%llu us this weave%s)",
+			        src == LEIA_WEAVE_HORIZON_FORWARD ? "#206 FORWARD per-weave prediction"
+			                                          : "MEASURED weave->scanout residual",
+			        (unsigned long long)us,
+			        src == LEIA_WEAVE_HORIZON_FORWARD ? "; raw, no smoothing, no deadband" : "; smoothed");
+		}
+		const bool due = leia_weave_horizon_latency_push_due(&ldp->horizon, src, us);
+		leiasr_lnx_set_weave_horizon_us(ldp->sr, us, due);
+		if (due) {
+			ldp->horizon.last_latency_us = us;
+		}
+		ldp->horizon_last_us = us;
+		return;
+	}
+	if (ldp->horizon_last_us != 0 && leiasr_lnx_weave_target_engaged(ldp->sr)) {
+		leiasr_lnx_set_weave_horizon_us(ldp->sr, ldp->horizon_last_us, false);
+	}
+}
+
 static void
 leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
                           VkCommandBuffer cmd_buffer,
@@ -2128,6 +2171,7 @@ leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
 	    .y = ldp->present_origin_y,
 	};
 
+	dp_push_weave_horizon(ldp);
 	leiasr_lnx_weave(ldp->sr, cmd_buffer, &input, &output, viewport, phase);
 
 	// Post-weave alpha-gate (runtime#757): the weave flattened alpha to opaque,
@@ -2433,6 +2477,31 @@ leia_lnx_dp_set_present_origin(struct xrt_display_processor_vk *xdp_vk, int32_t 
 	struct leia_dp_linux *ldp = (struct leia_dp_linux *)xdp_vk;
 	ldp->present_origin_x = panel_x;
 	ldp->present_origin_y = panel_y;
+}
+#endif
+
+#ifdef XRT_DP_VK_HAS_FRAME_TIMING
+// The runtime's MEASURED weave->scanout residual of the last completed frame
+// plus the refresh period (vk_native: wp_presentation / VK_EXT_present_timing
+// feedback). Retrospective; used when no forward horizon is fresh.
+static void
+leia_lnx_dp_set_frame_timing(struct xrt_display_processor_vk *xdp_vk,
+                             uint64_t weave_to_scanout_ns,
+                             uint64_t frame_period_ns)
+{
+	struct leia_dp_linux *ldp = (struct leia_dp_linux *)xdp_vk;
+	leia_weave_horizon_set_measured(&ldp->horizon, weave_to_scanout_ns, frame_period_ns, dp_mono_ns());
+}
+#endif
+
+#ifdef XRT_DP_VK_HAS_PREDICTED_SCANOUT
+// #206: the FORWARD weave->scanout time of THIS weave from the runtime's
+// vblank grid. Exact per weave, fed raw; 0 = no trusted grid this frame.
+static void
+leia_lnx_dp_set_predicted_scanout(struct xrt_display_processor_vk *xdp_vk, uint64_t predicted_weave_to_scanout_ns)
+{
+	struct leia_dp_linux *ldp = (struct leia_dp_linux *)xdp_vk;
+	leia_weave_horizon_set_forward(&ldp->horizon, predicted_weave_to_scanout_ns, dp_mono_ns());
 }
 #endif
 
@@ -2768,6 +2837,15 @@ leia_lnx_dp_create(void *vk_bundle,
 	// carries the slot; sizeof(base) (→ struct_size above) grows with it, so the
 	// runtime's presence gate matches.
 	ldp->base.set_present_origin = leia_lnx_dp_set_present_origin;
+#endif
+#ifdef XRT_DP_VK_HAS_FRAME_TIMING
+	// Weave timing: the measured residual (set_frame_timing) and the #206
+	// forward horizon (set_predicted_scanout) drive the SR predictor's horizon
+	// (dp_push_weave_horizon) — duration, or absolute target when opted in.
+	ldp->base.set_frame_timing = leia_lnx_dp_set_frame_timing;
+#endif
+#ifdef XRT_DP_VK_HAS_PREDICTED_SCANOUT
+	ldp->base.set_predicted_scanout = leia_lnx_dp_set_predicted_scanout;
 #endif
 #ifdef XRT_DP_VK_HAS_SNAP_WINDOW_RECT
 	// Drag phase-snap (runtime#1588) — Windows parity (D3D11 slot 18).
