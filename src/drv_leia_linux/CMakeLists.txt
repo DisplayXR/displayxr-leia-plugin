@@ -566,6 +566,13 @@ add_executable(test_sr_presence ../drv_leia/tests/test_sr_presence.c)
 target_include_directories(test_sr_presence PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
 add_test(NAME test_sr_presence COMMAND test_sr_presence)
 
+# The runtime's forward horizon as the SR weaver gets it (leia_sr_forward_horizon.h,
+# #206; used by the macOS arm): header-only plain C, host-tested here because the
+# macOS arm has no CI ctest lane.
+add_executable(test_sr_forward_horizon ../drv_leia/tests/test_sr_forward_horizon.c)
+target_include_directories(test_sr_forward_horizon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
+add_test(NAME test_sr_forward_horizon COMMAND test_sr_forward_horizon)
+
 # Windows-arm SR-readiness rules (leia_sr_ready_rules.h: the weaver retry's
 # wake on identification, #468, and a pending weaver's geometry, #469):
 # header-only plain C, host-tested here for the same reason.
