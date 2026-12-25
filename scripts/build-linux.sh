@@ -94,6 +94,9 @@ echo "==> Unit test: SR weaver routing/binding plan + chains (multi-screen M4)"
 echo "==> Unit test: Windows-arm MULTI_VIEWER setting parse + resolve (#446)"
 "$BUILD_DIR/src/drv_leia_linux/test_multi_viewer"
 
+echo "==> Unit test: Windows-arm TARGET_TIME setting parse + source order"
+"$BUILD_DIR/src/drv_leia_linux/test_sr_target_time_setting"
+
 echo "==> Asserting single-export discipline (#496 / ADR-019)"
 SYMS="$(nm -D --defined-only "$SO" | awk '{print $NF}')"
 if [ "$SYMS" != "xrtPluginNegotiate" ]; then

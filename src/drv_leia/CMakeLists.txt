@@ -57,6 +57,10 @@ set(LEIA_SOURCES
     # (tests/test_multi_viewer.c, run by the Linux CI job).
     leia_multi_viewer.h
     leia_multi_viewer.c
+    # TARGET_TIME setting rules (absolute weave target): plain C, host-tested
+    # (tests/test_sr_target_time_setting.c, run by the Linux CI job).
+    leia_sr_target_time_setting.h
+    leia_sr_target_time_setting.c
 
     # Stereo camera source (runtime ADR-043, L1). Listed unconditionally: the
     # provider TU is inside #ifdef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA (the

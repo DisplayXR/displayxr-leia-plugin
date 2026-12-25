@@ -13,6 +13,7 @@
 #include "leia_sr_ready.h"
 #include "leia_sr_predict_trace.h"
 #include "leia_sr_v2_common.h"
+#include "leia_sr_target_time_setting.h" // LEIA_TARGET_TIME_* (predict-trace header)
 #include "leia_multi_viewer.h" // leia_multi_viewer_wanted (#446)
 #include "leia_sr_multi_win.h" // multi-screen M6 per-screen weaver plan (plain C)
 #include "leia_sr_presence_win.h" // per-display user presence (SR event 20)
@@ -212,11 +213,13 @@ struct leiasr_d3d11
 	bool     forward_logged = false;
 	bool     target_fallback_logged = false; //!< one WARN: heuristic ran in target mode
 
-	// --- Absolute weave target time (SR 1584; opt-in) ---------------------
-	// DXR_LEIA_SR_TARGET_TIME=1 lets this weaver express the horizon as the
-	// INSTANT the frame reaches the panel instead of a duration, removing the
-	// last lossy conversion. Engages once per weaver and is then never cleared
-	// and never toggled -- the SDK's clear/toggle paths are broken in 1584.
+	// --- Absolute weave target time (default where SR reports panel timing) -
+	// Lets this weaver express the horizon as the INSTANT the frame's scan-out
+	// starts instead of a duration, removing the last lossy conversion.
+	// TARGET_TIME (auto by default; DXR_LEIA_SR_TARGET_TIME or the setting
+	// override) decides per weaver. Engages once per weaver and is then never
+	// cleared and never toggled -- a sticky target must not be mixed with
+	// setLatency, and the SDK 1584 clear/toggle paths were broken.
 	// Full reasoning: leia_sr_v2_common.h, "Absolute target time".
 	int      target_state = 0;              //!< enum leia_sr_target_state
 	bool     target_pending = false;        //!< a target was set for the weave now running
@@ -224,6 +227,7 @@ struct leiasr_d3d11
 	uint64_t target_pending_us = 0;         //!< the absolute target we set
 	uint64_t target_pending_horizon_us = 0; //!< the horizon it was built from
 	struct leia_sr_v2_warn_latches target_warn = {}; //!< per-weaver one-shot WARN latches
+	struct leia_sr_v2_panel_timing_log panel_timing = {}; //!< stamp-to-light log (engaged weavers)
 	//! srWeaverPredictEyePositionsAt: 0 unprobed, 1 usable, 2 not usable here.
 	std::atomic<int> predict_at_state{0};
 	std::atomic<bool> predict_at_past_logged{false};
@@ -750,9 +754,14 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 	 */
 	if (leia_sr_predict_trace_enabled()) {
 		struct leia_sr_predict_trace_open_info ti = {};
-		// The arm is REPORTED, never chosen: both are the shipping paths and
-		// DXR_LEIA_SR_TARGET_TIME picks between them as it always did.
-		ti.arm = leia_sr_target_time_opt_in() ? "target" : "legacy";
+		// The arm is REPORTED, never chosen. Which one a weave uses is
+		// decided at its first weave (TARGET_TIME, probe, clock gate), after
+		// this header, so the header carries the configured value and every
+		// W row the arm that weave actually used.
+		{
+			const int mode = leia_sr_target_time_mode(nullptr);
+			ti.arm = mode == LEIA_TARGET_TIME_ON ? "target" : mode == LEIA_TARGET_TIME_OFF ? "legacy" : "auto";
+		}
 		ti.weaver_arm = "d3d11";
 #ifdef DXR_PLUGIN_GIT_DESC
 		ti.plugin_version = DXR_PLUGIN_GIT_DESC;
@@ -950,7 +959,7 @@ w_set_latency(leiasr_d3d11 *sr, uint64_t latency_us)
 
 /* --- absolute weave target time ------------------------------------- *
  * Same "one place per operation" rule as the helpers around it. What is NOT
- * duplicated here lives in leia_sr_v2_common.cpp: the opt-in read, the probe
+ * duplicated here lives in leia_sr_v2_common.cpp: the per-weaver decision, the probe
  * classification, the clock gate, the clock read and the acceptance log. Only
  * the three lines that touch THIS arm's weaver are here, because the D3D11 and
  * D3D12 arms hold a typed `SrWeaver` while the Vulkan arm holds an opaque
@@ -972,9 +981,9 @@ w_target_time_available(leiasr_d3d11 *sr)
 		return false;
 	}
 
-	// v1 weavers have no C surface for this at all, and the opt-in is checked
-	// before anything is touched: default OFF means the SDK never sees a single
-	// target-time call.
+	// v1 weavers have no C surface for this at all. The decision (TARGET_TIME:
+	// auto by default, on / off as overrides) comes before any target-time
+	// call: a weaver that is not wanted never sees one, not even the probe.
 	if (sr->weaver_v2 == nullptr || sr->instance_v2 == nullptr ||
 	    !leia_sr_v2_target_time_wanted(sr->weaver_v2, "D3D11")) {
 		sr->target_state = LEIA_SR_TARGET_UNAVAILABLE;
@@ -1083,6 +1092,9 @@ void
 w_log_target_acceptance(leiasr_d3d11 *sr)
 {
 #ifdef DXR_LEIA_HAS_SR_V2
+	if (sr->target_state == (int)LEIA_SR_TARGET_AVAILABLE) {
+		leia_sr_v2_panel_timing_poll(sr->weaver_v2, "D3D11", &sr->panel_timing);
+	}
 	if (!sr->target_pending) {
 		return;
 	}
@@ -1273,8 +1285,9 @@ w_get_predicted_eyes(leiasr_d3d11 *sr, float left_mm[3], float right_mm[3])
  * arm's share of it. Neither adds, moves or removes a srWeaverSetTargetTime /
  * srWeaverSetLatency call; neither changes what the converged push block
  * decides; neither is reachable at all unless DXR_LEIA_SR_PREDICT_TRACE is
- * set. The arm under test is whichever SHIPPING path DXR_LEIA_SR_TARGET_TIME
- * selected, exactly as it would have been without this.
+ * set. The arm under test is whichever SHIPPING path the TARGET_TIME decision
+ * selected for this weaver, exactly as it would have been without this; each
+ * W row names the arm its weave actually used.
  *
  * Everything expensive (formatting, I/O) happens on the recorder's own writer
  * thread; what runs here is a fixed-size struct push into a lock-free ring,
@@ -1358,6 +1371,7 @@ w_trace_record(leiasr_d3d11 *sr)
 
 	struct leia_sr_predict_trace_weave w = {};
 	w.seq = ++sr->trace_seq;
+	w.arm_target = target_arm ? 1u : 0u;
 	w.push_us = push_us;
 	w.last_set_latency_us = sr->last_set_latency_us;
 
@@ -2009,13 +2023,15 @@ create_weaver_attempt(leiasr_d3d11 *sr, double max_time, void *hwnd)
 	//   LEIA_D3D11_PANEL_HZ=hz          panel refresh for display term (default 60)
 	//   LEIA_D3D11_LATENCY_DISPLAY_US=N override display term outright
 	//   LEIA_D3D11_LATENCY_MIN_US/_MAX_US/_EMA_ALPHA  clamps + smoothing
-	//   DXR_LEIA_SR_TARGET_TIME=1|true|on  OPT-IN (default OFF): express the
-	//                                   horizon computed below as an ABSOLUTE
-	//                                   target (srGetTimeUs + now+horizon)
-	//                                   instead of pushing it through
-	//                                   setLatency. Per-weaver probe + clock
-	//                                   gate still decide; see
-	//                                   leia_sr_v2_common.h.
+	//   DXR_LEIA_SR_TARGET_TIME / setting TARGET_TIME = auto|on|off
+	//                                   (default auto: on where the SR
+	//                                   runtime answers srWeaverGetPanelTiming)
+	//                                   express the horizon computed below as
+	//                                   an ABSOLUTE target (srGetTimeUs +
+	//                                   horizon) instead of pushing it through
+	//                                   setLatency; off is the kill switch.
+	//                                   Per-weaver probe + clock gate still
+	//                                   decide; see leia_sr_v2_common.h.
 	{
 		auto getf = [](const char *n, float def) -> float {
 			const char *v = std::getenv(n);
@@ -2095,6 +2111,7 @@ destroy_sdk_objects(leiasr_d3d11 *sr)
 	sr->target_state = 0; // LEIA_SR_TARGET_UNKNOWN
 	sr->target_pending = false;
 	sr->target_logged = false;
+	sr->panel_timing = {};
 	sr->target_pending_us = 0;
 	sr->target_pending_horizon_us = 0;
 

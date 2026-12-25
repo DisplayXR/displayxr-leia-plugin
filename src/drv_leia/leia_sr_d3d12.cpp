@@ -134,17 +134,20 @@ struct leiasr_d3d12
 	double tstats_sum_us = 0.0, tstats_min_us = 0.0, tstats_max_us = 0.0;
 	uint64_t tstats_last_us = 0;
 
-	// --- Absolute weave target time (SR 1584; opt-in) ---------------------
-	// DXR_LEIA_SR_TARGET_TIME=1 lets this weaver express the horizon as the
-	// INSTANT the frame reaches the panel instead of a duration. Engages once
-	// per weaver and is then never cleared and never toggled -- the SDK's
-	// clear/toggle paths are broken in 1584. See leia_sr_v2_common.h.
+	// --- Absolute weave target time (default where SR reports panel timing) -
+	// Lets this weaver express the horizon as the INSTANT the frame's scan-out
+	// starts instead of a duration. TARGET_TIME (auto by default;
+	// DXR_LEIA_SR_TARGET_TIME or the setting override) decides per weaver.
+	// Engages once per weaver and is then never cleared and never toggled --
+	// a sticky target must not be mixed with setLatency, and the SDK 1584
+	// clear/toggle paths were broken. See leia_sr_v2_common.h.
 	int      target_state = 0;              //!< enum leia_sr_target_state
 	bool     target_pending = false;        //!< a target was set for the weave now running
 	bool     target_logged = false;         //!< one-shot acceptance log already fired
 	uint64_t target_pending_us = 0;         //!< the absolute target we set
 	uint64_t target_pending_horizon_us = 0; //!< the horizon it was built from
 	struct leia_sr_v2_warn_latches target_warn = {}; //!< per-weaver one-shot WARN latches
+	struct leia_sr_v2_panel_timing_log panel_timing = {}; //!< stamp-to-light log (engaged weavers)
 	//! srWeaverPredictEyePositionsAt: 0 not yet asked, 1 usable, 2 not.
 	std::atomic<int> predict_at_state{0};
 	std::atomic<bool> predict_at_past_logged{false};
@@ -815,7 +818,7 @@ w_set_latency(leiasr_d3d12 *sr, uint64_t latency_us)
  * helper: the only difference is the struct type, and the Vulkan arm -- which
  * reaches its weaver through an opaque `void *` behind a vtable -- could not
  * use a shared version anyway without a void* or a template. Everything that
- * ISN'T arm-specific (opt-in read, probe classification, clock gate, clock
+ * ISN'T arm-specific (per-weaver decision, probe classification, clock gate, clock
  * read, acceptance log) does live in one place: leia_sr_v2_common.cpp.
  * --------------------------------------------------------------------- */
 
@@ -833,9 +836,9 @@ w_target_time_available(leiasr_d3d12 *sr)
 		return false;
 	}
 
-	// v1 weavers have no C surface for this at all, and the opt-in is checked
-	// before anything is touched: default OFF means the SDK never sees a single
-	// target-time call.
+	// v1 weavers have no C surface for this at all. The decision (TARGET_TIME:
+	// auto by default, on / off as overrides) comes before any target-time
+	// call: a weaver that is not wanted never sees one, not even the probe.
 	if (sr->weaver_v2 == nullptr || sr->instance_v2 == nullptr ||
 	    !leia_sr_v2_target_time_wanted(sr->weaver_v2, "D3D12")) {
 		sr->target_state = LEIA_SR_TARGET_UNAVAILABLE;
@@ -934,6 +937,9 @@ void
 w_log_target_acceptance(leiasr_d3d12 *sr)
 {
 #ifdef DXR_LEIA_HAS_SR_V2
+	if (sr->target_state == (int)LEIA_SR_TARGET_AVAILABLE) {
+		leia_sr_v2_panel_timing_poll(sr->weaver_v2, "D3D12", &sr->panel_timing);
+	}
 	if (!sr->target_pending) {
 		return;
 	}
@@ -1254,13 +1260,15 @@ leiasr_d3d12_create_impl(double max_time,
 	// would silently leave v2 on the SDK default and present as "v2 is slower".
 
 	// Adaptive-latency knobs, mirroring LEIA_D3D11_* / LEIA_VK_*.
-	//   DXR_LEIA_SR_TARGET_TIME=1|true|on  OPT-IN (default OFF): express the
-	//                                   horizon computed below as an ABSOLUTE
-	//                                   target (srGetTimeUs + now+horizon)
-	//                                   instead of pushing it through
-	//                                   setLatency. Per-weaver probe + clock
-	//                                   gate still decide; see
-	//                                   leia_sr_v2_common.h.
+	//   DXR_LEIA_SR_TARGET_TIME / setting TARGET_TIME = auto|on|off
+	//                                   (default auto: on where the SR
+	//                                   runtime answers srWeaverGetPanelTiming)
+	//                                   express the horizon computed below as
+	//                                   an ABSOLUTE target (srGetTimeUs +
+	//                                   horizon) instead of pushing it through
+	//                                   setLatency; off is the kill switch.
+	//                                   Per-weaver probe + clock gate still
+	//                                   decide; see leia_sr_v2_common.h.
 	{
 		auto getf = [](const char *n, float def) -> float {
 			const char *v = std::getenv(n);

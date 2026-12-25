@@ -35,6 +35,7 @@
 
 #include "leia_interface.h"
 #include "leia_multi_viewer.h"
+#include "leia_sr_target_time_setting.h" /* TARGET_TIME: key, default, help, leia_plugin_read_setting */
 #include "leia_platform_state.h"
 #include "leia_sr_version.h"
 #include "leia_sr_api_select.h"
@@ -109,6 +110,28 @@ static bool g_leia_probe_timing_logged = false;
 //! keeps its compiled default.
 static xrt_component_get_setting_fn_t g_leia_get_setting = NULL;
 #endif
+
+bool
+leia_plugin_read_setting(const char *key, char *buf, unsigned int cap)
+{
+	if (buf == NULL || cap == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+	bool set = false;
+#ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
+	if (g_leia_get_setting != NULL && key != NULL) {
+		set = g_leia_get_setting(LEIA_PLUGIN_ID, key, buf, (uint32_t)cap);
+		buf[cap - 1] = '\0';
+	}
+#else
+	(void)key;
+#endif
+	if (!set) {
+		buf[0] = '\0';
+	}
+	return set;
+}
 
 /*
  * Built against runtime headers that carry the declared rendering-mode list
@@ -443,6 +466,7 @@ leia_plugin_get_setting_status(const char *key, struct leia_setting_status *out)
 //! What `displayxr-cli dp options leia-sr` lists (key, type, default, help).
 static const struct xrt_component_setting_desc g_leia_settings[] = {
     {LEIA_MULTI_VIEWER_KEY, XRT_COMPONENT_SETTING_TYPE_ENUM, LEIA_MULTI_VIEWER_DEFAULT, LEIA_MULTI_VIEWER_HELP},
+    {LEIA_TARGET_TIME_KEY, XRT_COMPONENT_SETTING_TYPE_ENUM, LEIA_TARGET_TIME_DEFAULT, LEIA_TARGET_TIME_HELP},
 };
 
 static uint32_t
@@ -1321,7 +1345,7 @@ static struct xrt_plugin_iface g_leia_iface = {
 #endif
 
 #ifdef XRT_PLUGIN_IFACE_HAS_DESCRIBE_SETTINGS
-    /* ADR-054 decision 7: the settings read through host->get_setting (MULTI_VIEWER, #446). */
+    /* ADR-054 decision 7: the settings read through host->get_setting (MULTI_VIEWER #446, TARGET_TIME). */
     .describe_settings = leia_plugin_describe_settings,
 #endif
 #ifdef XRT_PLUGIN_IFACE_HAS_SETTING_STATUS
@@ -1396,7 +1420,8 @@ xrtPluginNegotiate(uint32_t runtime_api_version,
 #endif
 
 #ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
-	/* ADR-054 decision 7: settings come through the host (MULTI_VIEWER, #446).
+	/* ADR-054 decision 7: settings come through the host (MULTI_VIEWER, #446;
+	 * TARGET_TIME, read when a weaver is created).
 	 * Carved from reserved[]: cover-check struct_size; a runtime predating
 	 * the slot leaves it NULL and every setting keeps its default. */
 	if (host != NULL &&
