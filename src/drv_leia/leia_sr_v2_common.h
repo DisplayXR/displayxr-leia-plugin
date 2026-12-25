@@ -242,12 +242,18 @@ leia_sr_v2_snap_to_phase(SrWeaver weaver,
  * lands straight on the predicted eye position. The absolute API removes that
  * conversion: we hand over the instant itself.
  *
- * OPT-IN, default OFF -- `DXR_LEIA_SR_TARGET_TIME=1|true|on`. The adaptive
- * `setLatency` path stays as the fallback and is NOT going away.
+ * DEFAULT where the installed SR runtime answers `srWeaverGetPanelTiming`
+ * (see @ref leia_sr_v2_target_time_wanted); the adaptive `setLatency` path
+ * stays for every other runtime and is NOT going away. `DXR_LEIA_SR_TARGET_TIME`
+ * or the plug-in setting `TARGET_TIME` (`displayxr-cli dp set leia-sr
+ * TARGET_TIME auto|on|off`) override in both directions; `off` is the kill
+ * switch. Rules and precedence: leia_sr_target_time_setting.h.
  *
  * ## Why the shape is "engage once, then never stop"
  *
- * SDK 1584 ships three state-machine defects (fixed upstream, not in 1584):
+ * SDK 1584 ships three state-machine defects (fixed upstream, not in 1584;
+ * the runtimes the default engages on all have the fix, the rules below stay
+ * because they are also what a sticky target needs):
  *
  *  1. `srWeaverSetTargetTime(w, 0)` -- the documented "clear" -- does NOT
  *     restore the previously configured latency mode. The weaver keeps the
@@ -270,7 +276,7 @@ leia_sr_v2_snap_to_phase(SrWeaver weaver,
  *  - the setter is only ever called from the weave thread.
  *
  * The helpers below are the parts that do not depend on how an arm reaches its
- * weaver: the opt-in read, the probe-result classification, the clock gate,
+ * weaver: the per-weaver decision, the probe-result classification, the clock gate,
  * the clock read and the acceptance log. Each arm keeps its own three-line
  * dispatch helper (see the `w_*` blocks) because the three structs reach the
  * weaver differently -- a typed `SrWeaver` member on D3D11/D3D12, an opaque
@@ -300,7 +306,7 @@ enum leia_sr_target_state
 {
 	LEIA_SR_TARGET_UNKNOWN = 0,   //!< Not probed yet.
 	LEIA_SR_TARGET_AVAILABLE = 1, //!< Probed and engaged; every weave sets one.
-	LEIA_SR_TARGET_UNAVAILABLE = 2, //!< Opt-in off, no interface, or clock mismatch.
+	LEIA_SR_TARGET_UNAVAILABLE = 2, //!< Not wanted, no interface, or clock mismatch.
 };
 
 /*!
@@ -312,21 +318,27 @@ enum leia_sr_target_state
 #define LEIA_SR_TARGET_MAX_HORIZON_US 150000
 
 /*!
- * Is the absolute-target opt-in set? Read once per process, cached.
+ * The TARGET_TIME value in effect now: `DXR_LEIA_SR_TARGET_TIME`, else the
+ * plug-in setting `TARGET_TIME` through the host (environment
+ * `DXR_DP_LEIA_SR_TARGET_TIME`, per-user store, machine store), else `auto`
+ * (leia_sr_target_time_setting.h). Read on every call, so a changed setting
+ * applies to the next weaver; call it at weaver creation or decision time,
+ * never per frame. An unknown value is skipped with one WARN per process.
  *
- * `DXR_LEIA_SR_TARGET_TIME` = `1` / `true` / `on` enables. Anything else,
- * including unset, leaves the plug-in on the adaptive `setLatency` path.
+ * @param out_source Where the value came from (may be NULL).
+ * @return enum leia_target_time, as int so this header stays SR-only.
  */
-bool
-leia_sr_target_time_opt_in(void);
+int
+leia_sr_target_time_mode(int *out_source);
 
 /*!
  * Should THIS weaver use the absolute target? The per-weaver decision the
- * arms gate on (the probe and the clock gate still follow it).
+ * arms gate on (the probe and the clock gate still follow it). The value
+ * comes from @ref leia_sr_target_time_mode:
  *
- *  - `DXR_LEIA_SR_TARGET_TIME` = `1` / `true` / `on`: yes, as before.
- *  - `DXR_LEIA_SR_TARGET_TIME` = `0` / `false` / `off`: no.
- *  - unset: yes only when the installed SR runtime answers
+ *  - `on` (`1` / `true` / `yes`): yes, an attempt is forced.
+ *  - `off` (`0` / `false` / `no`): no, the adaptive `setLatency` path.
+ *  - `auto` (the default): yes only when the installed SR runtime answers
  *    `srWeaverGetPanelTiming` for this weaver. That call arrived with the
  *    runtime generation that takes the bare scan-out instant as the target
  *    and accounts for the panel itself, and that no longer has the 1584
@@ -334,10 +346,44 @@ leia_sr_target_time_opt_in(void);
  *    SR_ERROR_FUNCTION_UNSUPPORTED and stays on the adaptive `setLatency`
  *    path, exactly as before this default existed.
  *
- * Logs the decision once per arm. @p weaver must be a live v2 weaver.
+ * Logs the decision once per arm, and again when it changes for that arm.
+ * @p weaver must be a live v2 weaver.
  */
 bool
 leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm);
+
+/*!
+ * Per-weaver state for @ref leia_sr_v2_panel_timing_poll. Zero-initialise it
+ * next to the weaver handle and zero it again when the weaver is recreated.
+ */
+struct leia_sr_v2_panel_timing_log
+{
+	uint32_t weaves;     //!< weaves seen since the weaver was created
+	uint32_t lines;      //!< WARN lines written for this weaver
+	bool logged_any;       //!< a value line was written (last_* below are valid)
+	int32_t last_result;   //!< SrStampToLightResult last logged
+	int64_t last_added_us; //!< stampToLightAddedUs last logged
+	bool absent;         //!< no panel timing to read: logged once, polling stopped
+};
+
+/*!
+ * What the weaver adds to our target for the panel: read
+ * `SrPanelTiming.stampToLightAddedUs` (signed, microseconds) after a weave on
+ * a weaver whose target mode is ENGAGED, and log it, lifecycle-rare:
+ *
+ *  - one WARN on the first read, and one when the result or the value changes
+ *    (at most 8 per weaver, then one line saying further changes are not
+ *    logged);
+ *  - one WARN, once per weaver, when there is nothing to read (an SR runtime
+ *    without `srWeaverGetPanelTiming`, or a plug-in built against an SR SDK
+ *    without it).
+ *
+ * Polls on the first weave and then every 300th weave: the SDK calls the
+ * getter "cheap enough to poll, not meant for every frame". Weave thread only.
+ * @p weaver must be a live v2 weaver.
+ */
+void
+leia_sr_v2_panel_timing_poll(SrWeaver weaver, const char *arm, struct leia_sr_v2_panel_timing_log *st);
 
 #ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
 /*!

@@ -584,6 +584,14 @@ add_executable(test_multi_viewer ../drv_leia/tests/test_multi_viewer.c ../drv_le
 target_include_directories(test_multi_viewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
 add_test(NAME test_multi_viewer COMMAND test_multi_viewer)
 
+# Windows-arm TARGET_TIME setting (leia_sr_target_time_setting.c: absolute
+# weave target by default, DXR_LEIA_SR_TARGET_TIME and the TARGET_TIME setting
+# as overrides): plain C, no SR / runtime types, host-tested here.
+add_executable(test_sr_target_time_setting ../drv_leia/tests/test_sr_target_time_setting.c
+    ../drv_leia/leia_sr_target_time_setting.c)
+target_include_directories(test_sr_target_time_setting PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
+add_test(NAME test_sr_target_time_setting COMMAND test_sr_target_time_setting)
+
 # Windows-arm lens gate (leia_sr_lens_gate.h, #541: the lens belongs to its SR
 # instance, so no lens call reaches an instance being torn down or rebuilt):
 # header-only C++17 with no SR types, host-tested here for the same reason.
