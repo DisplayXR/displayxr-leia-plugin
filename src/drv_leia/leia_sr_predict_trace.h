@@ -7,7 +7,8 @@
  *
  * ## What this is for
  *
- * The absolute-target arm (`DXR_LEIA_SR_TARGET_TIME=1`) and the adaptive
+ * The absolute-target arm (the default where the SR runtime reports panel
+ * timing; `DXR_LEIA_SR_TARGET_TIME` / TARGET_TIME select it) and the adaptive
  * `setLatency` arm both hand the SR predictor a horizon, and both then weave.
  * Which one predicts the eyes better is not answerable from a log line, and it
  * is not answerable from a blind A/B either -- a two-arm eyeball test on a
@@ -98,8 +99,10 @@ struct leia_sr_predict_trace;
  */
 struct leia_sr_predict_trace_open_info
 {
-	//! "target" when leia_sr_target_time_opt_in(), else "legacy". Names the
-	//! SHIPPING path this run exercises -- the recorder never selects it.
+	//! The configured TARGET_TIME value: "target" (on), "legacy" (off) or
+	//! "auto" (decided per weaver at its first weave, after this header).
+	//! The arm each weave actually used is in its W row. The recorder never
+	//! selects it.
 	const char *arm;
 	//! Which weaver arm produced the record: "d3d11" / "d3d12" / "vk".
 	const char *weaver_arm;
@@ -148,6 +151,7 @@ struct leia_sr_predict_trace_weave
 	double pr[3];                 //!< Predicted RIGHT eye, mm, as the getter returned it.
 	uint8_t pushed;               //!< 1 if a set_latency/set_target actually happened this weave.
 	uint8_t swap_flag;            //!< 1 when pl.x > pr.x (the getter swaps; the raw T rows do not).
+	uint8_t arm_target;           //!< 1 when this weave ran with target mode ENGAGED ("target" in the row).
 
 	/*!
 	 * @name The REFERENCE, filled in by the recorder itself inside
@@ -182,7 +186,7 @@ struct leia_sr_predict_trace_weave
 
 /*!
  * Is `DXR_LEIA_SR_PREDICT_TRACE` set? Read once per process, cached, and
- * announced once -- same shape as leia_sr_target_time_opt_in().
+ * announced once.
  */
 bool
 leia_sr_predict_trace_enabled(void);
