@@ -450,6 +450,43 @@ Explicit latency value. Typical formula: `n * 1,000,000 / framerate` microsecond
 
 **Guidance**: A low-latency app with 1 buffer of latency at 60 Hz would use ~16,666 us. V-sync adds at least 1 buffer; the Windows display manager may add another.
 
+### Absolute target time (what the DisplayXR plug-in uses by default)
+
+On Windows the SR v2 weavers (D3D11, D3D12, Vulkan) can be told the instant a frame's scan-out
+starts instead of a duration: `srWeaverSetTargetTime(weaver, srGetTimeUs() + horizon)`, where the
+horizon is the runtime's per-weave weave-to-scan-out prediction (`set_predicted_scanout`), or the
+plug-in's adaptive estimate when that is not fresh. The plug-in adds nothing for the panel: the SR
+runtime adds its measured camera-stamp-to-light figure and the per-row term itself, and only does so
+for a weaver that has a target time.
+
+| `TARGET_TIME` | What a weaver does |
+|---|---|
+| `auto` (default) | absolute target when the installed SR runtime answers `srWeaverGetPanelTiming`; otherwise `setLatency`, as before |
+| `on` (`1`, `true`, `yes`) | tries the absolute target on any SR runtime that has `srWeaverSetTargetTime` |
+| `off` (`0`, `false`, `no`) | `setLatency` (the kill switch) |
+
+```bat
+displayxr-cli dp set leia-sr TARGET_TIME off    REM per user; --machine for every user (admin)
+displayxr-cli dp unset leia-sr TARGET_TIME      REM back to auto
+```
+
+- **Where the value comes from**, first match wins: `DXR_LEIA_SR_TARGET_TIME` in the hosting
+  process's environment; then the setting through the runtime (`DXR_DP_LEIA_SR_TARGET_TIME`, the
+  per-user store, the machine store). Apps on the IPC route weave in `displayxr-service`, which
+  never sees an app's environment: use the setting there. Words are case-insensitive; an empty
+  value is unset; any other value logs one WARN and is ignored.
+- **When.** Read when a weaver makes its first target-time decision, so a change applies to the
+  next weaver (the next app start; for IPC apps the next session in the service).
+- **Still per weaver.** After the decision the clock gate (`srGetTimeUs` against the process's
+  QPC) and a single probe call decide whether target mode engages. Once engaged, every weave sets a
+  fresh target; it is never cleared and never mixed with `setLatency`.
+- **OpenGL** is not covered: its weaver keeps a fixed one-frame latency
+  (`srWeaverSetLatencyInFrames(1)` at creation) and has no per-weave horizon or target-time path.
+- **Log lines.** `Leia <arm> target time: ABSOLUTE TARGET|adaptive setLatency path, by default|forced (...)`
+  once per arm and on change; `... ENGAGED`; then `the weaver adds <+/-N> us stamp-to-light ...` at
+  the first read and on change, or once `the weaver adds 0 us stamp-to-light (<reason>)` /
+  `the weaver reports no panel timing`.
+
 ---
 
 ## Late Latching

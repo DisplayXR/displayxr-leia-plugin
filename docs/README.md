@@ -22,7 +22,7 @@ Leia is the first 3D-display vendor integrated into DisplayXR. This directory do
 ## Docs in this directory
 
 - **[Install order and platform state](install-order-and-platform-state.md)** — the plug-in loads without LeiaSR (delay-loaded SR DLLs resolved from `HKLM\SOFTWARE\Dimenco\Simulated Reality`), `probe()` never blocks, the generic platform states + hints reported to the runtime (ADR-045), display hot-plug (geometry invalidation, NO_DISPLAY pass-through), and the log lines to look for.
-- **[Weaver internals](weaver.md)** — DX11 / DX12 / OpenGL / Vulkan weaver creation, inputs, weave() flow, DPI handling, phase math.
+- **[Weaver internals](weaver.md)** — DX11 / DX12 / OpenGL / Vulkan weaver creation, inputs, weave() flow, DPI handling, phase math, and the absolute target time (the `TARGET_TIME` setting).
 - **[Transparency model](transparency.md)** — current primary path: WGC compose-under-bg on D3D11 / D3D12 / Vulkan. Replaces the older chroma-key approach for those APIs.
 - **[Chroma-key overlay (legacy / OpenGL fallback)](chroma-key-overlay.md)** — fallback path; still the only transparency path on the Leia OpenGL DP.
 - **[2D→3D conversion moved out of this plug-in](conversion-moved.md)** — the D3D11 DP no longer fills the lift slots or the lift-only factory (plug-in ABI unchanged), the conversion provider ships from its own repository and package, the installer / `.deb` handover of the `ConversionProviders\leia-conversion` row and files, the retired `DXR_LEIA_LIFT*` knobs, and the migration order.
