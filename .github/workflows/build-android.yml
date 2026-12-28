@@ -287,7 +287,12 @@ env:
   # forces the CPU). API: the released headers are identical to 0.10.126 apart from
   # version.h, and libleiaCore-loader.so exports the same 183 symbols. (v0.10.127 and
   # v0.10.128 have not been pinned.)
-  CNSDK_TAG: v0.10.129
+  #
+  # 0.10.133 (cnsdk-android-0.10.133+237.cbb151b): maintenance release, nothing for the
+  # plug-in to change. API: the released headers are identical to 0.10.129 apart from
+  # version.h, and libleiaCore-loader.so exports the same 183 symbols. (v0.10.130 to
+  # v0.10.132 have not been pinned.)
+  CNSDK_TAG: v0.10.133
 
 jobs:
   Android:
