@@ -66,6 +66,9 @@ struct leia_dp_linux
 	//! would apply another panel's calibration and tracking (wrong-phase
 	//! output), so every frame takes the flat blit path instead.
 	bool flat_only;
+	//! The last frame took the flat path because the lens is held off
+	//! (leiasr_lnx_lens_held_2d) -- for the change-gated log only.
+	bool lens_flat_logged;
 	bool segment_alpha_gate_logged; //!< one line when a segment skips the alpha-gate
 
 	//! XR_DXR_display_zones (ADR-027). Zones need NO special weaver support on
@@ -1929,7 +1932,21 @@ leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
 	}
 
 	// runtime#542: atlas processing follows the CONTENT, not the lens —
-	// the grid the runtime packed decides weave vs flat blit.
+	// the grid the runtime packed decides weave vs flat blit. One exception,
+	// the display processor's own decision: while it holds the lens off (no
+	// live instance votes 3D, leiasr_lnx_lens_held_2d), a weave would show
+	// the interlace pattern on a flat panel, so every frame takes the flat
+	// path below (the first view across the whole canvas). Votes and masks
+	// keep coming in meanwhile, so the first 3D vote turns the lens on and
+	// this frame's successor weaves again. A frame whose 2D over-layer this DP
+	// already accepted (set_overlay_2d saw the lens on) weaves: the flip shows
+	// one frame later rather than losing the layer.
+	const bool lens_flat = overlay_view == VK_NULL_HANDLE && ldp->sr != NULL && leiasr_lnx_lens_held_2d(ldp->sr);
+	if (lens_flat != ldp->lens_flat_logged) {
+		ldp->lens_flat_logged = lens_flat;
+		U_LOG_W("leia_lnx_dp: %s", lens_flat ? "lens held off — flat picture (first view, no weave)"
+		                                     : "lens no longer held off — weaving again");
+	}
 	ldp->view_count = (tile_columns * tile_rows > 1) ? tile_columns * tile_rows : 1;
 	ldp->last_tile_columns = tile_columns;
 	ldp->last_tile_rows = tile_rows;
@@ -1961,9 +1978,10 @@ leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
 
 	// Single-view content: bypass the weaver, blit atlas content to target
 	// (same convention as the Windows DP's 2D path). A flat-only segment DP
-	// (review 3) takes this path for every frame: the blit's source is the
-	// first view tile, i.e. the left eye, shown flat.
-	if ((ldp->view_count == 1 || ldp->flat_only) && target_image != (VkImage_XDP)0) {
+	// (review 3), and any DP while the lens is held off, takes this path for
+	// every frame: the blit's source is the first view tile, i.e. the left
+	// eye, shown flat across the whole canvas.
+	if ((ldp->view_count == 1 || ldp->flat_only || lens_flat) && target_image != (VkImage_XDP)0) {
 		VkImageMemoryBarrier pre[2] = {
 		    {
 		        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2519,6 +2537,12 @@ leia_lnx_dp_set_overlay_2d(struct xrt_display_processor_vk *xdp_vk,
 	}
 	if (ldp->last_tile_columns != 2 || ldp->last_tile_rows != 1 || dp_transparency_live(ldp) ||
 	    !leiasr_lnx_compose_available(ldp->sr)) {
+		return false;
+	}
+	// The lens is held off: this frame is a flat blit, not a weave. Decline,
+	// so the runtime blends the layer over the flat picture post-weave
+	// (nothing of the 2D is lost).
+	if (leiasr_lnx_lens_held_2d(ldp->sr)) {
 		return false;
 	}
 	ldp->overlay_view = (VkImageView)overlay_view;

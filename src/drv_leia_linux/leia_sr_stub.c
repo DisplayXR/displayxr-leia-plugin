@@ -431,6 +431,14 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
+leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx)
+{
+	/* No lens: the stub's passthrough is never held flat. */
+	(void)lnx;
+	return false;
+}
+
+bool
 leiasr_lnx_get_hardware_3d_state(struct leiasr_lnx *lnx, bool *out_is_3d)
 {
 	/* TODO(Track B): read the real lens state from the SDK (R-D2). */

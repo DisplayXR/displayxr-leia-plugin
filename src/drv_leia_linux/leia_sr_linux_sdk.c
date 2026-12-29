@@ -223,6 +223,27 @@ static struct sr_ctx g_ctx = {
  */
 static struct leia_lens_owner g_lens_owner;
 
+/*
+ * leia_lens_owner_holds_2d(&g_lens_owner), mirrored for the render path
+ * (leiasr_lnx_lens_held_2d is asked every frame and must not wait on
+ * g_ctx_lock, which is held for seconds at times). Written only under
+ * g_ctx_lock, by sdk_lens_flat_refresh_locked() after every change of
+ * g_lens_owner.
+ */
+static atomic_bool g_lens_held_2d;
+
+//! Re-derive g_lens_held_2d; one WARN per change. Caller holds g_ctx_lock.
+static void
+sdk_lens_flat_refresh_locked(void)
+{
+	const bool held = leia_lens_owner_holds_2d(&g_lens_owner);
+	if (atomic_exchange(&g_lens_held_2d, held) != held) {
+		U_LOG_W("leia_sr_sdk: lens %s — display processors %s", held ? "held OFF" : "no longer held off",
+		        held ? "give a flat picture (one view, no weave) until a display processor votes 3D"
+		             : "weave again");
+	}
+}
+
 /*!
  * Exit-time teardown state (leia_sr_exit_linux.h), guarded by g_ctx_lock.
  * Outside g_ctx for the same reason as g_lens_owner: it spans contexts.
@@ -537,6 +558,7 @@ sr_ctx_send_lens_locked(enum leia_lens_action action, const char *why)
 		return false;
 	}
 	leia_lens_owner_commit(&g_lens_owner, action);
+	sdk_lens_flat_refresh_locked();
 	if (first_on_ctx) {
 		/* One line per context: from here on the weaver no longer writes
 		 * this context's lens preference (LeiaSR #266), so every later
@@ -1929,6 +1951,7 @@ sdk_external_weaver_gone(void)
 		 * alive, and the lens would stay on over the 2D desktop. A dead
 		 * context's preference died with its connection anyway. */
 		leia_lens_owner_commit_release(&g_lens_owner);
+		sdk_lens_flat_refresh_locked();
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 }
@@ -2133,6 +2156,7 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 				        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
 			}
 		}
+		sdk_lens_flat_refresh_locked();
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 	if (lnx->external_routed) {
@@ -2856,9 +2880,17 @@ sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 			U_LOG_W("leia_sr_sdk: %s from DP %p — %u other display processor(s) still want 3D, lens stays ON",
 			        why, (void *)lnx, leia_lens_owner_count_3d(&g_lens_owner));
 		}
+		sdk_lens_flat_refresh_locked();
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 	return ok;
+}
+
+bool
+leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+	return atomic_load(&g_lens_held_2d);
 }
 
 bool

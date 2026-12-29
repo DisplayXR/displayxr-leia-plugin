@@ -582,6 +582,16 @@ bool
 leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d);
 
 /*!
+ * Does the display processor hold the lens off now (leia_lens_owner_holds_2d:
+ * the last lens call was a disable and no live instance votes 3D)? While it
+ * does, the DP gives a clean flat picture -- the first view across its whole
+ * canvas, no weave -- and keeps taking votes and masks, so a 3D vote turns the
+ * lens on and the weave back on at once. Lock-free (per frame). Stub: false.
+ */
+bool
+leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx);
+
+/*!
  * Read the current hardware 2D/3D state (R-D2). Backs the runtime's
  * `get_hardware_3d_state` DP slot.
  */

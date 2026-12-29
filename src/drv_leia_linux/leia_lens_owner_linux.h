@@ -273,6 +273,23 @@ leia_lens_owner_on_zone_mask(const struct leia_lens_owner *o, const void *id, bo
 }
 
 /*!
+ * Does the display processor hold the lens off now -- so every instance must
+ * give a clean flat picture (one view, no weave pattern) instead of a weave?
+ * True while the last call sent was srLensDisable and no live instance votes
+ * 3D. (Combined 2D implies the first: a 2D vote is recorded only after its
+ * DISABLE succeeded. With every voter gone the lens stays off, so this stays
+ * true until a 3D vote turns it on again.) A lens the weaver still owns
+ * (nothing ever sent) or one released for an EXTERNAL weaver is not held.
+ * Votes and masks keep being taken while it holds: 3D comes back the moment
+ * any instance votes 3D.
+ */
+static inline bool
+leia_lens_owner_holds_2d(const struct leia_lens_owner *o)
+{
+	return o->last_sent == LEIA_LENS_REQ_2D && leia_lens_owner_combined(o) != LEIA_LENS_VOTE_3D;
+}
+
+/*!
  * Record instance @p id's vote, after its call succeeded. Returns false when
  * the table is full (the vote is then not counted; the caller logs it).
  */

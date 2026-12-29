@@ -735,6 +735,49 @@ test_zone_wish_drives_the_table(void)
 	CHECK(!c.pref_on);
 }
 
+/* Rule: while the DP holds the lens off, every instance gives a flat picture;
+ * the first 3D vote ends it (and the lens comes back on, sent, not left to the
+ * weaver). Votes keep counting while it holds. */
+static void
+test_holds_2d_follows_the_lens_we_turned_off(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	CHECK(!leia_lens_owner_holds_2d(&o)); // the weaver owns the lens: never held
+	vote(&c, &o, DP_A, true);               // delegated 3D: no call
+	CHECK(!leia_lens_owner_holds_2d(&o));
+
+	vote(&c, &o, DP_A, false); // the lens goes off: held
+	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
+	vote(&c, &o, DP_B, false); // another 2D: still held
+	CHECK(leia_lens_owner_holds_2d(&o));
+
+	// A window's mask says 3D: lens on, not held, sent (the context is ours).
+	struct leia_zone_wish zb = {0};
+	dp_publish(&c, &o, &zb, DP_B, 1);
+	CHECK(c.pref_on && !leia_lens_owner_holds_2d(&o));
+	// Its mask is cleared: held again.
+	dp_clear(&c, &o, &zb, DP_B);
+	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
+
+	// Every voter gone: no call, the lens stays off, so the hold stays.
+	gone(&c, &o, DP_A);
+	gone(&c, &o, DP_B);
+	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
+	// A new instance's 3D request ends it.
+	vote(&c, &o, DP_C, true);
+	CHECK(c.pref_on && !leia_lens_owner_holds_2d(&o));
+	gone(&c, &o, DP_C);
+
+	// A lens released for the last EXTERNAL weaver is not a 2D hold.
+	struct leia_lens_owner e = {0};
+	new_context(&c, &e);
+	external_created(&c, &e);
+	external_destroyed(&c, &e);
+	CHECK(!c.pref_on && !leia_lens_owner_holds_2d(&e));
+}
+
 int
 main(void)
 {
@@ -756,6 +799,7 @@ main(void)
 	test_table_capacity();
 	test_zone_wish_gate();
 	test_zone_wish_drives_the_table();
+	test_holds_2d_follows_the_lens_we_turned_off();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_lens_owner_linux: %d failure(s)\n", g_failures);
 		return EXIT_FAILURE;
