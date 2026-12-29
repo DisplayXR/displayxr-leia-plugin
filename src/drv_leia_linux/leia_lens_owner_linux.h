@@ -438,6 +438,75 @@ leia_lens_owner_commit_release(struct leia_lens_owner *o)
 	o->ctx_app_owned = true;
 }
 
+/*
+ *
+ * The local-zone mask as a vote (ADR-027 Decision 6, ADR-067 §6.3).
+ *
+ * The Linux display processor is given the mask as a GPU image only
+ * (publish_local_zone_mask: a VkImageView, a size, the screen anchor and a
+ * content generation `seq`). It does not read the pixels back. It relies on the
+ * runtime's rule for that slot instead: the runtime publishes a mask only while
+ * some area of it is 3D, and calls clear_local_zone_mask when no 3D area is left
+ * (or when the instance stops being the screen's mask writer). So:
+ *
+ *  - publish = this instance votes 3D;
+ *  - clear   = this instance votes 2D, if its mask had voted before (an
+ *              instance that never published has no mask vote to withdraw).
+ *
+ * A caller that wants an all-2D mask to turn the lens off must send it as a
+ * clear, not as a publish of an all-zero image.
+ *
+ * The vote is cast on an edge only: when the wish changes, when a publish
+ * carries a new content generation (a new statement, so it wins over a
+ * request_display_mode the same instance made since), or after a cast that
+ * failed. A same-generation republish (a drag moves only the anchor) casts
+ * nothing. The state is per display-processor instance; the runtime makes one
+ * call at a time per instance, so it needs no lock of its own.
+ *
+ */
+
+struct leia_zone_wish
+{
+	bool cast;     //!< a mask vote was cast successfully
+	bool want_3d;  //!< the last vote cast (valid when @ref cast)
+	uint64_t seq;  //!< the publish generation of the last vote cast
+};
+
+/*!
+ * A publish of generation @p seq arrived. Returns true when the caller must cast
+ * the 3D vote now; then call leia_zone_wish_record() with the call's result.
+ */
+static inline bool
+leia_zone_wish_on_publish(const struct leia_zone_wish *z, uint64_t seq)
+{
+	return !z->cast || !z->want_3d || z->seq != seq;
+}
+
+/*!
+ * A clear arrived. Returns true when the caller must cast the 2D vote now (the
+ * mask had voted 3D); then call leia_zone_wish_record() with the result.
+ */
+static inline bool
+leia_zone_wish_on_clear(const struct leia_zone_wish *z)
+{
+	return z->cast && z->want_3d;
+}
+
+//! Record a cast of @p want_3d (generation @p seq; ignored for a clear). A
+//! failed call is not recorded, so the next publish or clear casts again.
+static inline void
+leia_zone_wish_record(struct leia_zone_wish *z, bool want_3d, uint64_t seq, bool ok)
+{
+	if (!ok) {
+		return;
+	}
+	z->cast = true;
+	z->want_3d = want_3d;
+	if (want_3d) {
+		z->seq = seq;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

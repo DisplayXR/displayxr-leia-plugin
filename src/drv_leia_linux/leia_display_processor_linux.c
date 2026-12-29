@@ -26,6 +26,7 @@
 #include "leia_compose_push_linux.h"
 #include "leia_screen_linux.h"
 #include "leia_display_claims_linux.h"
+#include "leia_lens_owner_linux.h" // struct leia_zone_wish: the mask's lens vote
 
 #include "xrt/xrt_display_processor_vk.h"
 #include "xrt/xrt_display_metrics.h"
@@ -79,6 +80,9 @@ struct leia_dp_linux
 	uint32_t zone_last_w, zone_last_h;
 	uint32_t zone_last_mask_w, zone_last_mask_h;
 	uint64_t zone_last_seq;
+	//! The mask's lens vote (leia_lens_owner_linux.h, "the local-zone mask as
+	//! a vote"): publish = 3D, clear = 2D, cast on edges only.
+	struct leia_zone_wish zone_wish;
 
 	// --- Transparency: pre-weave compose-under-bg (runtime#757) ---------
 	// The srSDK weaver flattens alpha (contract R-W12), so — exactly like the
@@ -2667,14 +2671,14 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	if (mask_view == VK_NULL_HANDLE || mask_width == 0 || mask_height == 0) {
 		return false;
 	}
-	// Change-gated geometry log (seq ticks every frame — not a change). The
-	// zone content itself is already composited into the atlas the weaver
-	// samples; the mask is the panel's global 2D/3D lens wish (single-zone
-	// panel → any-nonzero collapses to global 3D, which the active display
-	// mode already reflects). Record for logging + future per-region lens.
-	// Lens vote: once the mask content is read (any non-zero pixel), feed it
-	// as this instance's vote with leiasr_lnx_set_zone_mask_wish(ldp->sr, any)
-	// -- the SAME vote as request_display_mode, so 2D withdraws both.
+	// The zone content itself is already composited into the atlas the weaver
+	// samples; what the mask decides here is the panel's lens. The Odyssey /
+	// DS1 are single-zone panels, so the wish collapses to one global on/off,
+	// cast as this instance's vote in the per-DP lens table (#705) -- the SAME
+	// vote request_display_mode writes, so 2D withdraws both. The image is not
+	// read back: the runtime publishes only while some area is 3D and clears
+	// when none is left (leia_lens_owner_linux.h, "the local-zone mask as a
+	// vote"), so a publish IS "the mask has a non-zero pixel".
 	bool geo_changed = !ldp->zone_active || screen_x != ldp->zone_last_x || screen_y != ldp->zone_last_y ||
 	                   screen_w != ldp->zone_last_w || screen_h != ldp->zone_last_h ||
 	                   mask_width != ldp->zone_last_mask_w || mask_height != ldp->zone_last_mask_h;
@@ -2690,6 +2694,17 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	ldp->zone_last_mask_w = mask_width;
 	ldp->zone_last_mask_h = mask_height;
 	ldp->zone_last_seq = seq;
+
+	if (ldp->sr != NULL && leia_zone_wish_on_publish(&ldp->zone_wish, seq)) {
+		const bool ok = leiasr_lnx_set_zone_mask_wish(ldp->sr, true);
+		if (ok && (!ldp->zone_wish.cast || !ldp->zone_wish.want_3d)) {
+			// An edge of this instance's mask vote, not a per-frame line. A
+			// failed cast is logged once by the backend and retried at the
+			// next publish.
+			U_LOG_W("leia_lnx_dp: zone mask has a 3D area -> lens vote 3D");
+		}
+		leia_zone_wish_record(&ldp->zone_wish, true, seq, ok);
+	}
 	return true;
 }
 
@@ -2701,8 +2716,14 @@ leia_lnx_dp_clear_local_zone_mask(struct xrt_display_processor *xdp)
 		U_LOG_W("leia_lnx_dp: zone cleared");
 	}
 	ldp->zone_active = false;
-	// Lens vote: with the publish wired (see above), a clear is an empty mask:
-	// leiasr_lnx_set_zone_mask_wish(ldp->sr, false).
+	// A clear is the runtime's "no 3D area" (it never publishes an all-zero
+	// mask): withdraw this instance's 3D mask vote, if it cast one.
+	if (ldp->sr != NULL && leia_zone_wish_on_clear(&ldp->zone_wish)) {
+		const bool ok = leiasr_lnx_set_zone_mask_wish(ldp->sr, false);
+		U_LOG_W("leia_lnx_dp: zone mask cleared -> lens vote 2D (%s)",
+		        ok ? "cast" : "not cast, retried at the next clear");
+		leia_zone_wish_record(&ldp->zone_wish, false, 0, ok);
+	}
 	return true;
 }
 
@@ -2825,6 +2846,13 @@ leia_lnx_dp_create(void *vk_bundle,
 	    .graphics_queue = vk->main_queue->queue,
 	    .graphics_queue_family = vk->main_queue->family_index,
 	    .command_pool = (VkCommandPool)(uintptr_t)vk_cmd_pool,
+	    // The runtime's lock for this queue (vk_queue_lock). Its pthread member
+	    // is taken directly: struct os_mutex starts with it in every build
+	    // (NDEBUG appends debug fields after it), so this does not depend on the
+	    // runtime and the plug-in agreeing on NDEBUG, and os_mutex_lock's
+	    // debug-only `initialized` assert is not reached through a bundle whose
+	    // mutexes were never initialised (zeroed = a default glibc mutex).
+	    .queue_lock = &vk->main_queue->mutex.mutex,
 	    .x11_window = window_handle,
 	    .x11_connection = NULL,
 	    .retry_budget_s = 5.0, // Windows-parity connect budget (R-W1)

@@ -579,9 +579,17 @@ sr_ctx_reapply_lens_locked(void)
  * Lazily bring up the process-wide SR context, retrying srCreateInstance for
  * up to @p retry_budget_s while the SR runtime is unreachable (R-W1).
  * Returns the resulting seam code; SUCCESS ⟹ g_ctx.state == SR_CTX_READY.
+ *
+ * With @p pin_weaver, a SUCCESS also counts one weaver alive on the context
+ * (g_ctx.live_weavers++), taken INSIDE the same g_ctx_lock section that saw
+ * the context READY. A pin taken after this function returned left a window in
+ * which leiasr_lnx_release_context() (or the replacement of an invalidated
+ * context) could tear the context down with live_weavers == 0 under a weaver
+ * about to be created on it. The caller drops the pin with
+ * sr_ctx_weaver_unpin() on every later failure path and in leiasr_lnx_destroy.
  */
 static enum leiasr_lnx_result
-sr_ctx_ensure(double retry_budget_s)
+sr_ctx_ensure_ex(double retry_budget_s, bool pin_weaver)
 {
 	pthread_mutex_lock(&g_ctx_lock);
 	if (!leia_sr_exit_allows_create(&g_exit)) {
@@ -626,6 +634,9 @@ sr_ctx_ensure(double retry_budget_s)
 		}
 	}
 	if (g_ctx.state == SR_CTX_READY) {
+		if (pin_weaver) {
+			g_ctx.live_weavers++;
+		}
 		pthread_mutex_unlock(&g_ctx_lock);
 		return LEIASR_LNX_SUCCESS;
 	}
@@ -731,6 +742,9 @@ sr_ctx_ensure(double retry_budget_s)
 	 * registered after them runs before their destructors. */
 	sr_ctx_arm_exit_hook_locked(LEIA_SR_EXIT_SITE_CONTEXT);
 
+	if (pin_weaver) {
+		g_ctx.live_weavers++;
+	}
 	pthread_mutex_unlock(&g_ctx_lock);
 	return LEIASR_LNX_SUCCESS;
 
@@ -740,6 +754,13 @@ fail:
 	g_ctx.last_fail_ns = os_monotonic_get_ns();
 	pthread_mutex_unlock(&g_ctx_lock);
 	return out;
+}
+
+//! sr_ctx_ensure_ex() without a weaver pin: display queries, lens, tracking.
+static enum leiasr_lnx_result
+sr_ctx_ensure(double retry_budget_s)
+{
+	return sr_ctx_ensure_ex(retry_budget_s, false);
 }
 
 /*!
@@ -1843,21 +1864,71 @@ sdk_set_compose_inputs(struct leiasr_lnx *lnx, const struct leiasr_lnx_weave_inp
  *
  */
 
-//! Count a weaver alive on the current context (see sr_ctx::live_weavers).
-static void
-sr_ctx_weaver_pin(void)
+/*
+ * The weaver's queue (leiasr_lnx_create_info::queue_lock). LeiaSR's Vulkan
+ * weaver keeps a lock per weaver only; nothing in the SDK guards the queue,
+ * the command pool or the device across weavers, and the runtime submits to
+ * the same queue. So every SR call that can submit to, wait on, or wait the
+ * whole device of that queue runs under the runtime's queue lock:
+ *   srCreateWeaverVulkan  records from the command pool, submits to the queue
+ *                         and vkQueueWaitIdle's it;
+ *   srDestroyWeaver       vkDeviceWaitIdle (every queue of the device is
+ *                         externally synchronised) and frees from the pool;
+ *   srWeaverWeave         vkQueueWaitIdle's on a pixel-stamp change, a
+ *                         correction-texture reload or a compose-cache resize.
+ * The plug-in calls neither srWeaverWeaveSubmitted nor late-latch enable, and
+ * submits or presents nothing of its own. Lock order: the queue lock is a LEAF.
+ * No g_ctx_lock, loss_mode_lock or other plug-in lock is taken while it is held
+ * (none of the three calls above runs under g_ctx_lock either). The runtime
+ * holds it only around its own vkQueueSubmit / vkQueuePresentKHR / wait-idle,
+ * never around a display-processor call, except the weave_submitted slot, which
+ * this plug-in does not implement (if it ever does, it must not take it).
+ */
+static pthread_mutex_t g_sr_queue_fallback = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *
+sdk_queue_lock_of(const struct leiasr_lnx_create_info *info)
 {
-	pthread_mutex_lock(&g_ctx_lock);
-	g_ctx.live_weavers++;
-	pthread_mutex_unlock(&g_ctx_lock);
+	return info->queue_lock != NULL ? info->queue_lock : &g_sr_queue_fallback;
 }
 
+//! Drop a weaver pin taken by sr_ctx_ensure_ex(..., true).
 static void
 sr_ctx_weaver_unpin(void)
 {
 	pthread_mutex_lock(&g_ctx_lock);
 	if (g_ctx.live_weavers > 0) {
 		g_ctx.live_weavers--;
+	}
+	pthread_mutex_unlock(&g_ctx_lock);
+}
+
+/*!
+ * An EXTERNAL-routed weaver is gone (destroyed, or its creation failed after
+ * leia_lens_owner_on_external_weaver_created counted it): uncount it, and
+ * release the lens when it was the last one.
+ */
+static void
+sdk_external_weaver_gone(void)
+{
+	/* Last EXTERNAL weaver gone with the lens on because of us: release it.
+	 * SRService keeps the lens ON while ANY client holds an ENABLE, and
+	 * this SR context outlives the session (runbook §4, "Co-existing"). */
+	pthread_mutex_lock(&g_ctx_lock);
+	if (leia_lens_owner_on_external_weaver_destroyed(&g_lens_owner) == LEIA_LENS_ACTION_DISABLE) {
+		const SrResult lr = g_ctx.lens != NULL ? srLensDisable(g_ctx.lens) : SR_ERROR_HANDLE_INVALID;
+		if (SR_SUCCEEDED(lr)) {
+			U_LOG_W("leia_sr_sdk: lens OFF — the last EXTERNAL-routed weaver is gone");
+		} else {
+			LOG_SR_ONCE("srLensDisable (EXTERNAL weaver release)", lr);
+		}
+		/* Recorded EVEN WHEN THE CALL FAILED (review 4): the usual failure
+		 * is a context SRService invalidated (restart), whose lens handle
+		 * is dead. Leaving last_sent = 3D would make the next context
+		 * re-apply ENABLE (leia_lens_owner_on_new_context) with no weaver
+		 * alive, and the lens would stay on over the 2D desktop. A dead
+		 * context's preference died with its connection anyway. */
+		leia_lens_owner_commit_release(&g_lens_owner);
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 }
@@ -1869,15 +1940,15 @@ leiasr_lnx_create(const struct leiasr_lnx_create_info *info, struct leiasr_lnx *
 		return LEIASR_LNX_ERROR_FAILED;
 	}
 
-	enum leiasr_lnx_result res = sr_ctx_ensure(info->retry_budget_s);
+	/* Pin the context for the weaver's lifetime: it is only replaced or
+	 * released while no weaver is alive on it. The pin is taken by
+	 * sr_ctx_ensure_ex under the same lock that saw the context READY, so no
+	 * release or replacement can slip in between; on SUCCESS it is ours to
+	 * drop on every failure path below. */
+	enum leiasr_lnx_result res = sr_ctx_ensure_ex(info->retry_budget_s, true);
 	if (res != LEIASR_LNX_SUCCESS) {
 		return res;
 	}
-
-	/* Pin the context for the weaver's lifetime: sr_ctx_ensure only replaces
-	 * an invalidated context while no weaver is alive on it. Taken before the
-	 * weaver exists so a concurrent replacement cannot slip in between. */
-	sr_ctx_weaver_pin();
 
 	SrRuntimeCapabilities caps = SrRuntimeCapabilities();
 	if (SR_FAILED(srGetRuntimeCapabilities(g_ctx.instance, &caps)) ||
@@ -1932,7 +2003,9 @@ leiasr_lnx_create(const struct leiasr_lnx_create_info *info, struct leiasr_lnx *
 		struct leia_lnx_sr_weaver_chain chain;
 		wci.pNext = leia_lnx_sr_build_weaver_chain(&plan, &chain, wci.pNext);
 #endif
+		pthread_mutex_lock(sdk_queue_lock_of(info));
 		sres = srCreateWeaverVulkan(g_ctx.instance, &wci, &lnx->weaver);
+		pthread_mutex_unlock(sdk_queue_lock_of(info));
 		if (SR_SUCCEEDED(sres)) {
 			break;
 		}
@@ -1997,7 +2070,15 @@ leiasr_lnx_create(const struct leiasr_lnx_create_info *info, struct leiasr_lnx *
 	                                                                : VK_FORMAT_B8G8R8A8_UNORM;
 	if (sdk_create_render_pass(lnx, rp_format) != VK_SUCCESS) {
 		U_LOG_W("leia_sr_sdk: render pass creation failed (format %d)", rp_format);
+		pthread_mutex_lock(sdk_queue_lock_of(info));
 		srDestroyWeaver(lnx->weaver);
+		pthread_mutex_unlock(sdk_queue_lock_of(info));
+		if (lnx->external_routed) {
+			/* It was counted above (on_external_weaver_created): uncount it,
+			 * or external_weavers stays > 0 for good and the last real
+			 * EXTERNAL weaver never releases the lens. */
+			sdk_external_weaver_gone();
+		}
 		free(lnx);
 		sr_ctx_weaver_unpin();
 		return LEIASR_LNX_ERROR_FAILED;
@@ -2035,7 +2116,9 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 	/* Weaver-scoped teardown only (R-W10): the process-lifetime SR context
 	 * stays up (see file header) and is torn down at .so unload. */
 	if (lnx->weaver != NULL) {
+		pthread_mutex_lock(sdk_queue_lock_of(&lnx->info));
 		srDestroyWeaver(lnx->weaver);
+		pthread_mutex_unlock(sdk_queue_lock_of(&lnx->info));
 	}
 	/* The instance loses its lens vote, whatever it was; the lens follows the
 	 * remaining votes (leia_lens_owner_linux.h, "the vote table"). With no
@@ -2053,26 +2136,7 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
 	if (lnx->external_routed) {
-		/* Last EXTERNAL weaver gone with the lens on because of us: release it.
-		 * SRService keeps the lens ON while ANY client holds an ENABLE, and
-		 * this SR context outlives the session (runbook §4, "Co-existing"). */
-		pthread_mutex_lock(&g_ctx_lock);
-		if (leia_lens_owner_on_external_weaver_destroyed(&g_lens_owner) == LEIA_LENS_ACTION_DISABLE) {
-			const SrResult lr = g_ctx.lens != NULL ? srLensDisable(g_ctx.lens) : SR_ERROR_HANDLE_INVALID;
-			if (SR_SUCCEEDED(lr)) {
-				U_LOG_W("leia_sr_sdk: lens OFF — the last EXTERNAL-routed weaver is gone");
-			} else {
-				LOG_SR_ONCE("srLensDisable (EXTERNAL weaver release)", lr);
-			}
-			/* Recorded EVEN WHEN THE CALL FAILED (review 4): the usual failure
-			 * is a context SRService invalidated (restart), whose lens handle
-			 * is dead. Leaving last_sent = 3D would make the next context
-			 * re-apply ENABLE (leia_lens_owner_on_new_context) with no weaver
-			 * alive, and the lens would stay on over the 2D desktop. A dead
-			 * context's preference died with its connection anyway. */
-			leia_lens_owner_commit_release(&g_lens_owner);
-		}
-		pthread_mutex_unlock(&g_ctx_lock);
+		sdk_external_weaver_gone();
 	}
 	sdk_fb_cache_flush(lnx);
 	sdk_flip_cache_flush(lnx);
@@ -2279,7 +2343,9 @@ leiasr_lnx_weave(struct leiasr_lnx *lnx,
 	(void)composing;
 #endif
 
+	pthread_mutex_lock(sdk_queue_lock_of(&lnx->info));
 	res = srWeaverWeave(lnx->weaver);
+	pthread_mutex_unlock(sdk_queue_lock_of(&lnx->info));
 	if (SR_FAILED(res)) {
 		LOG_SR_ONCE("srWeaverWeave", res);
 	}
@@ -2766,8 +2832,9 @@ sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 	if (action == LEIA_LENS_ACTION_NONE) {
 		static bool logged_delegated;
 		if (!logged_delegated) {
-			U_LOG_W("leia_sr_sdk: request_display_mode(3D) left to the weaver — no lens call until "
-			        "something asks for 2D (keeps the weaver's off-panel lens release)");
+			U_LOG_W("leia_sr_sdk: %s(3D) left to the weaver — no lens call until "
+			        "something asks for 2D (keeps the weaver's off-panel lens release)",
+			        what);
 			logged_delegated = true;
 		}
 	}
@@ -2813,12 +2880,24 @@ leiasr_lnx_get_hardware_3d_state(struct leiasr_lnx *lnx, bool *out_is_3d)
 	if (out_is_3d == NULL) {
 		return false;
 	}
-	if (g_ctx.lens != NULL) {
-		SrBool32 enabled = SR_FALSE;
-		if (SR_SUCCEEDED(srLensIsEnabled(g_ctx.lens, &enabled))) {
-			*out_is_3d = enabled == SR_TRUE;
-			return true;
+	/* g_ctx.lens is only valid under g_ctx_lock: a release or the replacement
+	 * of an invalidated context destroys it (sr_ctx_teardown_locked /
+	 * sr_ctx_abandon_locked) under that lock. TRY only: the lock is held for
+	 * seconds at times (srCreateInstance's retry budget, the bounded
+	 * teardown), and this is asked per frame. While it is busy, answer from the
+	 * LENS_ON/OFF event atomic, which is what the fallback below reads anyway.
+	 * No plug-in lock is held here and none is taken under g_ctx_lock while
+	 * this waits (the trylock cannot wait), so no lock order is added. */
+	if (pthread_mutex_trylock(&g_ctx_lock) == 0) {
+		if (g_ctx.lens != NULL) {
+			SrBool32 enabled = SR_FALSE;
+			if (SR_SUCCEEDED(srLensIsEnabled(g_ctx.lens, &enabled))) {
+				pthread_mutex_unlock(&g_ctx_lock);
+				*out_is_3d = enabled == SR_TRUE;
+				return true;
+			}
 		}
+		pthread_mutex_unlock(&g_ctx_lock);
 	}
 	/* Fall back to the LENS_ON/OFF event atomic. */
 	*out_is_3d = atomic_load(&g_ctx.lens_on);
