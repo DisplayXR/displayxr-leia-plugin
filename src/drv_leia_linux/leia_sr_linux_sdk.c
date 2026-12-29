@@ -2775,6 +2775,7 @@ sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 	snprintf(why, sizeof(why), "%s(%s)", what, want_3d ? "3D" : "2D");
 	const bool ok = sr_ctx_send_lens_locked(action, why);
 	if (ok) {
+		const bool vote_changed = leia_lens_owner_vote_of(&g_lens_owner, lnx) != leia_lens_vote_of(want_3d);
 		if (!leia_lens_owner_record_vote(&g_lens_owner, lnx, want_3d)) {
 			static bool logged_full;
 			if (!logged_full) {
@@ -2783,8 +2784,8 @@ sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 				        LEIA_LENS_MAX_VOTERS, why, (void *)lnx);
 				logged_full = true;
 			}
-		} else if (!want_3d && leia_lens_owner_combined(&g_lens_owner) == LEIA_LENS_VOTE_3D) {
-			/* Not per frame: a request is an app/runtime mode change. */
+		} else if (vote_changed && !want_3d && leia_lens_owner_combined(&g_lens_owner) == LEIA_LENS_VOTE_3D) {
+			/* Once per change of this instance's vote, never per frame. */
 			U_LOG_W("leia_sr_sdk: %s from DP %p — %u other display processor(s) still want 3D, lens stays ON",
 			        why, (void *)lnx, leia_lens_owner_count_3d(&g_lens_owner));
 		}

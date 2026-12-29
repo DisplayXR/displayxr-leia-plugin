@@ -202,6 +202,18 @@ leia_lens_owner_combined_with(const struct leia_lens_owner *o, const void *id, e
 	return c;
 }
 
+//! Instance @p id's current vote (NONE if it never voted).
+static inline enum leia_lens_vote
+leia_lens_owner_vote_of(const struct leia_lens_owner *o, const void *id)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (id != NULL && o->voters[i].id == id) {
+			return o->voters[i].vote;
+		}
+	}
+	return LEIA_LENS_VOTE_NONE;
+}
+
 //! Live instances voting 3D (for the log).
 static inline uint32_t
 leia_lens_owner_count_3d(const struct leia_lens_owner *o)

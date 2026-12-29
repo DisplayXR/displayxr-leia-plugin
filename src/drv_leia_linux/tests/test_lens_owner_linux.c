@@ -347,6 +347,8 @@ test_votes_n_instances(void)
 	CHECK(c.disables == 0 && c.pref_on && !c.app_owns);
 	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_3D);
 	CHECK(leia_lens_owner_count_3d(&o) == 3);
+	CHECK(leia_lens_owner_vote_of(&o, DP_B) == LEIA_LENS_VOTE_2D);
+	CHECK(leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_3D);
 
 	// All four in 2D: the last 3D vote withdrawn turns the lens off.
 	vote(&c, &o, DP_A, false);
