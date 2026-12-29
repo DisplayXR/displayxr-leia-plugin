@@ -189,7 +189,28 @@ DisplayXR acting on its behalf.
 | 3D requested, nothing has ever asked for 2D | none | The runtime asks for 3D at every `xrBeginSession`. The weaver lights the lens at its first woven frame anyway, so sending it would only give ownership away. |
 | 2D requested | `srLensDisable` | Takes ownership. Deliberately: nothing else could turn the lens off. |
 | 3D requested after any 2D | `srLensEnable` | We own the lens now; the weaver will not turn it back on. |
-| New SR context (first creation, retry after a failed bring-up, or replacement of a context invalidated by an SRService restart) | the last call sent, if any | So "the application took control" survives the restart. With nothing sent yet, nothing is re-applied and the new context's weaver owns the lens. |
+| New SR context (first creation, retry after a failed bring-up, or replacement of a context invalidated by an SRService restart) | the combined vote (below), or the last call sent when no live display processor has voted; nothing if no call is standing | So "the application took control" survives the restart. With nothing sent yet, nothing is re-applied and the new context's weaver owns the lens. |
+
+### Several windows, one lens: the vote table
+
+Every display processor in the service (one per window or screen segment) shares that one SR
+context, so they share one lens preference. Each display processor therefore has **one vote**,
+2D or 3D, and the lens is **on while at least one live display processor votes 3D**. The rules
+above are applied to that combined vote, not to the last request.
+
+- A `request_display_mode` and a local-zone mask write the **same** vote of that display
+  processor (a mask with any 3D pixel = 3D, an empty or cleared mask = 2D), so turning 3D off
+  withdraws both. The Linux DP's `publish_local_zone_mask` does not read the mask content yet;
+  `leiasr_lnx_set_zone_mask_wish` is the hook it will call.
+- A display processor that has **never voted counts as nothing**: creating a window does not
+  switch the lens on or off. (An EXTERNAL-routed weaver's creation still turns the lens on, as
+  before: it stands in for the vote such a weaver never casts.)
+- A **destroyed** display processor loses its vote, whatever it was, and the lens follows the
+  remaining votes. The last vote gone makes no call by itself, as before; the last EXTERNAL
+  weaver gone releases the lens, as before.
+- With **one** display processor this is exactly the previous behaviour: the combined vote is its
+  own wish. `test_lens_owner_linux` replays every sequence of up to six steps through the old and
+  the new entry points and requires identical calls and state.
 
 ### The contract every caller must keep
 
