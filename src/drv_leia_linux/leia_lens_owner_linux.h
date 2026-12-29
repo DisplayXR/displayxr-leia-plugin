@@ -42,15 +42,50 @@
  *
  * The last request actually sent is remembered process-wide. When a NEW SR
  * context comes up (first creation, or a re-creation after the SR context was
- * invalidated by an SRService restart), that request is re-applied, so "the
+ * invalidated by an SRService restart), the lens state is re-applied, so "the
  * application took control" survives the restart. If nothing was ever sent,
  * nothing is re-applied and the new context's weaver owns the lens, which is
- * what the SDK intends.
+ * what the SDK intends. What is re-applied is the COMBINED vote below when any
+ * live instance has voted, else the last request sent.
+ *
+ * ## Several display processors, one lens: the vote table
+ *
+ * Every display-processor instance in the service shares the ONE SR context,
+ * so it shares one lens preference too. Sending each instance's wish straight
+ * through made the lens follow whichever window asked last: one window's 2D
+ * turned the lens off under every other woven window. So each instance has
+ * ONE vote (2D or 3D), and the lens is ON while at least one live instance
+ * votes 3D:
+ *
+ *  - A request (`request_display_mode`) and a local-zone mask (non-empty 3D
+ *    mask = 3D, empty = 2D) write the SAME vote of that instance, so turning
+ *    3D off withdraws both.
+ *  - An instance that never voted counts as nothing: creating a window does not
+ *    switch the lens on or off. (An EXTERNAL-routed weaver's creation still
+ *    turns the lens on, as before: that rule stands in for the vote such a
+ *    weaver never casts itself, see on_external_weaver_created.)
+ *  - A destroyed instance loses its vote, whatever it was; the lens follows the
+ *    remaining votes. The last one gone changes nothing by itself (exactly as
+ *    before), and the last EXTERNAL weaver gone releases the lens, as before.
+ *  - The combined vote is fed through the SAME single-wish rules above
+ *    (leia_lens_owner_on_request), so the delegation of an untoggled 3D and the
+ *    LeiaSR #266 ownership semantics are unchanged.
+ *
+ * **One instance is exactly the old behaviour**: with one voter the combined
+ * vote IS that voter's wish, so leia_lens_owner_on_vote() returns what
+ * leia_lens_owner_on_request() returned for that wish; a vote is recorded only
+ * when its call succeeded, so the combined vote never differs from the last
+ * request sent except where that request was itself delegated (sent nothing)
+ * or released, and on_new_context() re-applies nothing in exactly those cases;
+ * and the single voter's removal leaves no vote, which makes no call. Callers
+ * with one owner per DP (macOS) keep using on_request() + commit() and never
+ * touch the table.
  */
 
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -63,6 +98,24 @@ enum leia_lens_req
 	LEIA_LENS_REQ_NONE = 0, //!< never sent: the weaver owns the lens
 	LEIA_LENS_REQ_2D,       //!< srLensDisable was the last call sent
 	LEIA_LENS_REQ_3D,       //!< srLensEnable was the last call sent
+};
+
+//! One display-processor instance's vote (see "the vote table" above).
+enum leia_lens_vote
+{
+	LEIA_LENS_VOTE_NONE = 0, //!< never voted (or gone): counts as nothing
+	LEIA_LENS_VOTE_2D,
+	LEIA_LENS_VOTE_3D,
+};
+
+//! Live instances a table holds. A display processor is one window or one
+//! screen segment; a service with more than this is far outside any use.
+#define LEIA_LENS_MAX_VOTERS 64
+
+struct leia_lens_voter
+{
+	const void *id; //!< the instance's identity (its struct leiasr_lnx *); NULL = free slot
+	enum leia_lens_vote vote;
 };
 
 //! What the caller must do with the SDK.
@@ -90,7 +143,77 @@ struct leia_lens_owner
 	 * lens on. See leia_lens_owner_on_external_weaver_created().
 	 */
 	uint32_t external_weavers;
+	//! One vote per live instance that has voted. Survives context
+	//! re-creation (it is the instances' wish, not the context's state).
+	struct leia_lens_voter voters[LEIA_LENS_MAX_VOTERS];
 };
+
+/*
+ *
+ * The vote table.
+ *
+ */
+
+static inline enum leia_lens_vote
+leia_lens_vote_of(bool want_3d)
+{
+	return want_3d ? LEIA_LENS_VOTE_3D : LEIA_LENS_VOTE_2D;
+}
+
+//! The combined vote of the live instances: 3D if any votes 3D, else 2D if
+//! any votes 2D, else NONE (nobody has voted).
+static inline enum leia_lens_vote
+leia_lens_owner_combined(const struct leia_lens_owner *o)
+{
+	enum leia_lens_vote c = LEIA_LENS_VOTE_NONE;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (o->voters[i].id == NULL) {
+			continue;
+		}
+		if (o->voters[i].vote == LEIA_LENS_VOTE_3D) {
+			return LEIA_LENS_VOTE_3D;
+		}
+		if (o->voters[i].vote == LEIA_LENS_VOTE_2D) {
+			c = LEIA_LENS_VOTE_2D;
+		}
+	}
+	return c;
+}
+
+//! The combined vote if @p id's vote were @p vote (the table is not changed).
+static inline enum leia_lens_vote
+leia_lens_owner_combined_with(const struct leia_lens_owner *o, const void *id, enum leia_lens_vote vote)
+{
+	if (vote == LEIA_LENS_VOTE_3D) {
+		return LEIA_LENS_VOTE_3D;
+	}
+	enum leia_lens_vote c = vote;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (o->voters[i].id == NULL || o->voters[i].id == id) {
+			continue;
+		}
+		if (o->voters[i].vote == LEIA_LENS_VOTE_3D) {
+			return LEIA_LENS_VOTE_3D;
+		}
+		if (o->voters[i].vote == LEIA_LENS_VOTE_2D) {
+			c = LEIA_LENS_VOTE_2D;
+		}
+	}
+	return c;
+}
+
+//! Live instances voting 3D (for the log).
+static inline uint32_t
+leia_lens_owner_count_3d(const struct leia_lens_owner *o)
+{
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (o->voters[i].id != NULL && o->voters[i].vote == LEIA_LENS_VOTE_3D) {
+			n++;
+		}
+	}
+	return n;
+}
 
 /*!
  * What a request_display_mode(@p want_3d) must send. Does not change state:
@@ -109,6 +232,97 @@ leia_lens_owner_on_request(const struct leia_lens_owner *o, bool want_3d)
 		return LEIA_LENS_ACTION_NONE;
 	}
 	return want_3d ? LEIA_LENS_ACTION_ENABLE : LEIA_LENS_ACTION_DISABLE;
+}
+
+/*!
+ * What instance @p id wishing @p want_3d (a request_display_mode, or a zone
+ * mask: non-empty 3D mask = true, empty = false) must send: the single-wish
+ * rule of leia_lens_owner_on_request() applied to the COMBINED vote with this
+ * wish in it. So a 2D wish while another instance still votes 3D sends 3D (or
+ * nothing, while the weaver still owns the lens). Does not change state: once
+ * the call (if any) succeeded, commit the action with leia_lens_owner_commit()
+ * and the vote with leia_lens_owner_record_vote(), so a failed call is neither
+ * remembered as sent nor counted.
+ */
+static inline enum leia_lens_action
+leia_lens_owner_on_vote(const struct leia_lens_owner *o, const void *id, bool want_3d)
+{
+	const enum leia_lens_vote c = leia_lens_owner_combined_with(o, id, leia_lens_vote_of(want_3d));
+	return leia_lens_owner_on_request(o, c == LEIA_LENS_VOTE_3D);
+}
+
+//! A local-zone mask is the same vote as a request (ADR-027 wish; ADR-067: one
+//! mask writer per screen): a mask with any 3D pixel = 3D, an empty or cleared
+//! mask = 2D. Commit exactly like leia_lens_owner_on_vote().
+static inline enum leia_lens_action
+leia_lens_owner_on_zone_mask(const struct leia_lens_owner *o, const void *id, bool mask_has_3d)
+{
+	return leia_lens_owner_on_vote(o, id, mask_has_3d);
+}
+
+/*!
+ * Record instance @p id's vote, after its call succeeded. Returns false when
+ * the table is full (the vote is then not counted; the caller logs it).
+ */
+static inline bool
+leia_lens_owner_record_vote(struct leia_lens_owner *o, const void *id, bool want_3d)
+{
+	struct leia_lens_voter *free_slot = NULL;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (o->voters[i].id == id) {
+			o->voters[i].vote = leia_lens_vote_of(want_3d);
+			return true;
+		}
+		if (o->voters[i].id == NULL && free_slot == NULL) {
+			free_slot = &o->voters[i];
+		}
+	}
+	if (free_slot == NULL) {
+		return false;
+	}
+	free_slot->id = id;
+	free_slot->vote = leia_lens_vote_of(want_3d);
+	return true;
+}
+
+/*!
+ * Instance @p id is being destroyed: it loses its vote, whatever it was.
+ * Returns what the remaining votes need sent, committed with
+ * leia_lens_owner_commit() once the call succeeded:
+ *  - nothing, if @p id never voted (it counted as nothing), or if no live
+ *    instance has a vote left (the last one gone changes nothing by itself,
+ *    as before; an EXTERNAL weaver's release is on_external_weaver_destroyed);
+ *  - the combined vote, if it differs from what was last sent (3D still
+ *    delegated to the weaver while it owns the lens, as for a request).
+ */
+static inline enum leia_lens_action
+leia_lens_owner_on_voter_gone(struct leia_lens_owner *o, const void *id)
+{
+	bool had_vote = false;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (id != NULL && o->voters[i].id == id) {
+			had_vote = o->voters[i].vote != LEIA_LENS_VOTE_NONE;
+			o->voters[i].id = NULL;
+			o->voters[i].vote = LEIA_LENS_VOTE_NONE;
+		}
+	}
+	if (!had_vote) {
+		return LEIA_LENS_ACTION_NONE;
+	}
+	switch (leia_lens_owner_combined(o)) {
+	case LEIA_LENS_VOTE_3D:
+		if (o->last_sent == LEIA_LENS_REQ_3D) {
+			return LEIA_LENS_ACTION_NONE;
+		}
+		return leia_lens_owner_on_request(o, true);
+	case LEIA_LENS_VOTE_2D:
+		if (o->last_sent == LEIA_LENS_REQ_2D) {
+			return LEIA_LENS_ACTION_NONE;
+		}
+		return LEIA_LENS_ACTION_DISABLE;
+	case LEIA_LENS_VOTE_NONE:
+	default: return LEIA_LENS_ACTION_NONE;
+	}
 }
 
 //! Record that @p action was sent successfully (NONE is a no-op).
@@ -131,14 +345,24 @@ leia_lens_owner_commit(struct leia_lens_owner *o, enum leia_lens_action action)
 
 /*!
  * A new SR context (and lens handle) exists. Returns the request to re-apply
- * to it: the last one sent on any earlier context, or NONE if none was ever
- * sent (then the new context's weaver owns the lens). Commit the result the
- * same way as a request once the call succeeded.
+ * to it: NONE if no request is standing (none was ever sent, or the last one
+ * was released; then the new context's weaver owns the lens), else the
+ * COMBINED vote of the live instances, or the last request sent when no live
+ * instance has voted. Commit the result the same way as a request once the
+ * call succeeded.
  */
 static inline enum leia_lens_action
 leia_lens_owner_on_new_context(struct leia_lens_owner *o)
 {
 	o->ctx_app_owned = false;
+	if (o->last_sent != LEIA_LENS_REQ_NONE) {
+		switch (leia_lens_owner_combined(o)) {
+		case LEIA_LENS_VOTE_3D: return LEIA_LENS_ACTION_ENABLE;
+		case LEIA_LENS_VOTE_2D: return LEIA_LENS_ACTION_DISABLE;
+		case LEIA_LENS_VOTE_NONE:
+		default: break;
+		}
+	}
 	switch (o->last_sent) {
 	case LEIA_LENS_REQ_3D: return LEIA_LENS_ACTION_ENABLE;
 	case LEIA_LENS_REQ_2D: return LEIA_LENS_ACTION_DISABLE;

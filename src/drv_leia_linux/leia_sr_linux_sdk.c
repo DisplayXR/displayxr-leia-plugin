@@ -50,8 +50,9 @@
  *    preference per SR context, shared by srCreateLens and the weaver, and
  *    the first srLensEnable/Disable makes it ours for the context's life.
  *    We never make that call at startup, leave 3D to the weaver until
- *    something asks for 2D, and re-apply the last call sent to every new
- *    context (leia_lens_owner_linux.h). A context invalidated by an
+ *    something asks for 2D, and re-apply the standing state to every new
+ *    context. Every DP instance votes, and the lens is on while any live
+ *    one votes 3D (leia_lens_owner_linux.h). A context invalidated by an
  *    SRService restart (SR_EVENT_TYPE_CONTEXT_INVALID) is replaced once no
  *    weaver is alive on it; the dead one is abandoned, not destroyed.
  *
@@ -548,8 +549,10 @@ sr_ctx_send_lens_locked(enum leia_lens_action action, const char *why)
 }
 
 /*!
- * A new context's lens handle exists: re-apply the last request sent on an
- * earlier context, if any (leia_lens_owner_linux.h). Caller holds g_ctx_lock.
+ * A new context's lens handle exists: re-apply the standing lens state -- the
+ * combined vote of the live display processors, or the last request sent when
+ * none has voted -- if any request was ever sent (leia_lens_owner_linux.h).
+ * Caller holds g_ctx_lock.
  */
 static void
 sr_ctx_reapply_lens_locked(void)
@@ -2034,6 +2037,21 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 	if (lnx->weaver != NULL) {
 		srDestroyWeaver(lnx->weaver);
 	}
+	/* The instance loses its lens vote, whatever it was; the lens follows the
+	 * remaining votes (leia_lens_owner_linux.h, "the vote table"). With no
+	 * vote left this makes no call; the EXTERNAL release below still runs. */
+	pthread_mutex_lock(&g_ctx_lock);
+	{
+		const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, lnx);
+		if (va != LEIA_LENS_ACTION_NONE) {
+			if (g_ctx.lens != NULL &&
+			    sr_ctx_send_lens_locked(va, "a display processor closed — the remaining votes decide")) {
+				U_LOG_W("leia_sr_sdk: lens %s — DP %p closed, the remaining display processors' votes decide",
+				        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_ctx_lock);
 	if (lnx->external_routed) {
 		/* Last EXTERNAL weaver gone with the lens on because of us: release it.
 		 * SRService keeps the lens ON while ANY client holds an ENABLE, and
@@ -2725,23 +2743,26 @@ leiasr_lnx_query_display_info(struct leiasr_lnx_display_info *out_info)
  * sent. So whoever asks for 2D here -- the app, or the runtime degrading on its
  * behalf -- must ask for the previous state back when the reason clears,
  * because nothing else ever will.
+ *
+ * Every DP instance shares the one SR context, so each one VOTES (one vote per
+ * struct leiasr_lnx) and the lens is ON while any live instance votes 3D; the
+ * rules above apply to that combined vote (leia_lens_owner_linux.h, "the vote
+ * table"). A request and a local-zone mask write the same vote.
  */
-bool
-leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d)
+static bool
+sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 {
-	(void)lnx;
 	pthread_mutex_lock(&g_ctx_lock);
 	if (g_ctx.lens == NULL) {
 		pthread_mutex_unlock(&g_ctx_lock);
 		static bool logged;
 		if (!logged) {
-			U_LOG_W("leia_sr_sdk: request_display_mode(%s) with no lens handle — ignored",
-			        enable_3d ? "3D" : "2D");
+			U_LOG_W("leia_sr_sdk: %s(%s) with no lens handle — ignored", what, want_3d ? "3D" : "2D");
 			logged = true;
 		}
 		return false;
 	}
-	const enum leia_lens_action action = leia_lens_owner_on_request(&g_lens_owner, enable_3d);
+	const enum leia_lens_action action = leia_lens_owner_on_vote(&g_lens_owner, lnx, want_3d);
 	if (action == LEIA_LENS_ACTION_NONE) {
 		static bool logged_delegated;
 		if (!logged_delegated) {
@@ -2750,10 +2771,38 @@ leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d)
 			logged_delegated = true;
 		}
 	}
-	const bool ok = sr_ctx_send_lens_locked(action, enable_3d ? "request_display_mode(3D)"
-	                                                          : "request_display_mode(2D)");
+	char why[96];
+	snprintf(why, sizeof(why), "%s(%s)", what, want_3d ? "3D" : "2D");
+	const bool ok = sr_ctx_send_lens_locked(action, why);
+	if (ok) {
+		if (!leia_lens_owner_record_vote(&g_lens_owner, lnx, want_3d)) {
+			static bool logged_full;
+			if (!logged_full) {
+				U_LOG_W("leia_sr_sdk: lens vote table full (%d display processors) — %s from DP %p not "
+				        "counted",
+				        LEIA_LENS_MAX_VOTERS, why, (void *)lnx);
+				logged_full = true;
+			}
+		} else if (!want_3d && leia_lens_owner_combined(&g_lens_owner) == LEIA_LENS_VOTE_3D) {
+			/* Not per frame: a request is an app/runtime mode change. */
+			U_LOG_W("leia_sr_sdk: %s from DP %p — %u other display processor(s) still want 3D, lens stays ON",
+			        why, (void *)lnx, leia_lens_owner_count_3d(&g_lens_owner));
+		}
+	}
 	pthread_mutex_unlock(&g_ctx_lock);
 	return ok;
+}
+
+bool
+leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d)
+{
+	return sdk_lens_vote(lnx, enable_3d, "request_display_mode");
+}
+
+bool
+leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
+{
+	return sdk_lens_vote(lnx, mask_has_3d, "zone mask");
 }
 
 bool

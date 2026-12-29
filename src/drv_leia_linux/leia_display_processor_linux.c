@@ -2672,6 +2672,9 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	// samples; the mask is the panel's global 2D/3D lens wish (single-zone
 	// panel → any-nonzero collapses to global 3D, which the active display
 	// mode already reflects). Record for logging + future per-region lens.
+	// Lens vote: once the mask content is read (any non-zero pixel), feed it
+	// as this instance's vote with leiasr_lnx_set_zone_mask_wish(ldp->sr, any)
+	// -- the SAME vote as request_display_mode, so 2D withdraws both.
 	bool geo_changed = !ldp->zone_active || screen_x != ldp->zone_last_x || screen_y != ldp->zone_last_y ||
 	                   screen_w != ldp->zone_last_w || screen_h != ldp->zone_last_h ||
 	                   mask_width != ldp->zone_last_mask_w || mask_height != ldp->zone_last_mask_h;
@@ -2698,6 +2701,8 @@ leia_lnx_dp_clear_local_zone_mask(struct xrt_display_processor *xdp)
 		U_LOG_W("leia_lnx_dp: zone cleared");
 	}
 	ldp->zone_active = false;
+	// Lens vote: with the publish wired (see above), a clear is an empty mask:
+	// leiasr_lnx_set_zone_mask_wish(ldp->sr, false).
 	return true;
 }
 
