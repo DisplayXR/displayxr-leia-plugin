@@ -159,8 +159,7 @@ env_copy_trimmed(const char *raw, char *out, size_t out_cap)
 bool
 leia_sr_predict_trace_enabled(void)
 {
-	// Read once, cached, announced once -- the same shape as
-	// leia_sr_target_time_opt_in() (leia_sr_v2_common.cpp:50-68). The
+	// Read once, cached, announced once. The
 	// recorder is a property of the RUN, so re-reading it per weaver could
 	// only ever produce a file that disagrees with its sibling.
 	static int cached = -1;
@@ -378,6 +377,8 @@ write_header(leia_sr_predict_trace *rec)
 
 	fprintf(rec->fp, "# format=dxr-leia-predict-trace-3\n");
 	fprintf(rec->fp, "# arm=%s\n", rec->arm);
+	fprintf(rec->fp, "# note_arm=arm above is the configured TARGET_TIME (target=on, legacy=off, auto); "
+	                 "the arm column of each W row is the arm that weave actually used\n");
 	fprintf(rec->fp, "# weaver_arm=%s\n", rec->weaver_arm);
 	fprintf(rec->fp, "# plugin_version=%s\n", rec->plugin_version);
 	fprintf(rec->fp, "# sr_sdk_pin=%s\n", rec->sdk_pin);
@@ -488,7 +489,7 @@ drain(leia_sr_predict_trace *rec)
 		        "W,%llu,%s,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,"
 		        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,"
 		        "%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u\n",
-		        (unsigned long long)w.seq, rec->arm, (unsigned long long)w.now_us,
+		        (unsigned long long)w.seq, w.arm_target ? "target" : "legacy", (unsigned long long)w.now_us,
 		        (unsigned long long)w.push_us, (unsigned long long)w.scanout_us, (unsigned)w.pushed,
 		        (unsigned long long)w.last_set_latency_us, (unsigned long long)w.target_us,
 		        (unsigned long long)w.horizon_us, (unsigned long long)w.resolved_us,

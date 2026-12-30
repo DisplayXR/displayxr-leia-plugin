@@ -288,6 +288,366 @@ test_failed_release_is_still_recorded(void)
 	CHECK(c.enables == 0 && c.disables == 0 && !c.app_owns);
 }
 
+/*
+ *
+ * The vote table: several display processors, one SR context, one lens.
+ *
+ */
+
+/* Instance identities: any distinct pointers. */
+static int g_dp_a, g_dp_b, g_dp_c, g_dp_d;
+#define DP_A ((const void *)&g_dp_a)
+#define DP_B ((const void *)&g_dp_b)
+#define DP_C ((const void *)&g_dp_c)
+#define DP_D ((const void *)&g_dp_d)
+
+/* What leiasr_lnx_request_display_mode / leiasr_lnx_set_zone_mask_wish do:
+ * send, then on success commit the action and record the vote. */
+static void
+vote(struct fake_ctx *c, struct leia_lens_owner *o, const void *id, bool want_3d)
+{
+	fake_send(c, o, leia_lens_owner_on_vote(o, id, want_3d));
+	CHECK(leia_lens_owner_record_vote(o, id, want_3d));
+}
+
+static void
+mask(struct fake_ctx *c, struct leia_lens_owner *o, const void *id, bool mask_has_3d)
+{
+	fake_send(c, o, leia_lens_owner_on_zone_mask(o, id, mask_has_3d));
+	CHECK(leia_lens_owner_record_vote(o, id, mask_has_3d));
+}
+
+/* What leiasr_lnx_destroy does for the vote. */
+static void
+gone(struct fake_ctx *c, struct leia_lens_owner *o, const void *id)
+{
+	fake_send(c, o, leia_lens_owner_on_voter_gone(o, id));
+}
+
+/* Rule: the lens is ON while at least one live instance votes 3D (the bug: one
+ * window's 2D turned the lens off under all four). */
+static void
+test_votes_n_instances(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	// Four woven windows begin their sessions (3D, delegated: no call).
+	vote(&c, &o, DP_A, true);
+	vote(&c, &o, DP_B, true);
+	vote(&c, &o, DP_C, true);
+	vote(&c, &o, DP_D, true);
+	CHECK(c.enables == 0 && c.disables == 0 && !c.app_owns);
+	fake_weaver_vote(&c, true); // first woven frame
+	CHECK(c.pref_on);
+
+	// One window asks for 2D: the others still want 3D, so no 2D is sent and
+	// the weaver keeps the lens (no ownership taken for nothing).
+	vote(&c, &o, DP_B, false);
+	CHECK(c.disables == 0 && c.pref_on && !c.app_owns);
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_3D);
+	CHECK(leia_lens_owner_count_3d(&o) == 3);
+	CHECK(leia_lens_owner_vote_of(&o, DP_B) == LEIA_LENS_VOTE_2D);
+	CHECK(leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_3D);
+
+	// All four in 2D: the last 3D vote withdrawn turns the lens off.
+	vote(&c, &o, DP_A, false);
+	vote(&c, &o, DP_C, false);
+	CHECK(c.disables == 0 && c.pref_on);
+	vote(&c, &o, DP_D, false);
+	CHECK(c.disables == 1 && !c.pref_on && c.app_owns);
+
+	// One back to 3D: lens on (sent: the context is ours now).
+	vote(&c, &o, DP_C, true);
+	CHECK(c.enables == 1 && c.pref_on);
+	// Another asking 2D while C wants 3D: lens stays on.
+	vote(&c, &o, DP_A, false);
+	CHECK(c.pref_on && c.disables == 1);
+	vote(&c, &o, DP_C, false);
+	CHECK(!c.pref_on && c.disables == 2);
+}
+
+/* Rule: a destroyed instance loses its vote, whatever it was. */
+static void
+test_destroy_loses_vote(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	vote(&c, &o, DP_A, false); // A takes ownership with 2D
+	CHECK(c.disables == 1 && !c.pref_on);
+	vote(&c, &o, DP_B, true);  // B wants 3D: lens on
+	CHECK(c.enables == 1 && c.pref_on);
+
+	// B (the only 3D) closes: A's 2D decides, lens off.
+	gone(&c, &o, DP_B);
+	CHECK(c.disables == 2 && !c.pref_on);
+	CHECK(o.last_sent == LEIA_LENS_REQ_2D);
+
+	// A 3D voter closing while another 3D remains changes nothing.
+	vote(&c, &o, DP_B, true);
+	vote(&c, &o, DP_C, true);
+	const int e = c.enables, d = c.disables;
+	gone(&c, &o, DP_C);
+	CHECK(c.enables == e && c.disables == d && c.pref_on);
+
+	// A 2D voter that was overruled closing changes nothing.
+	gone(&c, &o, DP_A);
+	CHECK(c.enables == e && c.disables == d && c.pref_on);
+
+	// A 2D voter closes while a 3D voter that was delegated (weaver-owned) remains.
+	struct leia_lens_owner o2 = {0};
+	struct fake_ctx c2;
+	new_context(&c2, &o2);
+	vote(&c2, &o2, DP_A, true); // delegated
+	vote(&c2, &o2, DP_B, false); // overruled, delegated: no call
+	CHECK(c2.enables == 0 && c2.disables == 0);
+	gone(&c2, &o2, DP_B);
+	CHECK(c2.enables == 0 && c2.disables == 0 && !c2.app_owns); // still the weaver's
+	// ... and the other way: the delegated 3D closes, the 2D voter now decides.
+	vote(&c2, &o2, DP_B, false);
+	gone(&c2, &o2, DP_A);
+	CHECK(c2.disables == 1 && c2.app_owns && o2.last_sent == LEIA_LENS_REQ_2D);
+}
+
+/* Rule: an instance that never voted counts as nothing, alive or destroyed. */
+static void
+test_never_voted_is_nothing(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	vote(&c, &o, DP_A, false);
+	CHECK(c.disables == 1);
+	// B exists (window created) but never voted: A's 2D stands, no call.
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_2D);
+	gone(&c, &o, DP_B); // B destroyed without voting: nothing
+	CHECK(c.enables == 0 && c.disables == 1);
+
+	vote(&c, &o, DP_A, true);
+	CHECK(c.enables == 1);
+	gone(&c, &o, DP_C);
+	CHECK(c.enables == 1 && c.disables == 1 && c.pref_on);
+
+	// The only voter closes while B (never voted) is still open: B does not
+	// count as 2D, so nothing is sent and the lens stays as it was ...
+	gone(&c, &o, DP_A);
+	CHECK(c.enables == 1 && c.disables == 1 && c.pref_on);
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_NONE);
+	// ... and a new context re-applies the last request, as before.
+	new_context(&c, &o);
+	CHECK(c.enables == 1 && c.disables == 0 && c.pref_on);
+
+	// Even while the lens lags the votes (a failed send), a never-voter's
+	// close makes no call.
+	vote(&c, &o, DP_A, true);
+	vote(&c, &o, DP_B, false);
+	CHECK(leia_lens_owner_on_voter_gone(&o, DP_A) == LEIA_LENS_ACTION_DISABLE); // (fails: no commit)
+	const int e = c.enables, d = c.disables;
+	gone(&c, &o, DP_C);
+	CHECK(c.enables == e && c.disables == d);
+}
+
+/* Rule: a new SR context gets the COMBINED vote, not the last vote. */
+static void
+test_reapply_sends_combined(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	vote(&c, &o, DP_A, false); // ownership
+	vote(&c, &o, DP_A, true);
+	vote(&c, &o, DP_B, false); // the LAST vote is 2D, but A still wants 3D
+	CHECK(c.pref_on);
+	new_context(&c, &o);
+	CHECK(c.enables == 1 && c.disables == 0 && c.pref_on);
+
+	// The combined vote moved without a successful send (the disable on A's
+	// close failed): the new context gets the combined 2D, not the 3D last sent.
+	CHECK(leia_lens_owner_on_voter_gone(&o, DP_A) == LEIA_LENS_ACTION_DISABLE);
+	// (srLensDisable failed: no commit)
+	CHECK(o.last_sent == LEIA_LENS_REQ_3D);
+	new_context(&c, &o);
+	CHECK(c.disables == 1 && c.enables == 0 && !c.pref_on);
+
+	// No live vote left: the last request sent is re-applied, as before.
+	gone(&c, &o, DP_B);
+	new_context(&c, &o);
+	CHECK(c.disables == 1 && !c.pref_on);
+}
+
+/* Rule: with ONE instance, every call sequence gives exactly the old answers.
+ * Replays every sequence of up to 6 steps over {3D, 2D, new context, EXTERNAL
+ * created, EXTERNAL destroyed, failed 2D, failed 3D} through the old
+ * single-wish API and the vote API side by side, comparing each action and the
+ * state after it. The instance closing is checked at every point too. */
+enum step
+{
+	STEP_3D,
+	STEP_2D,
+	STEP_NEW_CTX,
+	STEP_EXT_CREATED,
+	STEP_EXT_DESTROYED,
+	STEP_FAIL_2D,
+	STEP_FAIL_3D,
+	STEP_COUNT,
+};
+
+static bool
+same_state(const struct leia_lens_owner *a, const struct leia_lens_owner *b)
+{
+	return a->last_sent == b->last_sent && a->ctx_app_owned == b->ctx_app_owned &&
+	       a->external_weavers == b->external_weavers;
+}
+
+static int g_single_mismatches;
+
+static void
+single_step(struct leia_lens_owner *old_o, struct leia_lens_owner *new_o, enum step s)
+{
+	enum leia_lens_action a_old = LEIA_LENS_ACTION_NONE, a_new = LEIA_LENS_ACTION_NONE;
+	switch (s) {
+	case STEP_3D:
+	case STEP_2D:
+	case STEP_FAIL_2D:
+	case STEP_FAIL_3D: {
+		const bool want = s == STEP_3D || s == STEP_FAIL_3D;
+		const bool fails = s == STEP_FAIL_2D || s == STEP_FAIL_3D;
+		a_old = leia_lens_owner_on_request(old_o, want);
+		a_new = leia_lens_owner_on_vote(new_o, DP_A, want);
+		// A NONE action "succeeds" (no call); a real call may fail.
+		if (!(fails && a_old != LEIA_LENS_ACTION_NONE)) {
+			leia_lens_owner_commit(old_o, a_old);
+		}
+		if (!(fails && a_new != LEIA_LENS_ACTION_NONE)) {
+			leia_lens_owner_commit(new_o, a_new);
+			leia_lens_owner_record_vote(new_o, DP_A, want);
+		}
+		break;
+	}
+	case STEP_NEW_CTX:
+		a_old = leia_lens_owner_on_new_context(old_o);
+		a_new = leia_lens_owner_on_new_context(new_o);
+		leia_lens_owner_commit(old_o, a_old);
+		leia_lens_owner_commit(new_o, a_new);
+		break;
+	case STEP_EXT_CREATED:
+		a_old = leia_lens_owner_on_external_weaver_created(old_o);
+		a_new = leia_lens_owner_on_external_weaver_created(new_o);
+		leia_lens_owner_commit(old_o, a_old);
+		leia_lens_owner_commit(new_o, a_new);
+		break;
+	case STEP_EXT_DESTROYED:
+		a_old = leia_lens_owner_on_external_weaver_destroyed(old_o);
+		a_new = leia_lens_owner_on_external_weaver_destroyed(new_o);
+		if (a_old == LEIA_LENS_ACTION_DISABLE) {
+			leia_lens_owner_commit_release(old_o);
+		}
+		if (a_new == LEIA_LENS_ACTION_DISABLE) {
+			leia_lens_owner_commit_release(new_o);
+		}
+		break;
+	default: break;
+	}
+	if (a_old != a_new || !same_state(old_o, new_o)) {
+		g_single_mismatches++;
+	}
+}
+
+static void
+single_walk(const struct leia_lens_owner *old_o, const struct leia_lens_owner *new_o, int depth)
+{
+	// The one instance closing here must make no call (the old code made none),
+	// and what follows must still match: the re-apply, an EXTERNAL release.
+	{
+		struct leia_lens_owner o1 = *old_o, n1 = *new_o;
+		if (leia_lens_owner_on_voter_gone(&n1, DP_A) != LEIA_LENS_ACTION_NONE) {
+			g_single_mismatches++;
+		}
+		single_step(&o1, &n1, STEP_EXT_DESTROYED);
+		single_step(&o1, &n1, STEP_NEW_CTX);
+	}
+	if (depth == 0) {
+		return;
+	}
+	for (int s = 0; s < STEP_COUNT; s++) {
+		struct leia_lens_owner o1 = *old_o, n1 = *new_o;
+		single_step(&o1, &n1, (enum step)s);
+		single_walk(&o1, &n1, depth - 1);
+	}
+}
+
+static void
+test_single_instance_unchanged(void)
+{
+	struct leia_lens_owner old_o = {0}, new_o = {0};
+	g_single_mismatches = 0;
+	single_walk(&old_o, &new_o, 6);
+	CHECK(g_single_mismatches == 0);
+	if (g_single_mismatches != 0) {
+		fprintf(stderr, "  single-instance mismatches: %d\n", g_single_mismatches);
+	}
+}
+
+/* Rule: a zone mask and a request are the same vote of an instance. */
+static void
+test_mask_and_request_one_table(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	new_context(&c, &o);
+	vote(&c, &o, DP_A, false); // ownership, lens off
+	CHECK(c.disables == 1);
+
+	// B's mask has 3D pixels: lens on.
+	mask(&c, &o, DP_B, true);
+	CHECK(c.enables == 1 && c.pref_on);
+	// A request 2D from another instance does not override B's mask ...
+	vote(&c, &o, DP_C, false);
+	CHECK(c.pref_on);
+	// ... nor does another instance's empty mask.
+	mask(&c, &o, DP_A, false);
+	CHECK(c.pref_on && c.disables == 1);
+	// B turns 3D off by request: that withdraws its mask's 3D too (one vote).
+	vote(&c, &o, DP_B, false);
+	CHECK(!c.pref_on);
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_2D);
+
+	// B asks 3D by request, then its mask goes empty: the empty mask is 2D.
+	vote(&c, &o, DP_B, true);
+	CHECK(c.pref_on);
+	mask(&c, &o, DP_B, false);
+	CHECK(!c.pref_on);
+
+	// A's mask 3D + B's request 3D, B closes: A's mask keeps the lens on.
+	mask(&c, &o, DP_A, true);
+	vote(&c, &o, DP_B, true);
+	CHECK(c.pref_on);
+	gone(&c, &o, DP_B);
+	CHECK(c.pref_on);
+	gone(&c, &o, DP_A); // C's earlier 2D request now decides
+	CHECK(!c.pref_on);
+	const int e = c.enables, d = c.disables;
+	gone(&c, &o, DP_C); // last vote gone: no call by itself (as before)
+	CHECK(c.enables == e && c.disables == d && !c.pref_on);
+}
+
+/* The table reuses a closed instance's slot and refuses past its size. */
+static void
+test_table_capacity(void)
+{
+	struct leia_lens_owner o = {0};
+	static int ids[LEIA_LENS_MAX_VOTERS + 1];
+	for (int i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		CHECK(leia_lens_owner_record_vote(&o, &ids[i], false));
+	}
+	CHECK(!leia_lens_owner_record_vote(&o, &ids[LEIA_LENS_MAX_VOTERS], true));
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_2D);
+	(void)leia_lens_owner_on_voter_gone(&o, &ids[3]);
+	CHECK(leia_lens_owner_record_vote(&o, &ids[LEIA_LENS_MAX_VOTERS], true));
+	CHECK(leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_3D);
+}
+
 int
 main(void)
 {
@@ -300,6 +660,13 @@ main(void)
 	test_external_weaver_3d_request_is_sent();
 	test_external_weaver_respects_2d();
 	test_failed_release_is_still_recorded();
+	test_votes_n_instances();
+	test_destroy_loses_vote();
+	test_never_voted_is_nothing();
+	test_reapply_sends_combined();
+	test_single_instance_unchanged();
+	test_mask_and_request_one_table();
+	test_table_capacity();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_lens_owner_linux: %d failure(s)\n", g_failures);
 		return EXIT_FAILURE;

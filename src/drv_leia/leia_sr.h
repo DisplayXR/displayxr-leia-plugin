@@ -100,9 +100,9 @@ leiasr_snap_window_rect(struct leiasr *leiasr,
 /*!
  * Which declared rendering-mode entry this weaver's display processor draws
  * (the DP's `set_output_entry` slot, runtime ADR-047 Amendment 10). A 3D entry
- * selects the multi-viewer value applied before the next weave: "LeiaSR
- * multi-viewer" forces it on, "LeiaSR" follows the MULTI_VIEWER setting
- * (leia_multi_viewer.h). The 2D entry and an index outside the list change
+ * selects the multi-viewer value applied before the next weave:
+ * "Multi-viewer" forces it on, "Default (primary viewer)" follows the
+ * MULTI_VIEWER setting (leia_multi_viewer.h). The 2D entry and an index outside the list change
  * nothing. A weaver never told follows the head device's entry. No SR call
  * here; safe while the weaver is still being created.
  */
@@ -220,6 +220,17 @@ leiasr_weave(struct leiasr *leiasr,
  */
 bool
 leiasr_get_predicted_eye_positions(struct leiasr *leiasr, struct leiasr_eye_pair *out_eye_pos);
+
+/*!
+ * Eyes (metres) predicted for an absolute time (CLOCK_MONOTONIC ns), from
+ * SR's srWeaverPredictEyePositionsAt. Same contract as the D3D11 arm's
+ * leiasr_d3d11_predict_eye_positions_at: false when the weaver, the SDK or
+ * the installed SR runtime has no such call, or the clock is not the
+ * documented one; the caller then keeps the weaver's own predicted eyes.
+ * Any thread.
+ */
+bool
+leiasr_predict_eye_positions_at(struct leiasr *leiasr, uint64_t target_ns, float out_left_eye[3], float out_right_eye[3]);
 
 /*!
  * Check if the leiasr instance has a weaver (and thus supports getPredictedEyePositions).

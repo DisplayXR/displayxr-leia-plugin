@@ -204,7 +204,7 @@ endif()
 # ADR-047 Amendment 10), first released in v2.70.7: the per-monitor list slot
 # (XRT_PLUGIN_IFACE_HAS_RENDERING_MODES_FOR_MONITOR), the DP set_output_entry
 # slots (XRT_DP_{D3D11,D3D12,GL,VK}_HAS_OUTPUT_ENTRY) and the device's
-# CONFIGURED_3D_MODE property. The "LeiaSR multi-viewer" 3D mode
+# CONFIGURED_3D_MODE property. The "Multi-viewer" 3D mode
 # (src/drv_leia/leia_multi_viewer.h) needs them; an older pin compiles it OUT
 # and the plug-in declares 2D + LeiaSR only. The installer's minimum runtime
 # follows the pin: 2.70.9 (it was the 2.70.5 behaviour floor of

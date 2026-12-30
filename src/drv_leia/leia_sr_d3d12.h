@@ -121,9 +121,9 @@ leiasr_d3d12_snap_window_rect(struct leiasr_d3d12 *leiasr,
 /*!
  * Which declared rendering-mode entry this weaver's display processor draws
  * (the DP's `set_output_entry` slot, runtime ADR-047 Amendment 10). A 3D entry
- * selects the multi-viewer value applied before the next weave: "LeiaSR
- * multi-viewer" forces it on, "LeiaSR" follows the MULTI_VIEWER setting
- * (leia_multi_viewer.h). The 2D entry and an index outside the list change
+ * selects the multi-viewer value applied before the next weave:
+ * "Multi-viewer" forces it on, "Default (primary viewer)" follows the
+ * MULTI_VIEWER setting (leia_multi_viewer.h). The 2D entry and an index outside the list change
  * nothing. A weaver never told follows the head device's entry. No SR call
  * here; safe while the weaver is still being created.
  */
@@ -262,6 +262,17 @@ bool
 leiasr_d3d12_get_predicted_eye_positions(struct leiasr_d3d12 *leiasr,
                                          float out_left_eye[3],
                                          float out_right_eye[3]);
+
+/*!
+ * Eyes predicted for an absolute time (CLOCK_MONOTONIC ns), from SR's
+ * srWeaverPredictEyePositionsAt. Same contract as the D3D11 arm's
+ * leiasr_d3d11_predict_eye_positions_at. Any thread.
+ */
+bool
+leiasr_d3d12_predict_eye_positions_at(struct leiasr_d3d12 *leiasr,
+                                      uint64_t target_ns,
+                                      float out_left_eye[3],
+                                      float out_right_eye[3]);
 
 /*!
  * Get the display dimensions for Kooima FOV calculation.

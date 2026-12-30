@@ -3,7 +3,7 @@
 /*!
  * @file
  * @brief  Host test: the MULTI_VIEWER setting's parse and resolve rules (#446)
- *         and the rules of the "LeiaSR multi-viewer" 3D entry.
+ *         and the rules of the "Multi-viewer" 3D entry.
  */
 
 #include "leia_multi_viewer.h"
@@ -95,14 +95,26 @@ main(void)
 	CHECK(leia_multi_viewer_entry_count(false, false) == 2);
 	CHECK(LEIA_MV_ENTRY_2D == 0 && LEIA_MV_ENTRY_3D == 1 && LEIA_MV_ENTRY_MULTI_VIEWER == 2);
 
-	// The names (the runtime's choice names are their slugs).
-	CHECK(strcmp(leia_multi_viewer_entry_name(0), "2D") == 0);
-	CHECK(strcmp(leia_multi_viewer_entry_name(1), "LeiaSR") == 0);
-	CHECK(strcmp(leia_multi_viewer_entry_name(2), "LeiaSR multi-viewer") == 0);
-	CHECK(strcmp(leia_multi_viewer_entry_name(3), "?") == 0);
+	// The names (the runtime's choice names are their slugs). Three entries:
+	// "2D", "Default (primary viewer)", "Multi-viewer" (choice names `2d`,
+	// `default_primary_viewer`, `multi_viewer`). Two entries keep "LeiaSR"
+	// (`leiasr`): there is no second 3D mode to tell it apart from.
+	CHECK(strcmp(leia_multi_viewer_entry_name(0, 3), "2D") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(1, 3), "Default (primary viewer)") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(2, 3), "Multi-viewer") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(3, 3), "?") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(0, 2), "2D") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(1, 2), "LeiaSR") == 0);
+	CHECK(strcmp(leia_multi_viewer_entry_name(2, 2), "?") == 0); // not declared
+	CHECK(strcmp(leia_multi_viewer_entry_name(1, 0), "LeiaSR") == 0); // no list yet
+	// The help names the entries the setting acts on.
+	CHECK(strstr(LEIA_MULTI_VIEWER_HELP, "'Multi-viewer'") != NULL);
+	CHECK(strstr(LEIA_MULTI_VIEWER_HELP, "'Default (primary viewer)'") != NULL);
+	CHECK(strstr(LEIA_MULTI_VIEWER_HELP, "LeiaSR multi-viewer") == NULL);
 
-	// The default 3D entry: MULTI_VIEWER=on names the multi-viewer entry where
-	// it is declared; everything else names "LeiaSR".
+	// The default 3D entry (also where a stored choice that names no entry
+	// lands): MULTI_VIEWER=on names "Multi-viewer" where it is declared;
+	// everything else names entry 1.
 	CHECK(leia_multi_viewer_default_entry(LEIA_MULTI_VIEWER_ON, 3) == LEIA_MV_ENTRY_MULTI_VIEWER);
 	CHECK(leia_multi_viewer_default_entry(LEIA_MULTI_VIEWER_SYSTEM, 3) == LEIA_MV_ENTRY_3D);
 	CHECK(leia_multi_viewer_default_entry(LEIA_MULTI_VIEWER_OFF, 3) == LEIA_MV_ENTRY_3D);
@@ -126,7 +138,7 @@ main(void)
 	CHECK(leia_multi_viewer_latch_entry(1, 1, 0) == 1); // no list yet
 
 	// What an entry weaves. Three entries: the multi-viewer entry is ON
-	// whatever the setting; "LeiaSR" is the setting's system or off, and
+	// whatever the setting; "Default (primary viewer)" is the setting's system or off, and
 	// follows the system with the setting on (which only names the default).
 	for (int i = 0; i < 3; i++) {
 		CHECK(leia_multi_viewer_for_entry(2, 3, (enum leia_multi_viewer)i) == LEIA_MULTI_VIEWER_ON);
@@ -156,7 +168,7 @@ main(void)
 		CHECK(leia_multi_viewer_for_entry(e, n, LEIA_MULTI_VIEWER_SYSTEM) == LEIA_MULTI_VIEWER_ON);
 		e = leia_multi_viewer_latch_entry(e, LEIA_MV_ENTRY_2D, n); // the app goes to 2D
 		CHECK(leia_multi_viewer_for_entry(e, n, LEIA_MULTI_VIEWER_SYSTEM) == LEIA_MULTI_VIEWER_ON);
-		e = leia_multi_viewer_latch_entry(e, LEIA_MV_ENTRY_3D, n); // and back to "LeiaSR"
+		e = leia_multi_viewer_latch_entry(e, LEIA_MV_ENTRY_3D, n); // and back to "Default (primary viewer)"
 		CHECK(leia_multi_viewer_for_entry(e, n, LEIA_MULTI_VIEWER_SYSTEM) == LEIA_MULTI_VIEWER_SYSTEM);
 	}
 

@@ -440,6 +440,13 @@ leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d)
 }
 
 bool
+leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
+{
+	/* Same vote as request_display_mode; the stub has one state per instance. */
+	return leiasr_lnx_request_display_mode(lnx, mask_has_3d);
+}
+
+bool
 leiasr_lnx_get_hardware_3d_state(struct leiasr_lnx *lnx, bool *out_is_3d)
 {
 	/* TODO(Track B): read the real lens state from the SDK (R-D2). */

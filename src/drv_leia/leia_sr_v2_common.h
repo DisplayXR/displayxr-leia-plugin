@@ -242,12 +242,18 @@ leia_sr_v2_snap_to_phase(SrWeaver weaver,
  * lands straight on the predicted eye position. The absolute API removes that
  * conversion: we hand over the instant itself.
  *
- * OPT-IN, default OFF -- `DXR_LEIA_SR_TARGET_TIME=1|true|on`. The adaptive
- * `setLatency` path stays as the fallback and is NOT going away.
+ * DEFAULT where the installed SR runtime answers `srWeaverGetPanelTiming`
+ * (see @ref leia_sr_v2_target_time_wanted); the adaptive `setLatency` path
+ * stays for every other runtime and is NOT going away. `DXR_LEIA_SR_TARGET_TIME`
+ * or the plug-in setting `TARGET_TIME` (`displayxr-cli dp set leia-sr
+ * TARGET_TIME auto|on|off`) override in both directions; `off` is the kill
+ * switch. Rules and precedence: leia_sr_target_time_setting.h.
  *
  * ## Why the shape is "engage once, then never stop"
  *
- * SDK 1584 ships three state-machine defects (fixed upstream, not in 1584):
+ * SDK 1584 ships three state-machine defects (fixed upstream, not in 1584;
+ * the runtimes the default engages on all have the fix, the rules below stay
+ * because they are also what a sticky target needs):
  *
  *  1. `srWeaverSetTargetTime(w, 0)` -- the documented "clear" -- does NOT
  *     restore the previously configured latency mode. The weaver keeps the
@@ -270,7 +276,7 @@ leia_sr_v2_snap_to_phase(SrWeaver weaver,
  *  - the setter is only ever called from the weave thread.
  *
  * The helpers below are the parts that do not depend on how an arm reaches its
- * weaver: the opt-in read, the probe-result classification, the clock gate,
+ * weaver: the per-weaver decision, the probe-result classification, the clock gate,
  * the clock read and the acceptance log. Each arm keeps its own three-line
  * dispatch helper (see the `w_*` blocks) because the three structs reach the
  * weaver differently -- a typed `SrWeaver` member on D3D11/D3D12, an opaque
@@ -300,7 +306,7 @@ enum leia_sr_target_state
 {
 	LEIA_SR_TARGET_UNKNOWN = 0,   //!< Not probed yet.
 	LEIA_SR_TARGET_AVAILABLE = 1, //!< Probed and engaged; every weave sets one.
-	LEIA_SR_TARGET_UNAVAILABLE = 2, //!< Opt-in off, no interface, or clock mismatch.
+	LEIA_SR_TARGET_UNAVAILABLE = 2, //!< Not wanted, no interface, or clock mismatch.
 };
 
 /*!
@@ -312,13 +318,89 @@ enum leia_sr_target_state
 #define LEIA_SR_TARGET_MAX_HORIZON_US 150000
 
 /*!
- * Is the absolute-target opt-in set? Read once per process, cached.
+ * The TARGET_TIME value in effect now: `DXR_LEIA_SR_TARGET_TIME`, else the
+ * plug-in setting `TARGET_TIME` through the host (environment
+ * `DXR_DP_LEIA_SR_TARGET_TIME`, per-user store, machine store), else `auto`
+ * (leia_sr_target_time_setting.h). Read on every call, so a changed setting
+ * applies to the next weaver; call it at weaver creation or decision time,
+ * never per frame. An unknown value is skipped with one WARN per process.
  *
- * `DXR_LEIA_SR_TARGET_TIME` = `1` / `true` / `on` enables. Anything else,
- * including unset, leaves the plug-in on the adaptive `setLatency` path.
+ * @param out_source Where the value came from (may be NULL).
+ * @return enum leia_target_time, as int so this header stays SR-only.
+ */
+int
+leia_sr_target_time_mode(int *out_source);
+
+/*!
+ * Should THIS weaver use the absolute target? The per-weaver decision the
+ * arms gate on (the probe and the clock gate still follow it). The value
+ * comes from @ref leia_sr_target_time_mode:
+ *
+ *  - `on` (`1` / `true` / `yes`): yes, an attempt is forced.
+ *  - `off` (`0` / `false` / `no`): no, the adaptive `setLatency` path.
+ *  - `auto` (the default): yes only when the installed SR runtime answers
+ *    `srWeaverGetPanelTiming` for this weaver. That call arrived with the
+ *    runtime generation that takes the bare scan-out instant as the target
+ *    and accounts for the panel itself, and that no longer has the 1584
+ *    state-machine defects described above; an older runtime answers
+ *    SR_ERROR_FUNCTION_UNSUPPORTED and stays on the adaptive `setLatency`
+ *    path, exactly as before this default existed.
+ *
+ * Logs the decision once per arm, and again when it changes for that arm.
+ * @p weaver must be a live v2 weaver.
  */
 bool
-leia_sr_target_time_opt_in(void);
+leia_sr_v2_target_time_wanted(SrWeaver weaver, const char *arm);
+
+/*!
+ * Per-weaver state for @ref leia_sr_v2_panel_timing_poll. Zero-initialise it
+ * next to the weaver handle and zero it again when the weaver is recreated.
+ */
+struct leia_sr_v2_panel_timing_log
+{
+	uint32_t weaves;     //!< weaves seen since the weaver was created
+	uint32_t lines;      //!< WARN lines written for this weaver
+	bool logged_any;       //!< a value line was written (last_* below are valid)
+	int32_t last_result;   //!< SrStampToLightResult last logged
+	int64_t last_added_us; //!< stampToLightAddedUs last logged
+	bool absent;         //!< no panel timing to read: logged once, polling stopped
+};
+
+/*!
+ * What the weaver adds to our target for the panel: read
+ * `SrPanelTiming.stampToLightAddedUs` (signed, microseconds) after a weave on
+ * a weaver whose target mode is ENGAGED, and log it, lifecycle-rare:
+ *
+ *  - one WARN on the first read, and one when the result or the value changes
+ *    (at most 8 per weaver, then one line saying further changes are not
+ *    logged);
+ *  - one WARN, once per weaver, when there is nothing to read (an SR runtime
+ *    without `srWeaverGetPanelTiming`, or a plug-in built against an SR SDK
+ *    without it).
+ *
+ * Polls on the first weave and then every 300th weave: the SDK calls the
+ * getter "cheap enough to poll, not meant for every frame". Weave thread only.
+ * @p weaver must be a live v2 weaver.
+ */
+void
+leia_sr_v2_panel_timing_poll(SrWeaver weaver, const char *arm, struct leia_sr_v2_panel_timing_log *st);
+
+#ifdef DXR_LEIA_HAS_SR_PREDICTION_INFO
+/*!
+ * Diagnostics: after a weave, append one row to `<DXR_WEAVE_LATENCY_CSV>.pred.csv`
+ * with what srWeaverGetPredictionInfo reports (LeiaSR ST-6036). No-op unless
+ * that variable is set (the same prefix the runtime's own CSVs use), and off
+ * for the session after the first failed call (an older SR runtime).
+ *
+ * Row: `I,now_us,weave_sample_us,weave_predicted_at_us,weave_target_us,
+ * at_sample_us,at_predicted_at_us,at_target_us`, all microseconds on the
+ * srGetTimeUs clock (QPC since boot), so they join the runtime's QPC columns.
+ * Eye-sample age at a weave = weave_predicted_at - weave_sample; a sample of 0
+ * means none yet.
+ */
+void
+leia_sr_v2_log_prediction_info(SrWeaver weaver);
+#endif
 
 /*!
  * DIAGNOSTIC ONLY: `DXR_LEIA_SR_TARGET_HORIZON_OVERRIDE_US` replaces the
@@ -398,6 +480,18 @@ bool
 leia_sr_v2_now_us(SrInstance instance, uint64_t *out_now_us, const char *arm, struct leia_sr_v2_warn_latches *w);
 
 /*!
+ * This process's QPC in microseconds since boot: the clock `srGetTimeUs`
+ * documents and the clock gate verifies (delta 0 us), read without an SDK call.
+ *
+ * Used to stamp the moment the runtime's forward horizon ARRIVES
+ * (`set_predicted_scanout`), so the absolute target is `stamp + horizon` -- the
+ * vblank the runtime computed -- rather than `clock-at-push + horizon`, which
+ * moves the instant later by however long the plug-in took to reach the push.
+ */
+bool
+leia_sr_v2_qpc_now_us(uint64_t *out_us);
+
+/*!
  * One-shot acceptance log for the first target a weaver accepts.
  *
  * Without this there is no way to tell "target mode ran" from "target mode was
@@ -418,16 +512,16 @@ leia_sr_v2_log_target_accepted(const char *arm,
  * Multi-viewer weaving (#446) -- ONE body for every backend.
  *
  * What a weaver applies is the value of the 3D entry it draws
- * (leia_multi_viewer.h, leia_multi_viewer_wanted()): "LeiaSR multi-viewer"
- * sets the weaver's override to SR_MULTI_VIEWER_MODE_ON; "LeiaSR" follows the
- * MULTI_VIEWER setting, `off` = SR_MULTI_VIEWER_MODE_OFF and `system` = the
+ * (leia_multi_viewer.h, leia_multi_viewer_wanted()): "Multi-viewer" sets the
+ * weaver's override to SR_MULTI_VIEWER_MODE_ON; "Default (primary viewer)"
+ * follows the MULTI_VIEWER setting, `off` = SR_MULTI_VIEWER_MODE_OFF and `system` = the
  * SDK default (SR_MULTI_VIEWER_MODE_FOLLOW_CONFIG, which costs no call on a
  * fresh weaver). Where the list has no multi-viewer entry the setting alone
  * decides (`on` = ON). The override is sticky per weaver, so it is applied on
  * a weaver's first weave and on CHANGE only after that. A change is a live
  * switch of the screen's 3D mode: srWeaverSetMultiViewerMode only stores the
- * override, and FOLLOW_CONFIG removes it, so going back from "LeiaSR
- * multi-viewer" to "LeiaSR" needs no weaver recreate.
+ * override, and FOLLOW_CONFIG removes it, so going back from "Multi-viewer"
+ * to "Default (primary viewer)" needs no weaver recreate.
  *
  * The SR runtime decides what a backend can do: the D3D11 and Vulkan weavers
  * weave several viewers; D3D12 and GL refuse ON (SR_ERROR_FEATURE_NOT_SUPPORTED)

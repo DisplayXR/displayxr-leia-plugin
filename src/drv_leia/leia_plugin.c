@@ -35,6 +35,7 @@
 
 #include "leia_interface.h"
 #include "leia_multi_viewer.h"
+#include "leia_sr_target_time_setting.h" /* TARGET_TIME: key, default, help, leia_plugin_read_setting */
 #include "leia_platform_state.h"
 #include "leia_sr_version.h"
 #include "leia_sr_api_select.h"
@@ -110,6 +111,28 @@ static bool g_leia_probe_timing_logged = false;
 static xrt_component_get_setting_fn_t g_leia_get_setting = NULL;
 #endif
 
+bool
+leia_plugin_read_setting(const char *key, char *buf, unsigned int cap)
+{
+	if (buf == NULL || cap == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+	bool set = false;
+#ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
+	if (g_leia_get_setting != NULL && key != NULL) {
+		set = g_leia_get_setting(LEIA_PLUGIN_ID, key, buf, (uint32_t)cap);
+		buf[cap - 1] = '\0';
+	}
+#else
+	(void)key;
+#endif
+	if (!set) {
+		buf[0] = '\0';
+	}
+	return set;
+}
+
 /*
  * Built against runtime headers that carry the declared rendering-mode list
  * (ADR-066 C1, runtime v2.70.7): the per-monitor list slot here, and in
@@ -162,8 +185,9 @@ leia_multi_viewer_set_head_entry(uint32_t entry)
 	const uint32_t next = leia_multi_viewer_latch_entry(cur, entry, leia_multi_viewer_declared_entries());
 	if (next != cur) {
 		InterlockedExchange(&g_leia_mv_head_entry, (LONG)next);
-		U_LOG_W("leia_plugin: 3D mode '%s' (entry %u; was '%s')", leia_multi_viewer_entry_name(next), next,
-		        leia_multi_viewer_entry_name(cur));
+		const uint32_t count = leia_multi_viewer_declared_entries();
+		U_LOG_W("leia_plugin: 3D mode '%s' (entry %u; was '%s')", leia_multi_viewer_entry_name(next, count),
+		        next, leia_multi_viewer_entry_name(cur, count));
 	}
 }
 
@@ -173,7 +197,7 @@ leia_multi_viewer_dp_entry(uint32_t current, uint32_t incoming, const char *back
 	const uint32_t next = leia_multi_viewer_latch_entry(current, incoming, leia_multi_viewer_declared_entries());
 	if (next != current) {
 		U_LOG_W("Leia %s DP: 3D mode '%s' for this screen (entry %u)", backend,
-		        leia_multi_viewer_entry_name(next), next);
+		        leia_multi_viewer_entry_name(next, leia_multi_viewer_declared_entries()), next);
 	}
 	return next;
 }
@@ -225,7 +249,7 @@ leia_plugin_read_multi_viewer(bool *out_set, bool warn)
  * any display processor or weaver exists for it. Called after the SR client
  * DLLs are bound (the capability query reaches SR).
  *
- * The list has the "LeiaSR multi-viewer" entry when this build and the
+ * The list has the "Multi-viewer" entry when this build and the
  * installed SR runtime can weave for several viewers and the runtime headers
  * carry the declared-list contract; MULTI_VIEWER=on then names the default 3D
  * entry. Otherwise the list is 2D + LeiaSR and the setting is the only switch,
@@ -273,7 +297,7 @@ leia_plugin_resolve_multi_viewer(void)
 	        leia_multi_viewer_name(leia_multi_viewer_active()), leia_multi_viewer_name(setting),
 	        set ? "" : ", default", count,
 	        count > LEIA_MV_ENTRY_MULTI_VIEWER ? " ('" LEIA_MV_NAME_MULTI_VIEWER "' offered)" : "",
-	        leia_multi_viewer_entry_name(entry));
+	        leia_multi_viewer_entry_name(entry, count));
 }
 
 uint32_t
@@ -443,6 +467,7 @@ leia_plugin_get_setting_status(const char *key, struct leia_setting_status *out)
 //! What `displayxr-cli dp options leia-sr` lists (key, type, default, help).
 static const struct xrt_component_setting_desc g_leia_settings[] = {
     {LEIA_MULTI_VIEWER_KEY, XRT_COMPONENT_SETTING_TYPE_ENUM, LEIA_MULTI_VIEWER_DEFAULT, LEIA_MULTI_VIEWER_HELP},
+    {LEIA_TARGET_TIME_KEY, XRT_COMPONENT_SETTING_TYPE_ENUM, LEIA_TARGET_TIME_DEFAULT, LEIA_TARGET_TIME_HELP},
 };
 
 static uint32_t
@@ -1321,14 +1346,14 @@ static struct xrt_plugin_iface g_leia_iface = {
 #endif
 
 #ifdef XRT_PLUGIN_IFACE_HAS_DESCRIBE_SETTINGS
-    /* ADR-054 decision 7: the settings read through host->get_setting (MULTI_VIEWER, #446). */
+    /* ADR-054 decision 7: the settings read through host->get_setting (MULTI_VIEWER #446, TARGET_TIME). */
     .describe_settings = leia_plugin_describe_settings,
 #endif
 #ifdef XRT_PLUGIN_IFACE_HAS_SETTING_STATUS
     .get_setting_status = leia_plugin_get_setting_status,
 #endif
 #if LEIA_HAS_ENTRY_CONTRACT
-    /* ADR-066 C1 / ADR-047 Amendment 10: the per-monitor 3D-mode list ("LeiaSR multi-viewer"). */
+    /* ADR-066 C1 / ADR-047 Amendment 10: the per-monitor 3D-mode list ("Multi-viewer"). */
     .get_rendering_modes_for_monitor = leia_plugin_get_rendering_modes_for_monitor,
 #endif
 };
@@ -1396,7 +1421,8 @@ xrtPluginNegotiate(uint32_t runtime_api_version,
 #endif
 
 #ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
-	/* ADR-054 decision 7: settings come through the host (MULTI_VIEWER, #446).
+	/* ADR-054 decision 7: settings come through the host (MULTI_VIEWER, #446;
+	 * TARGET_TIME, read when a weaver is created).
 	 * Carved from reserved[]: cover-check struct_size; a runtime predating
 	 * the slot leaves it NULL and every setting keeps its default. */
 	if (host != NULL &&

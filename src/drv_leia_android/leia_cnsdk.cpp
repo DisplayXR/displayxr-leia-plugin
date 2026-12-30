@@ -1555,6 +1555,7 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 	int attempt = 0;
 	bool had_frames = false;
 	bool was_paused = false;
+	bool service_said = false;
 	while (!cnsdk->shutting_down.load(std::memory_order_acquire)) {
 		std::this_thread::sleep_for(50ms);
 		if (tracking_rest_tick(cnsdk, os_monotonic_get_ns())) {
@@ -1579,7 +1580,10 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 			if (attempt > 0) {
 				U_LOG_W("HW_DBG_CNSDK: tracking watchdog: frames flowing after "
 				        "cycle %d — recovered", attempt);
+			} else if (service_said) {
+				U_LOG_W("HW_DBG_CNSDK: tracking watchdog: frames flowing again");
 			}
+			service_said = false;
 			had_frames = true;
 			attempt = 0;
 			backoff_ns = 0;
@@ -1599,12 +1603,17 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 			continue;
 		}
 		// Activity-lifecycle API is only safe with a real Activity
-		// (in-process); never in a service context.
+		// (in-process); never in a service context. Keep the thread: it also
+		// runs tracking_rest_tick(), and without that the tracking camera
+		// stays on after the last weave for the rest of the session.
 		if (!cnsdk->host_is_activity) {
-			U_LOG_W("HW_DBG_CNSDK: tracking watchdog: no frames and no Activity "
-			        "(service context) — cannot cycle, the head-tracking service "
-			        "must recover the camera itself");
-			return;
+			if (!service_said) {
+				service_said = true; // once, until frames flow again
+				U_LOG_W("HW_DBG_CNSDK: tracking watchdog: no frames and no Activity "
+				        "(service context) — cannot cycle, the head-tracking service "
+				        "must recover the camera itself");
+			}
+			continue;
 		}
 		// start_face_tracking(false/true) does NOT replay the dropped
 		// subscription handshake (measured — 3 bounces, still 0 frames).

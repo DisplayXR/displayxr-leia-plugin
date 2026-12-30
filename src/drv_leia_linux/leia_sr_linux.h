@@ -573,12 +573,26 @@ leiasr_lnx_query_display_info(struct leiasr_lnx_display_info *out_info);
  * srSDK (LeiaSR #266): the first srLensEnable/srLensDisable on an SR context
  * takes that context's lens preference away from the weaver for good. So the
  * SDK backend leaves a 3D request to the weaver until something has asked for
- * 2D, sends every request after that, and re-applies the last one sent to any
+ * 2D, sends every request after that, and re-applies the standing state to any
  * new SR context. Whoever asks for 2D must ask for the previous state back.
+ * Every DP instance shares that one lens, so each request is this instance's
+ * VOTE: the lens is ON while any live instance votes 3D, and a destroyed
+ * instance's vote is dropped.
  * Rules + rationale: leia_lens_owner_linux.h, docs/display-mode-switching.md.
  */
 bool
 leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d);
+
+/*!
+ * This instance's local-zone mask as a lens wish (ADR-027; ADR-067: one mask
+ * writer per screen): @p mask_has_3d = the mask has any 3D pixel; false for an
+ * empty or cleared mask. Writes the SAME vote as leiasr_lnx_request_display_mode
+ * (every DP instance has one vote; the lens is ON while any live one votes 3D),
+ * so turning 3D off withdraws both. Not called yet: the Linux DP's
+ * publish_local_zone_mask does not read the mask's content.
+ */
+bool
+leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d);
 
 /*!
  * Read the current hardware 2D/3D state (R-D2). Backs the runtime's
