@@ -27,6 +27,7 @@
 #include "leia_screen_linux.h"
 #include "leia_display_claims_linux.h"
 #include "leia_lens_owner_linux.h" // struct leia_zone_wish: the mask's lens vote
+#include "leia_zone_worker_linux.h" // the mask read's collector thread
 
 #include "xrt/xrt_display_processor_vk.h"
 #include "xrt/xrt_display_metrics.h"
@@ -118,10 +119,17 @@ struct leia_dp_linux
 		bool owed_logged;  //!< one WARN when a generation's read could not start
 		bool start_logged; //!< one ERROR when a read could not be submitted
 		//! The last collected result's cast failed (no lens handle yet, ...):
-		//! retried at a later publish or process_atlas, at most once a second.
+		//! retried by the collector thread a second later.
 		bool cast_owed;
 		bool owed_3d;
 		uint64_t retry_ns;
+		//! The collector thread: waits on the reads' fences and casts their
+		//! results, so the vote lands even when no later call comes (an
+		//! all-zero mask on the window-object route, where nothing is woven).
+		//! When it runs it is the ONLY collector (nobody else resets a fence).
+		struct leia_zone_worker worker;
+		VkFence wait_fences[LEIA_ZONE_READ_SLOTS]; //!< snapshot for the worker's wait
+		uint32_t wait_count;
 	} zr;
 
 	// --- Transparency: pre-weave compose-under-bg (runtime#757) ---------
@@ -1944,11 +1952,9 @@ leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
 	// one that is no longer wanted, age the ones waiting on the GPU.
 	dp_capture_reconcile(ldp, /*age_graveyard=*/true);
 
-	// The zone mask's asynchronous read: cast the newest generation's result
-	// once its fence has signalled (never waits). Here, so a generation that
-	// no later publish follows (an all-zero mask is often the last one) is
-	// still collected; before the lens_flat check below, so the vote counts
-	// for this frame.
+	// The zone mask's asynchronous read: its collector thread casts results;
+	// here only the hold-expiry tick, or (no collector thread) the collection
+	// itself. Never waits.
 	zone_reads_poll(ldp);
 
 	// Multi-screen M4: a SEGMENT DP (created for one screen) writes only its
@@ -2757,10 +2763,13 @@ leia_lnx_dp_get_local_zone_caps(struct xrt_display_processor *xdp, struct xrt_dp
  * content is read on the GPU: a compute pass (shaders/zone_mask_any.comp)
  * reduces every cell to one host-visible word, recorded and submitted DURING
  * the publish (the view is the runtime's only for that call) and never waited
- * for there. The result is collected at a later call once the slot's fence has
- * signalled: the next publish of any generation, and every process_atlas (so
- * the last generation is collected even when no publish follows it; an empty
- * mask is often the last one). struct leia_zone_reads keeps the slots: a newer
+ * for there. The result is collected by this instance's collector thread
+ * (leia_zone_worker_linux.h), which waits on the slot's fence and casts the
+ * vote within a few ms of the publish, also when NO later call comes: on the
+ * window-object route an all-zero mask is published once and then nothing is
+ * woven, so neither a publish nor a process_atlas follows (DS1 probe, #706).
+ * Only if that thread could not start, the next publish or process_atlas
+ * collects instead. struct leia_zone_reads keeps the slots: a newer
  * generation makes every read in flight stale, and a stale result is dropped.
  *
  * Ordering on the runtime's queue (the one the weaver uses too, so every
@@ -2781,6 +2790,9 @@ zone_reads_fini(struct leia_dp_linux *ldp)
 	if (vk == NULL) {
 		return;
 	}
+	// The collector first (zr.lock NOT held here: destroy path; the init
+	// failure path never started it), so nothing waits on what is freed below.
+	leia_zone_worker_stop(&ldp->zr.worker);
 	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
 		if (ldp->zr.slot[i].fence == VK_NULL_HANDLE || !ldp->zr.reads.busy[i]) {
 			continue;
@@ -2836,6 +2848,63 @@ zone_reads_fini(struct leia_dp_linux *ldp)
 	ldp->zr.desc_layout = VK_NULL_HANDLE;
 	ldp->zr.sampler = VK_NULL_HANDLE;
 	ldp->zr.inited = false;
+}
+
+static void
+zone_reads_collect_locked(struct leia_dp_linux *ldp);
+
+// The collector thread's callbacks (leia_zone_worker_linux.h).
+static bool
+zw_has_work(void *ctx)
+{
+	return leia_zone_reads_any_busy(&((struct leia_dp_linux *)ctx)->zr.reads);
+}
+
+static void
+zw_prepare(void *ctx)
+{
+	struct leia_dp_linux *ldp = (struct leia_dp_linux *)ctx;
+	ldp->zr.wait_count = 0;
+	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+		if (ldp->zr.reads.busy[i]) {
+			ldp->zr.wait_fences[ldp->zr.wait_count++] = ldp->zr.slot[i].fence;
+		}
+	}
+}
+
+static void
+zw_wait(void *ctx, uint64_t timeout_ns)
+{
+	// No lock: only this thread resets these fences, and destroy stops it
+	// before they are freed. Any one signalled is enough to collect.
+	struct leia_dp_linux *ldp = (struct leia_dp_linux *)ctx;
+	if (ldp->zr.wait_count != 0) {
+		(void)ldp->vk->vkWaitForFences(ldp->vk->device, ldp->zr.wait_count, ldp->zr.wait_fences, VK_FALSE,
+		                               timeout_ns);
+	}
+}
+
+static void
+zw_collect(void *ctx)
+{
+	zone_reads_collect_locked((struct leia_dp_linux *)ctx);
+}
+
+static bool
+zw_owed(void *ctx, uint64_t *out_at_ns)
+{
+	struct leia_dp_linux *ldp = (struct leia_dp_linux *)ctx;
+	*out_at_ns = ldp->zr.retry_ns;
+	return ldp->zr.cast_owed;
+}
+
+static void
+zw_tick(void *ctx)
+{
+	// A clear held for this instance's read expires even if the read is stuck.
+	if (((struct leia_dp_linux *)ctx)->sr != NULL) {
+		leiasr_lnx_zone_tick();
+	}
 }
 
 //! Build the compute pass, its descriptor sets, command buffers, fences and
@@ -2970,7 +3039,17 @@ zone_reads_init(struct leia_dp_linux *ldp)
 		vk->vkUpdateDescriptorSets(vk->device, 1, &w, 0, NULL);
 	}
 	ldp->zr.inited = true;
-	U_LOG_W("leia_lnx_dp: zone mask read initialized (asynchronous, %d slots)", LEIA_ZONE_READ_SLOTS);
+	ldp->zr.worker.ctx = ldp;
+	ldp->zr.worker.has_work = zw_has_work;
+	ldp->zr.worker.prepare = zw_prepare;
+	ldp->zr.worker.wait = zw_wait;
+	ldp->zr.worker.collect = zw_collect;
+	ldp->zr.worker.owed = zw_owed;
+	ldp->zr.worker.tick = zw_tick;
+	const bool worker = leia_zone_worker_start(&ldp->zr.worker, &ldp->zr.lock);
+	U_LOG_W("leia_lnx_dp: zone mask read initialized (asynchronous, %d slots, %s)", LEIA_ZONE_READ_SLOTS,
+	        worker ? "collected by its own thread"
+	               : "NO collector thread: collected at the next publish or process_atlas only");
 	return true;
 }
 
@@ -3060,7 +3139,7 @@ zone_read_start(struct leia_dp_linux *ldp, int i, VkImageView view, uint32_t w, 
 /*!
  * Cast a collected result (@p want_3d: the mask had a non-zero cell) as this
  * instance's vote, on an edge only (leia_zone_wish_on_result). A failed cast is
- * retried at a later publish or process_atlas, at most once a second.
+ * retried a second later (by the collector thread).
  * zr.lock held.
  */
 static void
@@ -3084,6 +3163,7 @@ zone_cast_result_locked(struct leia_dp_linux *ldp, bool want_3d)
 		ldp->zr.cast_owed = true;
 		ldp->zr.owed_3d = want_3d;
 		ldp->zr.retry_ns = dp_mono_ns() + 1000000000ull;
+		leia_zone_worker_notify(&ldp->zr.worker);
 	}
 }
 
@@ -3132,6 +3212,9 @@ zone_reads_poll(struct leia_dp_linux *ldp)
 	// so a stuck read never pins the lens. Atomic check unless one is held.
 	if (ldp->sr != NULL) {
 		leiasr_lnx_zone_tick();
+	}
+	if (ldp->zr.worker.running) {
+		return; // the collector thread does it, and is the only one to reset fences
 	}
 	if (!ldp->zr.lock_init || pthread_mutex_trylock(&ldp->zr.lock) != 0) {
 		return;
@@ -3206,7 +3289,9 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	// Newer wins: mark the reads of older generations stale BEFORE collecting,
 	// so an older result never casts after a newer generation arrived.
 	(void)leia_zone_reads_on_publish(&ldp->zr.reads, seq);
-	zone_reads_collect_locked(ldp);
+	if (!ldp->zr.worker.running) {
+		zone_reads_collect_locked(ldp); // no collector thread: collect here
+	}
 	const int slot = leia_zone_reads_on_publish(&ldp->zr.reads, seq);
 	if (slot >= 0) {
 		const bool ok = zone_read_start(ldp, slot, mask_view, mask_width, mask_height);
@@ -3216,6 +3301,13 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 			// carrier only after this publish, so that clear sees this read
 			// in flight and is held until it is collected.
 			leiasr_lnx_zone_read_started(ldp->sr);
+		}
+		if (ok) {
+			// The collector waits on the fence and casts the result within
+			// a few ms, also when no later call comes (an all-zero mask on
+			// the window-object route is published once, then nothing is
+			// woven).
+			leia_zone_worker_notify(&ldp->zr.worker);
 		}
 	} else if (!ldp->zr.reads.started && !ldp->zr.owed_logged) {
 		// Every slot still reads an older generation: this one is read at the

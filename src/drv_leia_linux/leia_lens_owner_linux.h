@@ -478,8 +478,8 @@ leia_lens_owner_commit_release(struct leia_lens_owner *o)
  *
  * The Linux display processor gets the mask as a GPU image only, so it reads
  * the content asynchronously (leia_display_processor_linux.c: one tiny compute
- * pass per new generation, collected at a later call, never waited for in the
- * submit path). struct leia_zone_reads is the bookkeeping of those reads,
+ * pass per new generation, collected by a thread that waits on its fence,
+ * never waited for in the submit path). struct leia_zone_reads is the bookkeeping of those reads,
  * struct leia_zone_wish turns their results, the display-mode requests and the
  * clears into this instance's vote in the table above:
  *
@@ -580,7 +580,8 @@ leia_zone_wish_record_clear(struct leia_zone_wish *z, bool ok)
  * The asynchronous mask reads (one per new generation).
  *
  * A read is started at a publish of a new generation (the view is valid only
- * during that call) and collected at a later call when its fence has signalled.
+ * during that call) and collected once its fence has signalled (by the DP's
+ * collector thread, leia_zone_worker_linux.h).
  * Newer wins: a newer generation marks every read in flight stale, and a stale
  * result is dropped when collected. A publish of the same generation starts no
  * read, unless the generation's read could not start (every slot busy), which

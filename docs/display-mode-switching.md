@@ -209,9 +209,10 @@ above are applied to that combined vote, not to the last request.
   Windows does the same (`leia_dp_d3d11_clear_local_zone_mask`).
 - The Linux DP gets the mask as a GPU image only, so it reads it without waiting: each publish
   of a new content generation submits a small compute pass (`shaders/zone_mask_any.comp`) that
-  reduces the mask to one word, and the result is collected at a later call once its fence has
-  signalled: the next publish, or the next `process_atlas` (so the last generation is collected
-  even when no publish follows it). A newer generation makes an older read still in flight
+  reduces the mask to one word. A collector thread per display processor waits on the read's
+  fence and casts the vote within a few milliseconds, also when no later call reaches the display
+  processor (on the window-object route an all-zero mask is published once and then nothing is
+  woven, so no `process_atlas` follows). A newer generation makes an older read still in flight
   stale; its result is dropped. A publish of the same generation starts no read.
 - **Make before break.** On a carrier change the runtime publishes the new carrier's mask before
   it clears the old carrier, but the new carrier's vote exists only once its read is collected.

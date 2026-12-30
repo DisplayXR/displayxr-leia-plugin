@@ -12,6 +12,7 @@
  */
 
 #include "leia_lens_owner_linux.h"
+#include "leia_zone_worker_linux.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1152,6 +1153,159 @@ test_hold_expires(void)
 	CHECK(e.c.pref_on && leia_lens_owner_vote_of(&e.o, DP_A) == LEIA_LENS_VOTE_3D);
 }
 
+/*
+ * The collector thread (leia_zone_worker_linux.h) with a fake GPU: a read
+ * "finishes" 2 ms after its submit. The DS1 case: after the all-zero publish
+ * NOTHING calls the display processor again (no publish, no process_atlas),
+ * and the 2D vote must still land within 100 ms.
+ */
+struct wt_env
+{
+	pthread_mutex_t lock;
+	struct fake_ctx c;
+	struct leia_lens_owner o;
+	struct leia_zone_wish z;
+	struct leia_zone_reads r;
+	bool nonzero[LEIA_ZONE_READ_SLOTS];
+	uint64_t done_at[LEIA_ZONE_READ_SLOTS];
+	int collects;
+};
+
+static bool
+wt_has_work(void *ctx)
+{
+	return leia_zone_reads_any_busy(&((struct wt_env *)ctx)->r);
+}
+
+static void
+wt_prepare(void *ctx)
+{
+	(void)ctx;
+}
+
+static void
+wt_wait(void *ctx, uint64_t timeout_ns)
+{
+	struct wt_env *e = (struct wt_env *)ctx;
+	const uint64_t end = leia_zone_worker_now_ns() + timeout_ns;
+	for (;;) {
+		pthread_mutex_lock(&e->lock);
+		bool done = false;
+		for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+			done = done || (e->r.busy[i] && leia_zone_worker_now_ns() >= e->done_at[i]);
+		}
+		pthread_mutex_unlock(&e->lock);
+		if (done || leia_zone_worker_now_ns() >= end) {
+			return;
+		}
+		struct timespec ts = {0, 200000}; // 0.2 ms (a fence wait returns at once)
+		nanosleep(&ts, NULL);
+	}
+}
+
+static void
+wt_collect(void *ctx)
+{
+	struct wt_env *e = (struct wt_env *)ctx;
+	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+		if (e->r.busy[i] && leia_zone_worker_now_ns() >= e->done_at[i]) {
+			e->collects++;
+			dp_collect(&e->c, &e->o, &e->z, &e->r, DP_A, i, e->nonzero[i]);
+		}
+	}
+}
+
+/* A publish whose read takes 2 ms on the fake GPU. Lock held. */
+static void
+wt_publish(struct wt_env *e, struct leia_zone_worker *w, uint64_t seq, bool nonzero)
+{
+	const int s = dp_publish_start(&e->r, seq);
+	CHECK(s >= 0);
+	if (s >= 0) {
+		e->nonzero[s] = nonzero;
+		e->done_at[s] = leia_zone_worker_now_ns() + 2000000ull;
+	}
+	leia_zone_worker_notify(w);
+}
+
+/* Wait (lock NOT held) up to 200 ms for DP_A's vote to become @p want;
+ * returns the ms it took, or -1. */
+static int
+wt_wait_vote(struct wt_env *e, enum leia_lens_vote want)
+{
+	const uint64_t t0 = leia_zone_worker_now_ns();
+	for (;;) {
+		pthread_mutex_lock(&e->lock);
+		const enum leia_lens_vote v = leia_lens_owner_vote_of(&e->o, DP_A);
+		pthread_mutex_unlock(&e->lock);
+		const uint64_t dt = leia_zone_worker_now_ns() - t0;
+		if (v == want) {
+			return (int)(dt / 1000000ull);
+		}
+		if (dt > 200000000ull) {
+			return -1;
+		}
+		struct timespec ts = {0, 500000};
+		nanosleep(&ts, NULL);
+	}
+}
+
+static void
+test_worker_casts_without_later_calls(void)
+{
+	static struct wt_env e; // the worker thread reads it
+	e = (struct wt_env){0};
+	pthread_mutex_init(&e.lock, NULL);
+	new_context(&e.c, &e.o);
+	vote(&e.c, &e.o, DP_B, false); // the lens is ours
+
+	static struct leia_zone_worker w;
+	w = (struct leia_zone_worker){
+	    .ctx = &e,
+	    .has_work = wt_has_work,
+	    .prepare = wt_prepare,
+	    .wait = wt_wait,
+	    .collect = wt_collect,
+	};
+	CHECK(leia_zone_worker_start(&w, &e.lock));
+
+	// A 3D area: the vote lands without any further call.
+	pthread_mutex_lock(&e.lock);
+	wt_publish(&e, &w, 1, true);
+	pthread_mutex_unlock(&e.lock);
+	int ms = wt_wait_vote(&e, LEIA_LENS_VOTE_3D);
+	CHECK(ms >= 0 && ms < 100);
+	CHECK(e.c.pref_on);
+
+	// The last 3D area goes away: ONE all-zero publish, then nothing at all
+	// (no publish, no process_atlas, no get_hardware_3d_state). The 2D vote
+	// still lands, within 100 ms.
+	pthread_mutex_lock(&e.lock);
+	wt_publish(&e, &w, 2, false);
+	pthread_mutex_unlock(&e.lock);
+	ms = wt_wait_vote(&e, LEIA_LENS_VOTE_2D);
+	CHECK(ms >= 0 && ms < 100);
+	pthread_mutex_lock(&e.lock);
+	CHECK(!e.c.pref_on && e.collects == 2);
+	pthread_mutex_unlock(&e.lock);
+
+	// Newer wins with the thread too: 3 (3D) then 4 (empty) back to back.
+	pthread_mutex_lock(&e.lock);
+	wt_publish(&e, &w, 3, true);
+	wt_publish(&e, &w, 4, false);
+	pthread_mutex_unlock(&e.lock);
+	struct timespec ts = {0, 50000000}; // 50 ms: both collected
+	nanosleep(&ts, NULL);
+	pthread_mutex_lock(&e.lock);
+	CHECK(!e.c.pref_on && leia_lens_owner_vote_of(&e.o, DP_A) == LEIA_LENS_VOTE_2D);
+	CHECK(!leia_zone_reads_any_busy(&e.r));
+	pthread_mutex_unlock(&e.lock);
+
+	leia_zone_worker_stop(&w);
+	CHECK(!w.running);
+	pthread_mutex_destroy(&e.lock);
+}
+
 /* Rule: while the DP holds the lens off, every instance gives a flat picture;
  * the first 3D vote ends it (and the lens comes back on, sent, not left to the
  * weaver). Votes keep counting while it holds. */
@@ -1231,6 +1385,7 @@ main(void)
 	test_hold_clear_without_reads_applies_at_once();
 	test_hold_empty_last_mask_votes_2d();
 	test_hold_expires();
+	test_worker_casts_without_later_calls();
 	test_holds_2d_follows_the_lens_we_turned_off();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_lens_owner_linux: %d failure(s)\n", g_failures);
