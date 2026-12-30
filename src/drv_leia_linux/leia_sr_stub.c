@@ -289,19 +289,34 @@ leiasr_lnx_set_latency_us(struct leiasr_lnx *lnx, uint64_t latency_us)
 	}
 }
 
-void
-leiasr_lnx_set_weave_horizon_us(struct leiasr_lnx *lnx, uint64_t horizon_us, bool latency_push_due)
+bool
+leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx)
 {
-	/* No SDK: record the horizon for parity, like set_latency_us. */
-	if (lnx != NULL && latency_push_due) {
-		lnx->latency_us = horizon_us;
-	}
+	(void)lnx;
+	return false; /* no SR: nothing to target */
+}
+
+void
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us)
+{
+	(void)lnx;
+	(void)target_mono_ns;
+	(void)horizon_us;
 }
 
 bool
-leiasr_lnx_weave_target_engaged(struct leiasr_lnx *lnx)
+leiasr_lnx_eyes_at_supported(struct leiasr_lnx *lnx)
 {
 	(void)lnx;
+	return false; /* the DP leaves get_eye_positions_at NULL */
+}
+
+bool
+leiasr_lnx_get_eyes_at(struct leiasr_lnx *lnx, int64_t target_mono_ns, struct leiasr_lnx_eye_pair_mm *out_pair)
+{
+	(void)lnx;
+	(void)target_mono_ns;
+	(void)out_pair;
 	return false;
 }
 

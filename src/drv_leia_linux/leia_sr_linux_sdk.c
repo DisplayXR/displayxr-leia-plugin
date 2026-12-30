@@ -85,7 +85,8 @@
 #include "leia_sr_unload_linux.h"
 #include "leia_display_claims_linux.h"
 #include "leia_sr_routing_linux.h"
-#include "leia_weave_horizon_linux.h"
+#include "leia_weave_target_linux.h"
+#include "leia_sr_target_time_setting.h"
 #ifdef DXR_LEIA_LNX_HAVE_SR_ROUTING
 #include "leia_sr_chain_sdk_linux.h"
 #endif
@@ -104,7 +105,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 
 DEBUG_GET_ONCE_BOOL_OPTION(sr_fb_sdk, "DXR_LEIA_SR_FB_SDK", false)
@@ -1090,6 +1090,20 @@ struct sdk_fb_cache_entry
 	VkFramebuffer fb;
 };
 
+/*!
+ * Per-weaver state of the stamp-to-light log (sdk_panel_timing_poll), the C
+ * twin of the Windows leia_sr_v2_panel_timing_log.
+ */
+struct sdk_panel_timing_log
+{
+	uint32_t weaves;       //!< weaves seen since the target engaged
+	uint32_t lines;        //!< WARN lines written for this weaver
+	bool logged_any;       //!< a value line was written (last_* valid)
+	int32_t last_result;   //!< SrStampToLightResult last logged
+	int64_t last_added_us; //!< stampToLightAddedUs last logged
+	bool absent;           //!< nothing to read: logged once, polling stopped
+};
+
 struct leiasr_lnx
 {
 	struct leiasr_lnx_create_info info;
@@ -1163,20 +1177,28 @@ struct leiasr_lnx
 	bool compose_announced;   //!< first composited weave logged
 	bool compose_lost_logged; //!< a layer that reached the weave but could not be composited
 
-	/* Weave horizon (leiasr_lnx_set_weave_horizon_us). The path is decided
-	 * once per weaver -- one weaver lives exactly as long as this struct --
-	 * and, for the absolute target, never undone (SR 1584: clear and toggle
-	 * are broken). Render thread only. */
-	int horizon_path;             //!< enum sdk_horizon_path
+	/* Absolute weave target (leiasr_lnx_weave_target_engage). Decided once
+	 * per weaver -- one weaver lives exactly as long as this struct -- and,
+	 * once engaged, never undone: never cleared, never mixed with
+	 * srWeaverSetLatency (see drv_leia/leia_sr_v2_common.h). Render thread. */
+	int target_state;             //!< 0 undecided, 1 engaged, 2 not used
 	bool target_pending;          //!< a target was set for the weave now running
 	bool target_logged;           //!< one-shot acceptance log fired
-	uint64_t target_pending_us;   //!< the absolute target we set
+	uint64_t target_pending_us;   //!< the absolute target we set (srGetTimeUs clock)
 	uint64_t target_pending_h_us; //!< the horizon it was built from
 	bool target_failed_logged;    //!< srWeaverSetTargetTime / srGetTimeUs failed mid-run (once)
+	struct sdk_panel_timing_log panel_timing; //!< stamp-to-light log, engaged weavers
+
+	/* srWeaverPredictEyePositionsAt for the app's eyes (leiasr_lnx_get_eyes_at):
+	 * 0 usable or not asked yet, 2 refused by this SR runtime. Any thread. */
+	atomic_int eyes_at_state;
+	atomic_bool eyes_at_logged;
 };
 
 static void
 sdk_log_target_acceptance(struct leiasr_lnx *lnx);
+static void
+sdk_panel_timing_poll(struct leiasr_lnx *lnx);
 
 static void
 sdk_flip_cache_flush(struct leiasr_lnx *lnx)
@@ -2302,6 +2324,7 @@ leiasr_lnx_weave(struct leiasr_lnx *lnx,
 	}
 	/* The target resolves to a horizon INSIDE srWeaverWeave: read it back now. */
 	sdk_log_target_acceptance(lnx);
+	sdk_panel_timing_poll(lnx);
 
 	if (!fb_to_sdk) {
 		vkCmdEndRenderPass(cmd_buffer);
@@ -2347,170 +2370,223 @@ leiasr_lnx_set_latency_us(struct leiasr_lnx *lnx, uint64_t latency_us)
 
 /*
  *
- * Weave horizon: duration (srWeaverSetLatency) or absolute target
- * (srWeaverSetTargetTime). The policy is the Windows arms' (leia_sr.cpp
- * w_target_time_available / w_push_target_time, leia_sr_v2_common.cpp), with
- * the clock gate against CLOCK_MONOTONIC instead of QPC: on Linux the SR
- * clock is CLOCK_MONOTONIC microseconds.
+ * Absolute weave target (srWeaverSetTargetTime) and the app's eyes at their
+ * display time (srWeaverPredictEyePositionsAt). The policy is the Windows
+ * arms' (leia_sr.cpp w_target_time_available / w_push_target_time /
+ * leiasr_predict_eye_positions_at, leia_sr_v2_common.cpp), the arithmetic is
+ * leia_weave_target_linux.h, and the TARGET_TIME rules are shared
+ * (drv_leia/leia_sr_target_time_setting.c). Without a target the SR weaver
+ * keeps its own default horizon, as it always has on Linux: nothing here
+ * calls srWeaverSetLatency.
  *
  */
 
-enum sdk_horizon_path
+/*!
+ * The TARGET_TIME value in effect now: `DXR_LEIA_SR_TARGET_TIME`, else the
+ * setting through the host (`DXR_DP_LEIA_SR_TARGET_TIME`, the per-user store,
+ * the registration's settings), else `auto`. Read once per weaver, so a
+ * changed setting applies to the next weaver. An unknown value is skipped
+ * with one WARN per process.
+ */
+static enum leia_target_time
+sdk_target_time_mode(enum leia_target_time_source *out_src)
 {
-	SDK_HORIZON_UNDECIDED = 0,
-	SDK_HORIZON_LATENCY = 1, //!< srWeaverSetLatency, deadbanded by the caller
-	SDK_HORIZON_TARGET = 2,  //!< srWeaverSetTargetTime every weave; for the weaver's life
-};
+	const char *legacy = getenv(LEIA_TARGET_TIME_LEGACY_ENV);
+	char setting[64];
+	const bool have_setting = leia_plugin_read_setting(LEIA_TARGET_TIME_KEY, setting, sizeof(setting));
+	bool bad_legacy = false;
+	bool bad_setting = false;
+	const enum leia_target_time mode =
+	    leia_target_time_choose(legacy, have_setting ? setting : NULL, out_src, &bad_legacy, &bad_setting);
 
-/*! DXR_LEIA_SR_TARGET_TIME = 1 / true / on (case-insensitive). Read once. */
-static bool
-sdk_target_time_opt_in(void)
-{
-	static int cached = -1;
-	if (cached < 0) {
-		const char *v = getenv("DXR_LEIA_SR_TARGET_TIME");
-		const bool on = v != NULL && (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
-		                              strcasecmp(v, "on") == 0);
-		cached = on ? 1 : 0;
+	static atomic_bool warned_legacy = false;
+	static atomic_bool warned_setting = false;
+	if (bad_legacy && !atomic_exchange(&warned_legacy, true)) {
+		U_LOG_W("leia_sr_sdk: %s='%s' is not one of auto|on|off|1|0|true|false|yes|no - ignored",
+		        LEIA_TARGET_TIME_LEGACY_ENV, legacy);
 	}
-	return cached == 1;
+	if (bad_setting && !atomic_exchange(&warned_setting, true)) {
+		U_LOG_W("leia_sr_sdk: setting %s='%s' is not one of auto|on|off|1|0|true|false|yes|no - ignored",
+		        LEIA_TARGET_TIME_KEY, setting);
+	}
+	return mode;
 }
 
 #ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
 static uint64_t
-sdk_monotonic_us(void)
+sdk_monotonic_ns(void)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 /*!
- * Try to engage the absolute target for @p lnx. Clock gate BEFORE the probe:
- * if srGetTimeUs is not CLOCK_MONOTONIC we never call srWeaverSetTargetTime,
- * not even with the probe's 0. @p out_why names the refusal for the one log.
+ * Is srGetTimeUs CLOCK_MONOTONIC? srGetTimeUs is read between two
+ * CLOCK_MONOTONIC reads and compared with their middle; more than
+ * LEIA_LNX_CLOCK_GATE_MAX_US apart refuses. Runs BEFORE any target-time or
+ * eyes-at call: if the clock is not the clock, neither is ever made.
+ * @p what names the feature in the log; @p out_why the refusal.
  */
 static bool
-sdk_target_time_engage(struct leiasr_lnx *lnx, const char **out_why)
+sdk_clock_gate(const char *what, const char **out_why)
 {
 	uint64_t sr_us = 0;
-	const uint64_t before = sdk_monotonic_us();
-	SrResult r = srGetTimeUs(g_ctx.instance, &sr_us);
-	const uint64_t after = sdk_monotonic_us();
+	const uint64_t before = sdk_monotonic_ns();
+	const SrResult r = srGetTimeUs(g_ctx.instance, &sr_us);
+	const uint64_t after = sdk_monotonic_ns();
 	if (r == SR_ERROR_FUNCTION_UNSUPPORTED) {
-		*out_why = "this SR runtime leaves srGetTimeUs/srWeaverSetTargetTime unfilled on Linux "
-		           "(SR_ERROR_FUNCTION_UNSUPPORTED)";
+		*out_why = "this SR runtime has no srGetTimeUs on Linux (SR_ERROR_FUNCTION_UNSUPPORTED)";
 		return false;
 	}
 	if (SR_FAILED(r)) {
-		U_LOG_W("leia_sr_sdk: target time: srGetTimeUs failed: %s", srResultToString(r));
+		U_LOG_W("leia_sr_sdk: %s: srGetTimeUs failed: %s", what, srResultToString(r));
 		*out_why = "srGetTimeUs failed";
 		return false;
 	}
-	const uint64_t ours = before + (after - before) / 2;
-	const int64_t delta_us = (int64_t)sr_us - (int64_t)ours;
-	const enum leia_weave_clock_gate gate = leia_weave_clock_gate_classify(delta_us);
-	if (gate == LEIA_WEAVE_CLOCK_REFUSE) {
-		U_LOG_W("leia_sr_sdk: target time: srGetTimeUs is NOT CLOCK_MONOTONIC - sr %llu us vs ours %llu us, "
-		        "delta %+lld us (> 250 ms)",
-		        (unsigned long long)sr_us, (unsigned long long)ours, (long long)delta_us);
+	const uint64_t ours_us = (before + (after - before) / 2) / 1000ull;
+	const int64_t delta_us = (int64_t)sr_us - (int64_t)ours_us;
+	if (!leia_lnx_clock_gate_ok(delta_us)) {
+		U_LOG_W("leia_sr_sdk: %s: srGetTimeUs is NOT CLOCK_MONOTONIC - sr %llu us vs ours %llu us, delta %+lld us "
+		        "(more than %d us)",
+		        what, (unsigned long long)sr_us, (unsigned long long)ours_us, (long long)delta_us,
+		        LEIA_LNX_CLOCK_GATE_MAX_US);
 		*out_why = "clock gate refused (srGetTimeUs is not CLOCK_MONOTONIC)";
 		return false;
 	}
-	U_LOG_W("leia_sr_sdk: target time: clock gate %s - srGetTimeUs %llu us vs CLOCK_MONOTONIC %llu us, "
-	        "delta %+lld us",
-	        gate == LEIA_WEAVE_CLOCK_OK ? "OK" : "WEAKER THAN EXPECTED (engaging anyway)",
-	        (unsigned long long)sr_us, (unsigned long long)ours, (long long)delta_us);
-
-	/* THE PROBE, and the only call that passes 0 -- safe because no real
-	 * target has ever been set on this weaver (nothing for 1584's broken clear
-	 * to fail to restore). A REAL weaver: the loader null-checks the handle
-	 * before the dispatch slot, so a null handle probes nothing. */
-	r = srWeaverSetTargetTime(lnx->weaver, 0);
-	if (r == SR_ERROR_FUNCTION_UNSUPPORTED) {
-		*out_why = "this SR runtime has no srWeaverSetTargetTime on Linux (SR_ERROR_FUNCTION_UNSUPPORTED)";
-		return false;
-	}
-	if (r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
-		*out_why = "this weaver backend has no target-time interface (SR_ERROR_FEATURE_NOT_SUPPORTED)";
-		return false;
-	}
-	if (SR_FAILED(r)) {
-		U_LOG_W("leia_sr_sdk: target time: probe failed: %s", srResultToString(r));
-		*out_why = "probe failed";
-		return false;
-	}
+	U_LOG_W("leia_sr_sdk: %s: clock gate OK - srGetTimeUs %llu us vs CLOCK_MONOTONIC %llu us, delta %+lld us", what,
+	        (unsigned long long)sr_us, (unsigned long long)ours_us, (long long)delta_us);
 	return true;
 }
-#endif
 
-static void
-sdk_horizon_decide(struct leiasr_lnx *lnx)
+/*! CLOCK_MONOTONIC and srGetTimeUs, read back to back, for leia_lnx_mono_to_sr_us. */
+static SrResult
+sdk_clocks_now(uint64_t *out_mono_ns, uint64_t *out_sr_us)
 {
-	const char *why = "DXR_LEIA_SR_TARGET_TIME not set (opt-in)";
-	bool target = false;
-	if (sdk_target_time_opt_in()) {
+	*out_mono_ns = sdk_monotonic_ns();
+	return srGetTimeUs(g_ctx.instance, out_sr_us);
+}
+#endif // DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
+
+bool
+leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx)
+{
+	if (lnx == NULL || lnx->weaver == NULL) {
+		return false;
+	}
+	if (lnx->target_state != 0) {
+		return lnx->target_state == 1;
+	}
+	lnx->target_state = 2;
+
+	enum leia_target_time_source src = LEIA_TARGET_TIME_SRC_DEFAULT;
+	const enum leia_target_time mode = sdk_target_time_mode(&src);
+
+	bool built_target_time = false;
+	bool built_panel_timing = false;
+	bool reports_panel_timing = false;
+	const char *panel_timing_result = "not asked";
 #ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
-		target = sdk_target_time_engage(lnx, &why);
-#else
-		why = "this plug-in was built against an SR SDK without srWeaverSetTargetTime/srGetTimeUs";
+	built_target_time = true;
 #endif
+#ifdef DXR_LEIA_LNX_HAVE_SR_PANEL_TIMING
+	built_panel_timing = true;
+	if (mode == LEIA_TARGET_TIME_AUTO) {
+		SrPanelTiming pt;
+		memset(&pt, 0, sizeof(pt));
+		pt.sType = SR_TYPE_PANEL_TIMING;
+		const SrResult r = srWeaverGetPanelTiming(lnx->weaver, &pt);
+		reports_panel_timing = SR_SUCCEEDED(r);
+		panel_timing_result = srResultToString(r);
 	}
-	lnx->horizon_path = target ? SDK_HORIZON_TARGET : SDK_HORIZON_LATENCY;
-	if (target) {
-		U_LOG_W("leia_sr_sdk: weave horizon path: ABSOLUTE TARGET (srWeaverSetTargetTime(srGetTimeUs + "
-		        "horizon), every weave; never cleared, never toggled)");
-	} else {
-		U_LOG_W("leia_sr_sdk: weave horizon path: DURATION (srWeaverSetLatency) - absolute target not used: %s",
-		        why);
+#endif
+	(void)panel_timing_result;
+
+	const enum leia_lnx_target_decision d =
+	    leia_lnx_target_decide(mode, built_target_time, built_panel_timing, reports_panel_timing);
+	const char *why = "?";
+	char why_buf[160];
+	switch (d) {
+	case LEIA_LNX_TARGET_TRY:
+		why = mode == LEIA_TARGET_TIME_ON ? "forced on" : "the SR runtime reports panel timing";
+		break;
+	case LEIA_LNX_TARGET_OFF: why = "forced off"; break;
+	case LEIA_LNX_TARGET_NOT_BUILT:
+		why = "this plug-in was built against an SR SDK without srWeaverSetTargetTime/srGetTimeUs";
+		break;
+	case LEIA_LNX_TARGET_AUTO_NOT_BUILT:
+		why = "this plug-in was built against an SR SDK without srWeaverGetPanelTiming";
+		break;
+	case LEIA_LNX_TARGET_AUTO_NO:
+		snprintf(why_buf, sizeof(why_buf), "the SR runtime does not report panel timing (%s)", panel_timing_result);
+		why = why_buf;
+		break;
 	}
+
+	bool engaged = false;
+#ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
+	if (d == LEIA_LNX_TARGET_TRY && sdk_clock_gate("weave target time", &why)) {
+		/* THE PROBE, and the only call that passes 0 -- safe because no real
+		 * target has ever been set on this weaver. A REAL weaver: the loader
+		 * null-checks the handle before the dispatch slot, so a null handle
+		 * would probe nothing. */
+		const SrResult r = srWeaverSetTargetTime(lnx->weaver, 0);
+		if (r == SR_ERROR_FUNCTION_UNSUPPORTED) {
+			why = "this SR runtime has no srWeaverSetTargetTime on Linux (SR_ERROR_FUNCTION_UNSUPPORTED)";
+		} else if (r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
+			why = "this weaver backend has no target-time interface (SR_ERROR_FEATURE_NOT_SUPPORTED)";
+		} else if (SR_FAILED(r)) {
+			snprintf(why_buf, sizeof(why_buf), "probe failed: %s", srResultToString(r));
+			why = why_buf;
+		} else {
+			engaged = true;
+		}
+	}
+#endif
+	lnx->target_state = engaged ? 1 : 2;
+	U_LOG_W("leia_sr_sdk: weave target time: %s - %s (TARGET_TIME=%s from %s; %s or the setting %s overrides)",
+	        engaged ? "ABSOLUTE TARGET, every weave sets its scan-out instant; never cleared"
+	                : "not used, the SR weaver keeps its own horizon as before",
+	        why, leia_target_time_name(mode), leia_target_time_source_name(src), LEIA_TARGET_TIME_LEGACY_ENV,
+	        LEIA_TARGET_TIME_KEY);
+	return engaged;
 }
 
 void
-leiasr_lnx_set_weave_horizon_us(struct leiasr_lnx *lnx, uint64_t horizon_us, bool latency_push_due)
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us)
 {
-	if (lnx == NULL || lnx->weaver == NULL) {
+#ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
+	if (lnx == NULL || lnx->weaver == NULL || lnx->target_state != 1) {
 		return;
 	}
-	if (lnx->horizon_path == SDK_HORIZON_UNDECIDED) {
-		sdk_horizon_decide(lnx);
-	}
-
-#ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
-	if (lnx->horizon_path == SDK_HORIZON_TARGET) {
-		/* Every weave, no deadband: a skipped target AGES rather than holds. On
-		 * any failure the previous (sticky) target stands -- never a clear. */
-		uint64_t now_us = 0;
-		SrResult r = srGetTimeUs(g_ctx.instance, &now_us);
-		const uint64_t target_us = SR_SUCCEEDED(r) ? leia_weave_target_us(now_us, horizon_us) : 0;
+	/* Every weave, no deadband: a skipped target AGES rather than holds. On
+	 * any failure the previous (sticky) target stands -- never a clear. */
+	uint64_t mono_now = 0;
+	uint64_t sr_now = 0;
+	SrResult r = sdk_clocks_now(&mono_now, &sr_now);
+	uint64_t target_us = 0;
+	if (SR_SUCCEEDED(r)) {
+		target_us = leia_lnx_target_clamp_us(leia_lnx_mono_to_sr_us(target_mono_ns, mono_now, sr_now), sr_now);
 		if (target_us != 0) {
 			r = srWeaverSetTargetTime(lnx->weaver, target_us);
 		}
-		if (target_us == 0 || SR_FAILED(r)) {
-			if (!lnx->target_failed_logged) {
-				lnx->target_failed_logged = true;
-				U_LOG_W("leia_sr_sdk: target time failed mid-run: %s - the previous target stands",
-				        srResultToString(r));
-			}
-			return;
+	}
+	if (target_us == 0 || SR_FAILED(r)) {
+		if (!lnx->target_failed_logged) {
+			lnx->target_failed_logged = true;
+			U_LOG_W("leia_sr_sdk: weave target time failed mid-run: %s - the previous target stands",
+			        srResultToString(r));
 		}
-		lnx->target_pending = true;
-		lnx->target_pending_us = target_us;
-		lnx->target_pending_h_us =
-		    horizon_us > LEIA_WEAVE_TARGET_MAX_HORIZON_US ? LEIA_WEAVE_TARGET_MAX_HORIZON_US : horizon_us;
 		return;
 	}
+	lnx->target_pending = true;
+	lnx->target_pending_us = target_us;
+	lnx->target_pending_h_us = horizon_us;
+#else
+	(void)lnx;
+	(void)target_mono_ns;
+	(void)horizon_us;
 #endif
-
-	if (latency_push_due) {
-		leiasr_lnx_set_latency_us(lnx, horizon_us);
-	}
-}
-
-bool
-leiasr_lnx_weave_target_engaged(struct leiasr_lnx *lnx)
-{
-	return lnx != NULL && lnx->horizon_path == SDK_HORIZON_TARGET;
 }
 
 /*! After the weave: one line proving the SDK resolved our target (srWeaverGetLatency). */
@@ -2529,10 +2605,205 @@ sdk_log_target_acceptance(struct leiasr_lnx *lnx)
 		return; // next weave tries again
 	}
 	lnx->target_logged = true;
-	U_LOG_W("leia_sr_sdk: target time ACCEPTED - target %llu us (horizon %llu us), the weave resolved it to a "
-	        "%llu us horizon",
+	U_LOG_W("leia_sr_sdk: weave target time LIVE - target %llu us, horizon asked %llu us, the weave resolved it to "
+	        "%llu us (acceptance readback only; never fed back)",
 	        (unsigned long long)lnx->target_pending_us, (unsigned long long)lnx->target_pending_h_us,
 	        (unsigned long long)resolved_us);
+}
+
+#ifdef DXR_LEIA_LNX_HAVE_SR_PANEL_TIMING
+static const char *
+sdk_stamp_to_light_result_str(int32_t r)
+{
+	switch (r) {
+	case SR_STAMP_TO_LIGHT_NOT_USED: return "NOT_USED";
+	case SR_STAMP_TO_LIGHT_OTHER_CLOCK: return "OTHER_CLOCK";
+	case SR_STAMP_TO_LIGHT_NO_MATCH: return "NO_MATCH";
+	case SR_STAMP_TO_LIGHT_APPLIED: return "APPLIED";
+	default: return "?";
+	}
+}
+#endif
+
+/*!
+ * After a weave on an engaged weaver: what the SR runtime adds to our target
+ * for the panel (SrPanelTiming.stampToLightAddedUs), logged at the first read
+ * and on change, at most 8 lines per weaver; one line when there is nothing
+ * to read. Polls on the first weave and then every 300th (the SDK calls the
+ * getter cheap enough to poll, not meant for every frame). The C twin of the
+ * Windows leia_sr_v2_panel_timing_poll.
+ */
+static void
+sdk_panel_timing_poll(struct leiasr_lnx *lnx)
+{
+	struct sdk_panel_timing_log *st = &lnx->panel_timing;
+	if (lnx->target_state != 1 || st->absent) {
+		return;
+	}
+	const uint32_t n = st->weaves++;
+	if (n % 300 != 0) {
+		return;
+	}
+#ifdef DXR_LEIA_LNX_HAVE_SR_PANEL_TIMING
+	SrPanelTiming pt;
+	memset(&pt, 0, sizeof(pt));
+	pt.sType = SR_TYPE_PANEL_TIMING;
+	const SrResult r = srWeaverGetPanelTiming(lnx->weaver, &pt);
+	if (SR_FAILED(r)) {
+		st->absent = true;
+		U_LOG_W("leia_sr_sdk: weave target time: the weaver reports no panel timing (%s) - it adds 0 us for the "
+		        "panel as far as this plug-in can tell",
+		        srResultToString(r));
+		return;
+	}
+	const int32_t res = (int32_t)pt.stampToLightResult;
+	const int64_t added = pt.stampToLightAddedUs;
+	if (st->logged_any && res == st->last_result && added == st->last_added_us) {
+		return;
+	}
+	if (st->lines >= 8) {
+		if (st->lines == 8) {
+			st->lines++;
+			U_LOG_W("leia_sr_sdk: weave target time: stamp-to-light keeps changing - further changes on this "
+			        "weaver are not logged");
+		}
+		return;
+	}
+	st->lines++;
+	st->logged_any = true;
+	st->last_result = res;
+	st->last_added_us = added;
+	if (res == SR_STAMP_TO_LIGHT_APPLIED) {
+		U_LOG_W("leia_sr_sdk: weave target time: the weaver adds %+lld us stamp-to-light - %.2f Hz, scan-out %llu "
+		        "us%s",
+		        (long long)added, pt.refreshHz, (unsigned long long)pt.scanOutUs,
+		        pt.scanOutStored ? "" : " (not stored)");
+	} else {
+		U_LOG_W("leia_sr_sdk: weave target time: the weaver adds 0 us stamp-to-light (%s; figure %s for %.2f Hz)",
+		        sdk_stamp_to_light_result_str(res), pt.stampToLightStored ? "stored" : "not stored", pt.refreshHz);
+	}
+#else
+	st->absent = true;
+	U_LOG_W("leia_sr_sdk: weave target time: this plug-in was built against an SR SDK without "
+	        "srWeaverGetPanelTiming - the stamp-to-light figure the weaver adds is not readable");
+#endif
+}
+
+/*! DXR_LEIA_SR_PREDICT_AT=0 (the Windows switch) turns eyes-at off. Read once. */
+static bool
+sdk_eyes_at_disabled(void)
+{
+	static atomic_int cached = -1;
+	int v = atomic_load(&cached);
+	if (v < 0) {
+		const char *e = getenv("DXR_LEIA_SR_PREDICT_AT");
+		v = (e != NULL && e[0] == '0') ? 1 : 0;
+		atomic_store(&cached, v);
+	}
+	return v == 1;
+}
+
+bool
+leiasr_lnx_eyes_at_supported(struct leiasr_lnx *lnx)
+{
+	if (lnx == NULL || lnx->weaver == NULL) {
+		return false;
+	}
+	const char *why = NULL;
+	bool ok = false;
+	if (sdk_eyes_at_disabled()) {
+		why = "DXR_LEIA_SR_PREDICT_AT=0";
+	} else {
+#if defined(DXR_LEIA_LNX_HAVE_SR_PREDICT_AT) && defined(DXR_LEIA_LNX_HAVE_SR_TARGET_TIME)
+		/* The time is handed over on srGetTimeUs' clock: refuse unless that
+		 * is CLOCK_MONOTONIC (same gate as the weave's target). Then one ask
+		 * for "now" on the real weaver: an SR runtime without the call answers
+		 * SR_ERROR_FUNCTION_UNSUPPORTED, a backend without it
+		 * SR_ERROR_FEATURE_NOT_SUPPORTED. Any other answer (no viewer yet, a
+		 * reconnect) keeps the call; a later failure returns the ordinary pair. */
+		if (sdk_clock_gate("eyes-at", &why)) {
+			uint64_t mono_now = 0;
+			uint64_t sr_now = 0;
+			SrResult r = sdk_clocks_now(&mono_now, &sr_now);
+			if (SR_SUCCEEDED(r)) {
+				SrPoint3f l = {0}, rr = {0};
+				r = srWeaverPredictEyePositionsAt(lnx->weaver, sr_now, &l, &rr);
+			}
+			if (r == SR_ERROR_FUNCTION_UNSUPPORTED) {
+				why = "this SR runtime has no srWeaverPredictEyePositionsAt on Linux "
+				      "(SR_ERROR_FUNCTION_UNSUPPORTED)";
+			} else if (r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
+				why = "this weaver backend has no srWeaverPredictEyePositionsAt (SR_ERROR_FEATURE_NOT_SUPPORTED)";
+			} else {
+				ok = true;
+				why = SR_SUCCEEDED(r) ? "first ask answered" : srResultToString(r);
+			}
+		}
+#else
+		why = "this plug-in was built against an SR SDK without srWeaverPredictEyePositionsAt/srGetTimeUs";
+#endif
+	}
+	/* Once per process per answer: one DP per screen, all on one SR runtime. */
+	static atomic_int logged = -1;
+	if (atomic_exchange(&logged, ok ? 1 : 0) != (ok ? 1 : 0)) {
+		if (ok) {
+			U_LOG_W("leia_sr_sdk: eyes-at: srWeaverPredictEyePositionsAt in use (%s) - apps get eyes predicted "
+			        "for the display time the runtime names",
+			        why);
+		} else {
+			U_LOG_W("leia_sr_sdk: eyes-at: not used (%s) - apps get the weaver's own predicted eyes, as before",
+			        why);
+		}
+	}
+	return ok;
+}
+
+bool
+leiasr_lnx_get_eyes_at(struct leiasr_lnx *lnx, int64_t target_mono_ns, struct leiasr_lnx_eye_pair_mm *out_pair)
+{
+#if defined(DXR_LEIA_LNX_HAVE_SR_PREDICT_AT) && defined(DXR_LEIA_LNX_HAVE_SR_TARGET_TIME)
+	if (lnx == NULL || lnx->weaver == NULL || out_pair == NULL || target_mono_ns <= 0 ||
+	    atomic_load(&lnx->eyes_at_state) == 2) {
+		return false;
+	}
+	uint64_t mono_now = 0;
+	uint64_t sr_now = 0;
+	SrResult r = sdk_clocks_now(&mono_now, &sr_now);
+	if (SR_FAILED(r)) {
+		return false;
+	}
+	const uint64_t at_us = leia_lnx_mono_to_sr_us((uint64_t)target_mono_ns, mono_now, sr_now);
+	if (at_us == 0) {
+		return false;
+	}
+	SrPoint3f l = {0}, rr = {0};
+	r = srWeaverPredictEyePositionsAt(lnx->weaver, at_us, &l, &rr);
+	if (r == SR_ERROR_FUNCTION_UNSUPPORTED || r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
+		atomic_store(&lnx->eyes_at_state, 2);
+		if (!atomic_exchange(&lnx->eyes_at_logged, true)) {
+			U_LOG_W("leia_sr_sdk: eyes-at: srWeaverPredictEyePositionsAt stopped answering (%s) - apps get the "
+			        "weaver's own predicted eyes from here",
+			        srResultToString(r));
+		}
+		return false;
+	}
+	if (SR_FAILED(r) ||
+	    (l.x == 0.0f && l.y == 0.0f && l.z == 0.0f && rr.x == 0.0f && rr.y == 0.0f && rr.z == 0.0f)) {
+		return false;
+	}
+	out_pair->left_mm[0] = l.x;
+	out_pair->left_mm[1] = l.y;
+	out_pair->left_mm[2] = l.z;
+	out_pair->right_mm[0] = rr.x;
+	out_pair->right_mm[1] = rr.y;
+	out_pair->right_mm[2] = rr.z;
+	return true;
+#else
+	(void)lnx;
+	(void)target_mono_ns;
+	(void)out_pair;
+	return false;
+#endif
 }
 
 void

@@ -204,9 +204,9 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./build/src/drv_leia_linux/test_bg_capture_recovery_linux
 
-      - name: Unit test — weave horizon pick + target-time arithmetic
+      - name: Unit test — weave target, CLOCK_MONOTONIC -> SR clock, TARGET_TIME decision (Linux)
         if: needs.DetectChanges.outputs.docs_only != 'true'
-        run: ./build/src/drv_leia_linux/test_weave_horizon_linux
+        run: ./build/src/drv_leia_linux/test_weave_target_linux
 
       # Runs the plug-in's own compose SPIR-V on lavapipe: opaque atlas pixels
       # must reach the weaver bit-identical with the desktop capture on, alpha < 1

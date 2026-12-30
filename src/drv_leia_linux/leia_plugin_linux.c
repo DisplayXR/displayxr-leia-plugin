@@ -43,6 +43,7 @@
 #include "leia_edid_probe_linux.h"
 #include "leia_display_claims_linux.h"
 #include "leia_screen_linux.h"
+#include "leia_sr_target_time_setting.h" // TARGET_TIME key/default/help, leia_plugin_read_setting
 
 #include <pthread.h>
 #include <stddef.h>
@@ -678,6 +679,61 @@ leia_lnx_plugin_create_dp_vk_for_screen(struct xrt_plugin_instance *inst,
  *
  */
 
+/*
+ *
+ * Settings (ADR-054 decision 7: read only through host->get_setting).
+ *
+ */
+
+#ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
+//! The host's settings reader, copied at negotiate time (NULL on a runtime without the slot).
+static xrt_component_get_setting_fn_t g_leia_lnx_get_setting = NULL;
+#endif
+
+/*
+ * The Windows arm's leia_plugin_read_setting, for the shared TARGET_TIME rules
+ * (leia_sr_target_time_setting.h): DXR_DP_LEIA_SR_<KEY> in the environment,
+ * then the per-user store, then the registration's settings. False with
+ * buf[0] = 0 when nothing sets it or the runtime predates the host slot.
+ */
+bool
+leia_plugin_read_setting(const char *key, char *buf, unsigned int cap)
+{
+	if (buf == NULL || cap == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+	bool set = false;
+#ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
+	if (g_leia_lnx_get_setting != NULL && key != NULL) {
+		set = g_leia_lnx_get_setting("leia-sr", key, buf, (uint32_t)cap);
+		buf[cap - 1] = '\0';
+	}
+#else
+	(void)key;
+#endif
+	if (!set) {
+		buf[0] = '\0';
+	}
+	return set;
+}
+
+#ifdef XRT_PLUGIN_IFACE_HAS_DESCRIBE_SETTINGS
+//! What `displayxr-cli dp options leia-sr` lists on Linux (key, type, default, help).
+static const struct xrt_component_setting_desc g_leia_lnx_settings[] = {
+    {LEIA_TARGET_TIME_KEY, XRT_COMPONENT_SETTING_TYPE_ENUM, LEIA_TARGET_TIME_DEFAULT, LEIA_TARGET_TIME_HELP},
+};
+
+static uint32_t
+leia_lnx_plugin_describe_settings(const struct xrt_component_setting_desc **out_descs)
+{
+	if (out_descs != NULL) {
+		*out_descs = g_leia_lnx_settings;
+	}
+	return (uint32_t)(sizeof(g_leia_lnx_settings) / sizeof(g_leia_lnx_settings[0]));
+}
+#endif
+
 // Baked in by CMake from `git describe` (#47) so consumers (loader log,
 // displayxr-cli) can spot stale builds.
 #ifndef DXR_PLUGIN_GIT_DESC
@@ -737,6 +793,10 @@ static struct xrt_plugin_iface g_leia_lnx_iface = {
     /* One DP per screen (multi-screen M2 slot; this plug-in's side is M4). */
     .create_dp_vk_for_screen = leia_lnx_plugin_create_dp_vk_for_screen,
 #endif
+#ifdef XRT_PLUGIN_IFACE_HAS_DESCRIBE_SETTINGS
+    /* ADR-054 decision 7: the settings read through host->get_setting (TARGET_TIME). */
+    .describe_settings = leia_lnx_plugin_describe_settings,
+#endif
 };
 
 
@@ -752,7 +812,18 @@ xrtPluginNegotiate(uint32_t runtime_api_version,
                    struct xrt_plugin_iface **out_iface,
                    uint32_t *out_plugin_api_version)
 {
+#ifdef XRT_PLUGIN_HOST_HAS_GET_SETTING
+	/* Settings come through the host (TARGET_TIME, read when a weaver makes
+	 * its target-time decision). Carved from reserved[]: cover-check
+	 * struct_size; a runtime predating the slot leaves it NULL and every
+	 * setting keeps its default. */
+	if (host != NULL &&
+	    host->struct_size >= offsetof(struct xrt_plugin_host_iface, get_setting) + sizeof(host->get_setting)) {
+		g_leia_lnx_get_setting = host->get_setting;
+	}
+#else
 	(void)host;
+#endif
 
 	*out_plugin_api_version = XRT_PLUGIN_API_VERSION_CURRENT;
 

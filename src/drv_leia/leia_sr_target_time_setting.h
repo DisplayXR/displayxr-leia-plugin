@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 /*!
  * @file
- * @brief  The TARGET_TIME setting: does a Windows SR v2 weaver hand the SR
- *         runtime an absolute target time (srWeaverSetTargetTime) or a
- *         duration (srWeaverSetLatency)?
+ * @brief  The TARGET_TIME setting: does an SR weaver hand the SR runtime an
+ *         absolute target time (srWeaverSetTargetTime), or keep the path it
+ *         had before (Windows: a duration, srWeaverSetLatency; Linux: the SR
+ *         weaver's own default horizon)?
  *
  * The default is `auto`: a weaver uses the absolute target when the installed
  * SR runtime answers srWeaverGetPanelTiming for it (the runtime generation
  * that takes the bare scan-out instant as the target and adds the panel's
  * measured camera-to-light time itself), and the duration path otherwise.
- * The probe and the clock gate in leia_sr_v2_common still run after this
- * decision and can still keep a weaver on the duration path.
+ * The probe and the clock gate (leia_sr_v2_common on Windows,
+ * leia_sr_linux_sdk.c on Linux) still run after this decision and can still
+ * keep a weaver on its old path. Shared by the Windows SR v2 weavers and the
+ * Linux SR weaver (drv_leia_linux); each platform reads the host setting
+ * through its own leia_plugin_read_setting.
  *
  * Where the value comes from, first match wins:
  *
@@ -55,8 +59,8 @@ extern "C" {
 //! One line of help for `displayxr-cli dp options leia-sr` (enum: the words).
 #define LEIA_TARGET_TIME_HELP                                                                                          \
 	"auto|on|off -- weave for an absolute scan-out time: auto when the LeiaSR runtime reports panel timing, "    \
-	"on to force an attempt, off for the duration (setLatency) path; read when a weaver is created (Windows SR " \
-	"v2 weavers)"
+	"on to force an attempt, off to keep the previous path (Windows: setLatency; Linux: the SR default); read "   \
+	"when a weaver is created"
 
 //! The TARGET_TIME values. Numeric values are internal only (never stored).
 enum leia_target_time
@@ -120,7 +124,8 @@ leia_target_time_source_name(enum leia_target_time_source src);
  * Read setting @p key of this plug-in through the host's get_setting
  * (environment `DXR_DP_LEIA_SR_<KEY>`, per-user store, machine store).
  * Returns false, with `buf[0] = 0`, when nothing sets it or the runtime
- * predates the host slot. Defined in leia_plugin.c (Windows arm).
+ * predates the host slot. Defined in leia_plugin.c (Windows arm) and
+ * leia_plugin_linux.c (Linux arm).
  */
 bool
 leia_plugin_read_setting(const char *key, char *buf, unsigned int cap);

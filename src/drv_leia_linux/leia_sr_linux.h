@@ -346,33 +346,65 @@ void
 leiasr_lnx_set_latency_us(struct leiasr_lnx *lnx, uint64_t latency_us);
 
 /*!
- * Hand the backend THIS weave's prediction horizon, from the runtime's timing
- * feed (set_predicted_scanout / set_frame_timing; leia_weave_horizon_linux.h).
- * Render thread, immediately before @ref leiasr_lnx_weave.
+ * Absolute weave target (leia_weave_target_linux.h): may THIS weaver be told
+ * the instant its frames' scan-out starts (srWeaverSetTargetTime)? Decided on
+ * the first call, once per weaver, and logged once; later calls return the
+ * answer. Render thread. The DP calls it only once the runtime has handed it
+ * a horizon (set_predicted_scanout), so a weaver without one is never probed.
  *
- * The backend picks HOW the horizon reaches the predictor, once per weaver,
- * and logs the choice once:
- *  - ABSOLUTE TARGET -- `srWeaverSetTargetTime(srGetTimeUs() + horizon)`,
- *    every weave. Opt-in (`DXR_LEIA_SR_TARGET_TIME=1|true|on`, same knob as
- *    Windows), and only when the SDK carries the call, `srGetTimeUs` agrees
- *    with CLOCK_MONOTONIC and a one-shot probe on the real weaver succeeds.
- *    Engage once, never cleared, never toggled (SR 1584 defects; see
- *    drv_leia/leia_sr_v2_common.h).
- *  - DURATION -- `srWeaverSetLatency(horizon)` (= @ref leiasr_lnx_set_latency_us),
- *    only when @p latency_push_due (the caller's deadband).
+ * The decision is Windows' (leia_sr_v2_target_time_wanted, w_target_time_available):
+ *  - TARGET_TIME (leia_sr_target_time_setting.h): `off` = no; `on` = try;
+ *    `auto` (default) = try when the SR runtime answers srWeaverGetPanelTiming
+ *    for this weaver;
+ *  - then the clock gate: srGetTimeUs must be CLOCK_MONOTONIC (within
+ *    LEIA_LNX_CLOCK_GATE_MAX_US), else no target-time call is ever made;
+ *  - then one probe, srWeaverSetTargetTime(weaver, 0), the only call that
+ *    passes 0. An SR runtime without the call answers
+ *    SR_ERROR_FUNCTION_UNSUPPORTED and the weaver stays as before.
  *
- * The stub records the horizon and does nothing.
- */
-void
-leiasr_lnx_set_weave_horizon_us(struct leiasr_lnx *lnx, uint64_t horizon_us, bool latency_push_due);
-
-/*!
- * Has the absolute-target path engaged for this weaver? Once true it stays
- * true for the weaver's life, and the caller must then hand a horizon EVERY
- * weave (a skipped target ages instead of holding).
+ * Once true it stays true for the weaver's life: the caller must then call
+ * @ref leiasr_lnx_set_weave_target before EVERY weave (a skipped target ages
+ * instead of holding), and the target is never cleared. When false the
+ * caller pushes nothing: the SR weaver keeps its own default horizon, as it
+ * always has on Linux. The stub answers false.
  */
 bool
-leiasr_lnx_weave_target_engaged(struct leiasr_lnx *lnx);
+leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx);
+
+/*!
+ * The scan-out instant of the weave about to run, CLOCK_MONOTONIC ns, and the
+ * horizon it was built from (for the one acceptance log line). Converted to
+ * the srGetTimeUs clock (leia_lnx_mono_to_sr_us) and handed to
+ * srWeaverSetTargetTime. Only on a weaver for which
+ * @ref leiasr_lnx_weave_target_engage returned true; render thread, right
+ * before @ref leiasr_lnx_weave. On a failure the previous target stands
+ * (logged once). No-op in the stub.
+ */
+void
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us);
+
+/*!
+ * Can this weaver answer @ref leiasr_lnx_get_eyes_at? Asked once, when the DP
+ * is created, to decide whether the DP fills the runtime's
+ * get_eye_positions_at slot: an SR runtime without srWeaverPredictEyePositionsAt
+ * (or one that fails the clock gate, or `DXR_LEIA_SR_PREDICT_AT=0`, the
+ * Windows switch) leaves the slot NULL, and the runtime keeps using
+ * get_predicted_eye_positions exactly as before. Logged once per process.
+ * The stub answers false.
+ */
+bool
+leiasr_lnx_eyes_at_supported(struct leiasr_lnx *lnx);
+
+/*!
+ * The viewer's eyes for the instant @p target_mono_ns (CLOCK_MONOTONIC ns; the
+ * frame's display time the runtime names), from srWeaverPredictEyePositionsAt,
+ * in the units and frame of @ref leiasr_lnx_get_predicted_eyes. Any thread
+ * (the runtime asks from xrLocateViews). False = use the ordinary pair; an SR
+ * runtime that answers SR_ERROR_FUNCTION_UNSUPPORTED or
+ * SR_ERROR_FEATURE_NOT_SUPPORTED is not asked again (logged once).
+ */
+bool
+leiasr_lnx_get_eyes_at(struct leiasr_lnx *lnx, int64_t target_mono_ns, struct leiasr_lnx_eye_pair_mm *out_pair);
 
 /*!
  * Declare the transfer function of the atlas the *next* weave will sample

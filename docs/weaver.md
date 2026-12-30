@@ -487,6 +487,36 @@ displayxr-cli dp unset leia-sr TARGET_TIME      REM back to auto
   the first read and on change, or once `the weaver adds 0 us stamp-to-light (<reason>)` /
   `the weaver reports no panel timing`.
 
+#### Linux
+
+The Linux SR weaver (`src/drv_leia_linux`, Vulkan) follows the same rules and reads the same
+`TARGET_TIME` setting and `DXR_LEIA_SR_TARGET_TIME` variable. The differences:
+
+- **The scan-out instant** is the arrival time of the runtime's `set_predicted_scanout` (stamped
+  with `CLOCK_MONOTONIC`) plus that horizon, which on Linux is measured from presentation feedback
+  on the runtime's `os_monotonic_get_ns()`, also `CLOCK_MONOTONIC`. The instant is handed to SR as
+  its distance from now on each clock, read back to back.
+- **The clock gate** compares `srGetTimeUs` with `CLOCK_MONOTONIC` and refuses above 1 ms: the two
+  are documented as one clock, so anything more means a different clock.
+- **No runtime horizon, no target.** A weaver is only probed once the runtime has sent a horizon;
+  until then, and whenever the target is not used (`off`, an SR runtime without the calls, a
+  refused clock gate), nothing is pushed and the SR weaver keeps its own default horizon, which is
+  what Linux did before. There is no `setLatency` path on Linux. Once engaged, a stale horizon
+  becomes one panel period ahead (the period from `set_frame_timing`).
+- **An SR runtime that offers the target-time calls on Linux** is needed; an older one answers
+  `SR_ERROR_FUNCTION_UNSUPPORTED` and nothing changes. `auto` also needs the plug-in to be built
+  against an SR SDK whose headers declare `srWeaverGetPanelTiming`; without it only `on` tries the
+  target.
+- **The app's eyes.** When the SR runtime answers `srWeaverPredictEyePositionsAt`, the display
+  processor fills the runtime's `get_eye_positions_at` slot and apps get eyes predicted for their
+  frame's display time (the `displayTime` the runtime names). Otherwise the slot stays empty and
+  the runtime uses the weaver's own predicted eyes, as before. `DXR_LEIA_SR_PREDICT_AT=0` turns it
+  off, as on Windows.
+- **Log lines.** `leia_sr_sdk: weave target time: ABSOLUTE TARGET ...|not used ... - <reason>` once
+  per weaver, `... clock gate OK|NOT CLOCK_MONOTONIC`, `weave target time LIVE` after the first
+  accepted target, the stamp-to-light lines as on Windows, and
+  `leia_sr_sdk: eyes-at: srWeaverPredictEyePositionsAt in use|not used (<reason>)`.
+
 ---
 
 ## Late Latching

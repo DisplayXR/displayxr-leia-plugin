@@ -224,28 +224,48 @@ int main(void)
                        "srWeaverSetComposeInputsVulkan) - the runtime keeps blending its 2D over-layer post-weave")
     endif()
 
-    # --- Absolute weave target time (SR 1584 API; Linux slots pending) -----
-    # srWeaverSetTargetTime + srGetTimeUs, through the loader trampolines, so
-    # the same compile-AND-link probe as the snap. OPTIONAL: without them the
-    # runtime's horizon is pushed as a duration (srWeaverSetLatency). With
-    # them it is still only used when DXR_LEIA_SR_TARGET_TIME opts in AND the
-    # installed SR runtime fills the two dispatch slots -- the Linux runtime
-    # leaves them NULL until LeiaSR enables them, and the trampoline then
-    # answers SR_ERROR_FUNCTION_UNSUPPORTED, which keeps the duration path.
+    # --- Absolute weave target time + eyes at a display time -----------------
+    # srWeaverSetTargetTime + srGetTimeUs, srWeaverGetPanelTiming and
+    # srWeaverPredictEyePositionsAt, through the loader trampolines, so the
+    # same compile-AND-link probe as the snap. All OPTIONAL: whatever this SDK
+    # lacks compiles out and the weaver keeps its own default horizon / the
+    # app keeps the weaver's own predicted eyes, as before. Compiled in, they
+    # are still only used when the INSTALLED SR runtime fills the dispatch
+    # slots: an SR runtime without them answers SR_ERROR_FUNCTION_UNSUPPORTED
+    # (see leia_sr_linux_sdk.c). srWeaverGetPanelTiming is what makes the
+    # default TARGET_TIME=auto engage (Windows rule); without it in the SDK,
+    # only TARGET_TIME=on tries the target.
     set(CMAKE_REQUIRED_INCLUDES "${_srsdk_snap_inc}")
     set(CMAKE_REQUIRED_LIBRARIES srSDK::loader)
     check_symbol_exists(srWeaverSetTargetTime "sr/sr.h;sr/sr_weaver.h" DXR_LEIA_LNX_HAVE_SR_SET_TARGET_TIME)
     check_symbol_exists(srGetTimeUs "sr/sr.h;sr/sr_instance.h" DXR_LEIA_LNX_HAVE_SR_GET_TIME_US)
+    check_symbol_exists(srWeaverGetPanelTiming "sr/sr.h;sr/sr_weaver.h" DXR_LEIA_LNX_HAVE_SR_GET_PANEL_TIMING)
+    check_symbol_exists(srWeaverPredictEyePositionsAt "sr/sr.h;sr/sr_weaver.h"
+                        DXR_LEIA_LNX_HAVE_SR_PREDICT_EYES_AT)
     unset(CMAKE_REQUIRED_INCLUDES)
     unset(CMAKE_REQUIRED_LIBRARIES)
     if(DXR_LEIA_LNX_HAVE_SR_SET_TARGET_TIME AND DXR_LEIA_LNX_HAVE_SR_GET_TIME_US)
         target_compile_definitions(leia_weaver_backend INTERFACE DXR_LEIA_LNX_HAVE_SR_TARGET_TIME=1)
+        set(_tt_extras "")
+        if(DXR_LEIA_LNX_HAVE_SR_GET_PANEL_TIMING)
+            target_compile_definitions(leia_weaver_backend INTERFACE DXR_LEIA_LNX_HAVE_SR_PANEL_TIMING=1)
+            string(APPEND _tt_extras " +panel timing (TARGET_TIME=auto can engage)")
+        else()
+            string(APPEND _tt_extras " -no srWeaverGetPanelTiming (TARGET_TIME=auto stays off; on tries)")
+        endif()
+        if(DXR_LEIA_LNX_HAVE_SR_PREDICT_EYES_AT)
+            target_compile_definitions(leia_weaver_backend INTERFACE DXR_LEIA_LNX_HAVE_SR_PREDICT_AT=1)
+            string(APPEND _tt_extras " +eyes at a display time")
+        else()
+            string(APPEND _tt_extras " -no srWeaverPredictEyePositionsAt")
+        endif()
         message(STATUS "DisplayXR-LeiaSR: SR absolute weave target time COMPILED IN (srWeaverSetTargetTime + "
-                       "srGetTimeUs) - opt-in DXR_LEIA_SR_TARGET_TIME, engaged only when the SR runtime fills it")
+                       "srGetTimeUs)${_tt_extras} - used only when the installed SR runtime fills the slots")
+        unset(_tt_extras)
     else()
         message(STATUS "DisplayXR-LeiaSR: SR absolute weave target time COMPILED OUT - the SDK at "
-                       "${_srsdk_snap_inc} predates srWeaverSetTargetTime/srGetTimeUs; horizon goes through "
-                       "srWeaverSetLatency")
+                       "${_srsdk_snap_inc} predates srWeaverSetTargetTime/srGetTimeUs; the weaver keeps its "
+                       "own horizon")
     endif()
 
     # DEV-ONLY convenience: bake the SDK lib dir as DT_RUNPATH so the static
@@ -296,8 +316,11 @@ add_library(DisplayXR-LeiaSR SHARED
     leia_mutter_capture_linux.c
     leia_mutter_capture_linux.h
     leia_sr_linux.h
+    leia_weave_target_linux.h
     # Shared, platform-portable device implementation from the Windows arm.
     ../drv_leia/leia_device.c
+    # TARGET_TIME setting rules, shared with the Windows arm (plain C).
+    ../drv_leia/leia_sr_target_time_setting.c
     # Generated SPIR-V headers for the compose-under-bg pass (runtime#757).
     ${LEIA_LINUX_SHADER_HEADERS}
 )
@@ -391,11 +414,13 @@ target_compile_definitions(test_sr_unload_linux
 add_dependencies(test_sr_unload_linux test_sr_unload_module)
 add_test(NAME test_sr_unload_linux COMMAND test_sr_unload_linux)
 
-# --- Host unit test: weave horizon pick + target-time arithmetic --------
-# Pure logic from leia_weave_horizon_linux.h; no SDK, no Vulkan.
-add_executable(test_weave_horizon_linux tests/test_weave_horizon_linux.c)
-target_include_directories(test_weave_horizon_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME test_weave_horizon_linux COMMAND test_weave_horizon_linux)
+# --- Host unit test: weave target, clock conversion, TARGET_TIME decision --
+# Pure logic from leia_weave_target_linux.h (+ the shared TARGET_TIME rules);
+# no SDK, no Vulkan.
+add_executable(test_weave_target_linux tests/test_weave_target_linux.c ../drv_leia/leia_sr_target_time_setting.c)
+target_include_directories(test_weave_target_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia)
+add_test(NAME test_weave_target_linux COMMAND test_weave_target_linux)
 
 # --- Host unit test: lost-capture re-create schedule (#364) --------------
 # Pure logic from leia_bg_capture_recovery_linux.h; no D-Bus, no PipeWire.
