@@ -649,90 +649,333 @@ test_table_capacity(void)
 }
 
 /*
- * The DP's mask vote (struct leia_zone_wish): what leia_lnx_dp_publish_local_
- * zone_mask / _clear_local_zone_mask do, replayed against the #705 table.
+ * The DP's mask vote (struct leia_zone_wish + struct leia_zone_reads): what
+ * leia_lnx_dp_publish_local_zone_mask / the collection in process_atlas /
+ * _clear_local_zone_mask / _request_display_mode do, replayed against the #705
+ * table (runtime #3172: an all-zero mask = no 3D area, a clear = back to the
+ * display mode).
  */
 static void
-dp_publish(struct fake_ctx *c, struct leia_lens_owner *o, struct leia_zone_wish *z, const void *id, uint64_t seq)
+dp_apply(struct fake_ctx *c, struct leia_lens_owner *o, const void *id, enum leia_zone_cast k)
 {
-	if (leia_zone_wish_on_publish(z, seq)) {
-		mask(c, o, id, true);
-		leia_zone_wish_record(z, true, seq, true);
+	switch (k) {
+	case LEIA_ZONE_CAST_2D: mask(c, o, id, false); break;
+	case LEIA_ZONE_CAST_3D: mask(c, o, id, true); break;
+	case LEIA_ZONE_CAST_WITHDRAW: gone(c, o, id); break; // leiasr_lnx_withdraw_vote
+	default: break;
+	}
+}
+
+/* A collected read of the newest generation: @p nonzero = a non-zero cell. */
+static void
+dp_result(struct fake_ctx *c, struct leia_lens_owner *o, struct leia_zone_wish *z, const void *id, bool nonzero)
+{
+	const enum leia_zone_cast k = leia_zone_wish_on_result(z, nonzero);
+	dp_apply(c, o, id, k);
+	if (k != LEIA_ZONE_CAST_NONE) {
+		leia_zone_wish_record_mask(z, nonzero, true);
+	}
+}
+
+/* process_atlas (or a later publish) finds slot @p slot's fence signalled. */
+static void
+dp_collect(struct fake_ctx *c,
+           struct leia_lens_owner *o,
+           struct leia_zone_wish *z,
+           struct leia_zone_reads *r,
+           const void *id,
+           int slot,
+           bool nonzero)
+{
+	if (leia_zone_reads_on_done(r, slot)) {
+		dp_result(c, o, z, id, nonzero);
+	}
+}
+
+/* A publish whose read is started; returns the slot (or -1). */
+static int
+dp_publish_start(struct leia_zone_reads *r, uint64_t seq)
+{
+	(void)leia_zone_reads_on_publish(r, seq); // mark older reads stale
+	const int s = leia_zone_reads_on_publish(r, seq);
+	if (s >= 0) {
+		leia_zone_reads_started(r, s, true);
+	}
+	return s;
+}
+
+/* A publish whose read finishes before the next call. */
+static void
+dp_publish(struct fake_ctx *c,
+           struct leia_lens_owner *o,
+           struct leia_zone_wish *z,
+           struct leia_zone_reads *r,
+           const void *id,
+           uint64_t seq,
+           bool nonzero)
+{
+	const int s = dp_publish_start(r, seq);
+	if (s >= 0) {
+		dp_collect(c, o, z, r, id, s, nonzero);
 	}
 }
 
 static void
-dp_clear(struct fake_ctx *c, struct leia_lens_owner *o, struct leia_zone_wish *z, const void *id)
+dp_clear(struct fake_ctx *c, struct leia_lens_owner *o, struct leia_zone_wish *z, struct leia_zone_reads *r,
+         const void *id)
 {
-	if (leia_zone_wish_on_clear(z)) {
-		mask(c, o, id, false);
-		leia_zone_wish_record(z, false, 0, true);
-	}
+	leia_zone_reads_on_clear(r);
+	const enum leia_zone_cast k = leia_zone_wish_on_clear(z);
+	dp_apply(c, o, id, k);
+	leia_zone_wish_record_clear(z, true);
 }
 
-/* Rule: publish = 3D, clear = 2D; edges only; a failed cast is retried. */
+static void
+dp_mode(struct fake_ctx *c, struct leia_lens_owner *o, struct leia_zone_wish *z, const void *id, bool want_3d)
+{
+	leia_zone_wish_on_mode_request(z, want_3d);
+	vote(c, o, id, want_3d);
+}
+
+/* Rule: a result votes its content on an edge; a clear goes back to the mode,
+ * or withdraws the vote when no mode was requested; a failed call is retried. */
 static void
 test_zone_wish_gate(void)
 {
 	struct leia_zone_wish z = {0};
-	CHECK(!leia_zone_wish_on_clear(&z)); // never published: nothing to withdraw
-	CHECK(leia_zone_wish_on_publish(&z, 1));
-	leia_zone_wish_record(&z, true, 1, false); // the call failed ...
-	CHECK(leia_zone_wish_on_publish(&z, 1));   // ... so the same publish casts again
-	leia_zone_wish_record(&z, true, 1, true);
-	CHECK(!leia_zone_wish_on_publish(&z, 1)); // same generation (a drag): nothing
-	CHECK(leia_zone_wish_on_publish(&z, 2));  // new content: a new statement
-	leia_zone_wish_record(&z, true, 2, true);
-	CHECK(leia_zone_wish_on_clear(&z));
-	leia_zone_wish_record(&z, false, 0, false); // failed clear: retried
-	CHECK(leia_zone_wish_on_clear(&z));
-	leia_zone_wish_record(&z, false, 0, true);
-	CHECK(!leia_zone_wish_on_clear(&z)); // already 2D
-	CHECK(leia_zone_wish_on_publish(&z, 2)); // 3D again, even at the old generation
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_NONE); // the mask never voted
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_3D);
+	leia_zone_wish_record_mask(&z, true, false); // the call failed ...
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_3D); // ... so it casts again
+	leia_zone_wish_record_mask(&z, true, true);
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_NONE); // same verdict: nothing
+	CHECK(leia_zone_wish_on_result(&z, false) == LEIA_ZONE_CAST_2D);  // all-zero mask: 2D
+	leia_zone_wish_record_mask(&z, false, true);
+	CHECK(leia_zone_wish_on_result(&z, false) == LEIA_ZONE_CAST_NONE);
+
+	// A clear with no mode ever requested: the vote is withdrawn, not 2D.
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_WITHDRAW);
+	leia_zone_wish_record_clear(&z, false); // failed: retried at the next clear
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_WITHDRAW);
+	leia_zone_wish_record_clear(&z, true);
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_NONE);
+
+	// A mode request replaces the mask's vote; the next result casts again
+	// even with the old verdict (the newer statement).
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_3D);
+	leia_zone_wish_record_mask(&z, true, true);
+	leia_zone_wish_on_mode_request(&z, true);
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_NONE); // the table holds the mode already
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_3D);
+	leia_zone_wish_record_mask(&z, true, true);
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_NONE); // mode 3D = mask 3D
+	leia_zone_wish_record_clear(&z, true);
+
+	// In a 3D mode, an empty mask then a clear: back to 3D.
+	CHECK(leia_zone_wish_on_result(&z, false) == LEIA_ZONE_CAST_2D);
+	leia_zone_wish_record_mask(&z, false, true);
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_3D);
+	leia_zone_wish_record_clear(&z, true);
+
+	// In a 2D mode, a 3D mask then a clear: back to 2D.
+	leia_zone_wish_on_mode_request(&z, false);
+	CHECK(leia_zone_wish_on_result(&z, true) == LEIA_ZONE_CAST_3D);
+	leia_zone_wish_record_mask(&z, true, true);
+	CHECK(leia_zone_wish_on_clear(&z) == LEIA_ZONE_CAST_2D);
+}
+
+/* Rule: one read per generation; newer wins; a read that could not start is
+ * retried at the next publish; a clear drops the reads in flight. */
+static void
+test_zone_reads_slots(void)
+{
+	struct leia_zone_reads r = {0};
+
+	// Same generation: one read only.
+	int a = dp_publish_start(&r, 1);
+	CHECK(a >= 0);
+	CHECK(dp_publish_start(&r, 1) == -1); // a drag republish: no new read
+	CHECK(leia_zone_reads_any_busy(&r));
+	CHECK(leia_zone_reads_on_done(&r, a)); // current: cast it
+	CHECK(!leia_zone_reads_any_busy(&r));
+	CHECK(dp_publish_start(&r, 1) == -1); // already read
+	CHECK(!leia_zone_reads_on_done(&r, a)); // not busy any more: nothing
+
+	// Newer wins over a pending read, whichever finishes first.
+	a = dp_publish_start(&r, 5);
+	int b = dp_publish_start(&r, 6);
+	CHECK(a >= 0 && b >= 0 && a != b);
+	CHECK(!leia_zone_reads_on_done(&r, a)); // generation 5: stale
+	CHECK(leia_zone_reads_on_done(&r, b));  // generation 6: cast
+	a = dp_publish_start(&r, 7);
+	b = dp_publish_start(&r, 8);
+	CHECK(leia_zone_reads_on_done(&r, b));  // 8 first: cast
+	CHECK(!leia_zone_reads_on_done(&r, a)); // 7 later: stale, never casts over 8
+
+	// Every slot busy: the generation is owed, read at the next publish of it.
+	a = dp_publish_start(&r, 10);
+	b = dp_publish_start(&r, 11);
+	CHECK(dp_publish_start(&r, 12) == -1);
+	CHECK(!r.started);
+	CHECK(!leia_zone_reads_on_done(&r, a));
+	CHECK(!leia_zone_reads_on_done(&r, b));
+	a = dp_publish_start(&r, 12); // the runtime republishes generation 12
+	CHECK(a >= 0);
+	CHECK(leia_zone_reads_on_done(&r, a));
+
+	// A submit that failed is retried at the next publish of the generation.
+	int s = leia_zone_reads_on_publish(&r, 20);
+	CHECK(s >= 0);
+	leia_zone_reads_started(&r, s, false);
+	CHECK(leia_zone_reads_on_publish(&r, 20) >= 0);
+
+	// A clear drops the read in flight and forgets the generation.
+	a = dp_publish_start(&r, 30);
+	CHECK(a >= 0);
+	leia_zone_reads_on_clear(&r);
+	CHECK(!leia_zone_reads_on_done(&r, a));
+	CHECK(dp_publish_start(&r, 30) >= 0); // the same generation is read again
 }
 
 /* The window-object path of the multi-window engine: no request_display_mode,
- * only mask publish / clear. The lens must follow the mask through the table. */
+ * only mask publish / clear. The lens must follow the mask CONTENT. */
 static void
 test_zone_wish_drives_the_table(void)
 {
 	struct leia_lens_owner o = {0};
 	struct fake_ctx c;
-	struct leia_zone_wish za = {0}, zb = {0};
+	struct leia_zone_wish za = {0}, zb = {0}, zc = {0};
+	struct leia_zone_reads ra = {0}, rb = {0}, rc = {0};
 	new_context(&c, &o);
 	vote(&c, &o, DP_B, false); // another instance asked 2D: lens off, ours
 	CHECK(c.disables == 1 && !c.pref_on);
 
 	// A's mask has a 3D area: lens on, though B still votes 2D.
-	dp_publish(&c, &o, &za, DP_A, 7);
+	dp_publish(&c, &o, &za, &ra, DP_A, 7, true);
 	CHECK(c.pref_on && c.enables == 1);
 	const int e = c.enables;
-	dp_publish(&c, &o, &za, DP_A, 7); // republish, same content: no call
+	dp_publish(&c, &o, &za, &ra, DP_A, 7, true); // republish, same content: no read, no call
 	CHECK(c.enables == e);
 
-	// A's mask goes away (runtime clears when no 3D area is left): lens off.
-	dp_clear(&c, &o, &za, DP_A);
+	// The DS1 bug: every window declares no 3D area, the runtime publishes an
+	// ALL-ZERO mask (a new generation). Lens off -- it used to stay 3D.
+	dp_publish(&c, &o, &za, &ra, DP_A, 8, false);
 	CHECK(!c.pref_on && leia_lens_owner_combined(&o) == LEIA_LENS_VOTE_2D);
 
-	// B never published: its clear withdraws nothing and sends nothing.
+	// A 3D area again; then the carrier moves to C: C publishes BEFORE A is
+	// cleared, and A's clear withdraws its vote (A never asked a mode).
+	dp_publish(&c, &o, &za, &ra, DP_A, 9, true);
+	CHECK(c.pref_on);
+	dp_publish(&c, &o, &zc, &rc, DP_C, 9, true);
+	dp_clear(&c, &o, &za, &ra, DP_A);
+	CHECK(c.pref_on && leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_NONE);
+	// C's screen loses its last 3D area: B's 2D and C's 2D: off.
+	dp_publish(&c, &o, &zc, &rc, DP_C, 10, false);
+	CHECK(!c.pref_on);
+
+	// B never published: its clear changes nothing and sends nothing.
 	const int d = c.disables;
-	dp_clear(&c, &o, &zb, DP_B);
-	CHECK(c.disables == d);
+	dp_clear(&c, &o, &zb, &rb, DP_B);
+	CHECK(c.disables == d && leia_lens_owner_vote_of(&o, DP_B) == LEIA_LENS_VOTE_2D);
 
-	// A publishes again, then asks 2D by request (one vote): off. Its next
-	// publish of the SAME content does not override that; new content does.
-	dp_publish(&c, &o, &za, DP_A, 8);
-	CHECK(c.pref_on);
-	vote(&c, &o, DP_A, false);
-	CHECK(!c.pref_on);
-	dp_publish(&c, &o, &za, DP_A, 8);
-	CHECK(!c.pref_on);
-	dp_publish(&c, &o, &za, DP_A, 9);
+	// C asks 2D by request (one vote), then new mask content with a 3D area:
+	// the newer statement wins.
+	dp_mode(&c, &o, &zc, DP_C, false);
+	dp_publish(&c, &o, &zc, &rc, DP_C, 11, true);
 	CHECK(c.pref_on);
 
-	// A closes with its mask up: B's 2D decides.
-	gone(&c, &o, DP_A);
+	// C closes with its mask up: B's 2D decides.
+	gone(&c, &o, DP_C);
 	CHECK(!c.pref_on);
+}
+
+/* A screen that starts with zero areas: the first publish is all-zero, and it
+ * is a 2D vote (it takes the lens, like any 2D). */
+static void
+test_zone_first_publish_empty(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	struct leia_zone_wish z = {0};
+	struct leia_zone_reads r = {0};
+	new_context(&c, &o);
+	fake_weaver_vote(&c, true); // the weaver lit the lens at its first frame
+	dp_publish(&c, &o, &z, &r, DP_A, 1, false);
+	CHECK(c.disables == 1 && !c.pref_on);
+	dp_publish(&c, &o, &z, &r, DP_A, 2, true); // a 3D area appears
+	CHECK(c.enables == 1 && c.pref_on);
+}
+
+/* The in-process app: a 3D mode, a mask that goes empty, then the mask is
+ * destroyed. The clear hands the lens back to the mode: 3D. */
+static void
+test_zone_clear_back_to_mode(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	struct leia_zone_wish z = {0};
+	struct leia_zone_reads r = {0};
+	new_context(&c, &o);
+	dp_mode(&c, &o, &z, DP_A, false); // ownership
+	dp_mode(&c, &o, &z, DP_A, true);  // the app's 3D mode
+	CHECK(c.pref_on);
+	dp_publish(&c, &o, &z, &r, DP_A, 1, false); // empty mask: 2D
+	CHECK(!c.pref_on);
+	dp_clear(&c, &o, &z, &r, DP_A); // mask destroyed: back to the 3D mode
+	CHECK(c.pref_on && leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_3D);
+
+	// And a 3D mask in a 2D mode: back to 2D.
+	dp_mode(&c, &o, &z, DP_A, false);
+	dp_publish(&c, &o, &z, &r, DP_A, 2, true);
+	CHECK(c.pref_on);
+	dp_clear(&c, &o, &z, &r, DP_A);
+	CHECK(!c.pref_on);
+}
+
+/* The last publish is all-zero and no publish follows it: its read, started in
+ * the publish, is collected by process_atlas, and the older read still in
+ * flight never casts over it. */
+static void
+test_zone_empty_last_publish_collected(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	struct leia_zone_wish z = {0};
+	struct leia_zone_reads r = {0};
+	new_context(&c, &o);
+	vote(&c, &o, DP_B, false); // lens ours, off
+	dp_publish(&c, &o, &z, &r, DP_A, 2, true);
+	CHECK(c.pref_on);
+
+	const int s3 = dp_publish_start(&r, 3); // still a 3D area (read in flight)
+	const int s4 = dp_publish_start(&r, 4); // the last 3D area gone: all-zero
+	CHECK(s3 >= 0 && s4 >= 0);
+	CHECK(c.pref_on); // nothing collected yet: the vote stands
+	// No further publish. process_atlas polls:
+	dp_collect(&c, &o, &z, &r, DP_A, s3, true); // stale: dropped
+	CHECK(c.pref_on);
+	dp_collect(&c, &o, &z, &r, DP_A, s4, false); // collected: 2D
+	CHECK(!c.pref_on && leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_2D);
+}
+
+/* A newer generation wins over a read still pending, also when the older read
+ * finishes LAST. */
+static void
+test_zone_newer_seq_wins(void)
+{
+	struct leia_lens_owner o = {0};
+	struct fake_ctx c;
+	struct leia_zone_wish z = {0};
+	struct leia_zone_reads r = {0};
+	new_context(&c, &o);
+	vote(&c, &o, DP_B, false);
+	const int s5 = dp_publish_start(&r, 5); // a 3D area
+	const int s6 = dp_publish_start(&r, 6); // empty
+	dp_collect(&c, &o, &z, &r, DP_A, s6, false);
+	const int e = c.enables;
+	dp_collect(&c, &o, &z, &r, DP_A, s5, true); // finishes last: dropped
+	CHECK(c.enables == e && !c.pref_on);
+	CHECK(leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_2D);
 }
 
 /* Rule: while the DP holds the lens off, every instance gives a flat picture;
@@ -750,15 +993,21 @@ test_holds_2d_follows_the_lens_we_turned_off(void)
 
 	vote(&c, &o, DP_A, false); // the lens goes off: held
 	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
-	vote(&c, &o, DP_B, false); // another 2D: still held
+	struct leia_zone_wish zb = {0};
+	struct leia_zone_reads rb = {0};
+	dp_mode(&c, &o, &zb, DP_B, false); // another 2D: still held
 	CHECK(leia_lens_owner_holds_2d(&o));
 
 	// A window's mask says 3D: lens on, not held, sent (the context is ours).
-	struct leia_zone_wish zb = {0};
-	dp_publish(&c, &o, &zb, DP_B, 1);
+	dp_publish(&c, &o, &zb, &rb, DP_B, 1, true);
 	CHECK(c.pref_on && !leia_lens_owner_holds_2d(&o));
-	// Its mask is cleared: held again.
-	dp_clear(&c, &o, &zb, DP_B);
+	// Its mask goes empty: held again.
+	dp_publish(&c, &o, &zb, &rb, DP_B, 2, false);
+	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
+	// 3D again, then cleared: back to B's 2D mode, held.
+	dp_publish(&c, &o, &zb, &rb, DP_B, 3, true);
+	CHECK(c.pref_on);
+	dp_clear(&c, &o, &zb, &rb, DP_B);
 	CHECK(!c.pref_on && leia_lens_owner_holds_2d(&o));
 
 	// Every voter gone: no call, the lens stays off, so the hold stays.
@@ -798,7 +1047,12 @@ main(void)
 	test_mask_and_request_one_table();
 	test_table_capacity();
 	test_zone_wish_gate();
+	test_zone_reads_slots();
 	test_zone_wish_drives_the_table();
+	test_zone_first_publish_empty();
+	test_zone_clear_back_to_mode();
+	test_zone_empty_last_publish_collected();
+	test_zone_newer_seq_wins();
 	test_holds_2d_follows_the_lens_we_turned_off();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_lens_owner_linux: %d failure(s)\n", g_failures);

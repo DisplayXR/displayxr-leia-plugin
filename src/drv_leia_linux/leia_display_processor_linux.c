@@ -39,7 +39,9 @@
 #include "shaders/fullscreen_tri.vert.h"
 #include "shaders/compose_under_bg.frag.h"
 #include "shaders/alpha_gate.frag.h"
+#include "shaders/zone_mask_any.comp.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -84,8 +86,43 @@ struct leia_dp_linux
 	uint32_t zone_last_mask_w, zone_last_mask_h;
 	uint64_t zone_last_seq;
 	//! The mask's lens vote (leia_lens_owner_linux.h, "the local-zone mask as
-	//! a vote"): publish = 3D, clear = 2D, cast on edges only.
+	//! a vote"): a read mask with a non-zero cell = 3D, an all-zero one = 2D,
+	//! a clear = back to the display mode. Under @ref zr.lock.
 	struct leia_zone_wish zone_wish;
+	//! The asynchronous mask read ("the mask read" below): a compute pass per
+	//! new generation reduces the mask to one word, collected at a later
+	//! publish or process_atlas once its fence signalled. Never waited for in
+	//! publish. Lazily built at the first publish.
+	struct
+	{
+		pthread_mutex_t lock; //!< zone_wish + reads + slots; never held across a wait
+		bool lock_init;
+		bool inited;
+		bool init_failed; //!< could not build it: fall back to "a new generation = 3D"
+		VkDescriptorSetLayout desc_layout;
+		VkPipelineLayout pipeline_layout;
+		VkPipeline pipeline;
+		VkSampler sampler;
+		VkDescriptorPool desc_pool;
+		VkCommandPool cmd_pool;
+		struct
+		{
+			VkDescriptorSet set;
+			VkCommandBuffer cmd;
+			VkFence fence;
+			VkBuffer buf;
+			VkDeviceMemory mem;
+			volatile uint32_t *map; //!< the result word (host-visible, coherent)
+		} slot[LEIA_ZONE_READ_SLOTS];
+		struct leia_zone_reads reads;
+		bool owed_logged;  //!< one WARN when a generation's read could not start
+		bool start_logged; //!< one ERROR when a read could not be submitted
+		//! The last collected result's cast failed (no lens handle yet, ...):
+		//! retried at a later publish or process_atlas, at most once a second.
+		bool cast_owed;
+		bool owed_3d;
+		uint64_t retry_ns;
+	} zr;
 
 	// --- Transparency: pre-weave compose-under-bg (runtime#757) ---------
 	// The srSDK weaver flattens alpha (contract R-W12), so — exactly like the
@@ -240,6 +277,12 @@ leia_dp_linux(struct xrt_display_processor *xdp)
 {
 	return (struct leia_dp_linux *)xdp;
 }
+
+// The asynchronous zone-mask read (XR_DXR_display_zones section below).
+static void
+zone_reads_poll(struct leia_dp_linux *ldp);
+static void
+zone_reads_fini(struct leia_dp_linux *ldp);
 
 
 /*
@@ -1901,6 +1944,13 @@ leia_lnx_dp_process_atlas(struct xrt_display_processor *xdp,
 	// one that is no longer wanted, age the ones waiting on the GPU.
 	dp_capture_reconcile(ldp, /*age_graveyard=*/true);
 
+	// The zone mask's asynchronous read: cast the newest generation's result
+	// once its fence has signalled (never waits). Here, so a generation that
+	// no later publish follows (an all-zero mask is often the last one) is
+	// still collected; before the lens_flat check below, so the vote counts
+	// for this frame.
+	zone_reads_poll(ldp);
+
 	// Multi-screen M4: a SEGMENT DP (created for one screen) writes only its
 	// canvas — a sibling DP may already have woven the rest of the target
 	// this frame. The canvas is clamped to the target (a rect outside it is
@@ -2298,7 +2348,19 @@ static bool
 leia_lnx_dp_request_display_mode(struct xrt_display_processor *xdp, bool enable_3d)
 {
 	struct leia_dp_linux *ldp = leia_dp_linux(xdp);
-	return leiasr_lnx_request_display_mode(ldp->sr, enable_3d); // R-D2
+	// The display mode is the instance's own vote; the zone wish remembers it,
+	// so a later clear_local_zone_mask hands the lens back to it. Under the
+	// zone lock, so a mask result collected meanwhile cannot slip in between.
+	if (ldp->zr.lock_init) {
+		pthread_mutex_lock(&ldp->zr.lock);
+	}
+	leia_zone_wish_on_mode_request(&ldp->zone_wish, enable_3d);
+	ldp->zr.cast_owed = false; // an older mask result than this request
+	const bool ok = leiasr_lnx_request_display_mode(ldp->sr, enable_3d); // R-D2
+	if (ldp->zr.lock_init) {
+		pthread_mutex_unlock(&ldp->zr.lock);
+	}
+	return ok;
 }
 
 static bool
@@ -2628,6 +2690,11 @@ leia_lnx_dp_destroy(struct xrt_display_processor *xdp)
 	}
 	dp_capture_flush_graveyard(ldp);
 	leia_bg_capture_worker_destroy(&ldp->bg_worker);
+	zone_reads_fini(ldp);        // waits for a mask read still in flight
+	if (ldp->zr.lock_init) {
+		pthread_mutex_destroy(&ldp->zr.lock);
+		ldp->zr.lock_init = false;
+	}
 	compose_release(ldp);        // transparency resources (runtime#757)
 	ag_release(ldp);             // post-weave alpha-gate (runtime#757)
 	flat_enc_release(ldp);       // 2D LINEAR-encode intermediate (#278)
@@ -2680,6 +2747,383 @@ leia_lnx_dp_get_local_zone_caps(struct xrt_display_processor *xdp, struct xrt_dp
 	return true;
 }
 
+/*
+ *
+ * The mask read (runtime #3172, ADR-067 R8).
+ *
+ * A publish with a new generation declares what the screen's mask holds now:
+ * any non-zero cell = some area is 3D, ALL-ZERO = no 3D area on this screen.
+ * The mask arrives as a view only (R8_UNORM, SHADER_READ_ONLY_OPTIMAL), so its
+ * content is read on the GPU: a compute pass (shaders/zone_mask_any.comp)
+ * reduces every cell to one host-visible word, recorded and submitted DURING
+ * the publish (the view is the runtime's only for that call) and never waited
+ * for there. The result is collected at a later call once the slot's fence has
+ * signalled: the next publish of any generation, and every process_atlas (so
+ * the last generation is collected even when no publish follows it; an empty
+ * mask is often the last one). struct leia_zone_reads keeps the slots: a newer
+ * generation makes every read in flight stale, and a stale result is dropped.
+ *
+ * Ordering on the runtime's queue (the one the weaver uses too, so every
+ * submit holds its lock, vk_bundle_queue::mutex, like #706's SR calls): the
+ * pass starts after every earlier write (global barrier), and ends with a
+ * barrier whose second scope is ALL_COMMANDS of every later submission, so
+ * the runtime's next upload into the mask image waits for this read. Only the
+ * lock around the submit is taken; no fence is waited for outside destroy.
+ *
+ */
+
+//! Free the mask read's objects. Waits for a read still in flight (destroy
+//! and init-failure paths only, never publish).
+static void
+zone_reads_fini(struct leia_dp_linux *ldp)
+{
+	struct vk_bundle *vk = ldp->vk;
+	if (vk == NULL) {
+		return;
+	}
+	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+		if (ldp->zr.slot[i].fence == VK_NULL_HANDLE || !ldp->zr.reads.busy[i]) {
+			continue;
+		}
+		VkResult r = vk->vkWaitForFences(vk->device, 1, &ldp->zr.slot[i].fence, VK_TRUE, 1000000000ull);
+		if (r != VK_SUCCESS) {
+			pthread_mutex_lock(&vk->main_queue->mutex.mutex);
+			(void)vk->vkQueueWaitIdle(vk->main_queue->queue);
+			pthread_mutex_unlock(&vk->main_queue->mutex.mutex);
+		}
+		(void)leia_zone_reads_on_done(&ldp->zr.reads, i);
+	}
+	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+		if (ldp->zr.slot[i].map != NULL) {
+			vk->vkUnmapMemory(vk->device, ldp->zr.slot[i].mem);
+		}
+		if (ldp->zr.slot[i].buf != VK_NULL_HANDLE) {
+			vk->vkDestroyBuffer(vk->device, ldp->zr.slot[i].buf, NULL);
+		}
+		if (ldp->zr.slot[i].mem != VK_NULL_HANDLE) {
+			vk->vkFreeMemory(vk->device, ldp->zr.slot[i].mem, NULL);
+		}
+		if (ldp->zr.slot[i].fence != VK_NULL_HANDLE) {
+			vk->vkDestroyFence(vk->device, ldp->zr.slot[i].fence, NULL);
+		}
+	}
+	if (ldp->zr.cmd_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyCommandPool(vk->device, ldp->zr.cmd_pool, NULL); // frees the command buffers
+	}
+	if (ldp->zr.desc_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyDescriptorPool(vk->device, ldp->zr.desc_pool, NULL); // frees the sets
+	}
+	if (ldp->zr.pipeline != VK_NULL_HANDLE) {
+		vk->vkDestroyPipeline(vk->device, ldp->zr.pipeline, NULL);
+	}
+	if (ldp->zr.pipeline_layout != VK_NULL_HANDLE) {
+		vk->vkDestroyPipelineLayout(vk->device, ldp->zr.pipeline_layout, NULL);
+	}
+	if (ldp->zr.desc_layout != VK_NULL_HANDLE) {
+		vk->vkDestroyDescriptorSetLayout(vk->device, ldp->zr.desc_layout, NULL);
+	}
+	if (ldp->zr.sampler != VK_NULL_HANDLE) {
+		vk->vkDestroySampler(vk->device, ldp->zr.sampler, NULL);
+	}
+	memset(ldp->zr.slot, 0, sizeof(ldp->zr.slot));
+	ldp->zr.cmd_pool = VK_NULL_HANDLE;
+	ldp->zr.desc_pool = VK_NULL_HANDLE;
+	ldp->zr.pipeline = VK_NULL_HANDLE;
+	ldp->zr.pipeline_layout = VK_NULL_HANDLE;
+	ldp->zr.desc_layout = VK_NULL_HANDLE;
+	ldp->zr.sampler = VK_NULL_HANDLE;
+	ldp->zr.inited = false;
+}
+
+//! Build the compute pass, its descriptor sets, command buffers, fences and
+//! result words (first publish only). zr.lock held.
+static bool
+zone_reads_init(struct leia_dp_linux *ldp)
+{
+	struct vk_bundle *vk = ldp->vk;
+	VkResult res;
+
+	{
+		VkDescriptorSetLayoutBinding bs[2] = {
+		    {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+		     .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		    {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+		     .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		};
+		VkDescriptorSetLayoutCreateInfo ci = {
+		    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bs};
+		res = vk->vkCreateDescriptorSetLayout(vk->device, &ci, NULL, &ldp->zr.desc_layout);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: descriptor set layout failed: %d", res);
+			return false;
+		}
+	}
+	{
+		VkPipelineLayoutCreateInfo pli = {
+		    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		    .setLayoutCount = 1,
+		    .pSetLayouts = &ldp->zr.desc_layout,
+		};
+		res = vk->vkCreatePipelineLayout(vk->device, &pli, NULL, &ldp->zr.pipeline_layout);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: pipeline layout failed: %d", res);
+			return false;
+		}
+	}
+	{
+		VkShaderModule cs = VK_NULL_HANDLE;
+		VkShaderModuleCreateInfo csi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		                                .codeSize = sizeof(shaders_zone_mask_any_comp),
+		                                .pCode = shaders_zone_mask_any_comp};
+		res = vk->vkCreateShaderModule(vk->device, &csi, NULL, &cs);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: shader module failed: %d", res);
+			return false;
+		}
+		VkComputePipelineCreateInfo pi = {
+		    .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		    .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+		              .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+		              .module = cs,
+		              .pName = "main"},
+		    .layout = ldp->zr.pipeline_layout,
+		};
+		res = vk->vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &pi, NULL, &ldp->zr.pipeline);
+		vk->vkDestroyShaderModule(vk->device, cs, NULL);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: compute pipeline failed: %d", res);
+			return false;
+		}
+	}
+	res = vk_create_sampler(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &ldp->zr.sampler);
+	if (res != VK_SUCCESS) {
+		U_LOG_E("leia_lnx_dp: zone mask read: sampler failed: %d", res);
+		return false;
+	}
+	{
+		VkDescriptorPoolSize sizes[2] = {
+		    {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = LEIA_ZONE_READ_SLOTS},
+		    {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = LEIA_ZONE_READ_SLOTS},
+		};
+		VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		                                  .maxSets = LEIA_ZONE_READ_SLOTS,
+		                                  .poolSizeCount = 2,
+		                                  .pPoolSizes = sizes};
+		res = vk->vkCreateDescriptorPool(vk->device, &dpi, NULL, &ldp->zr.desc_pool);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: descriptor pool failed: %d", res);
+			return false;
+		}
+	}
+	{
+		VkCommandPoolCreateInfo cpi = {
+		    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		    .queueFamilyIndex = vk->main_queue->family_index,
+		};
+		res = vk->vkCreateCommandPool(vk->device, &cpi, NULL, &ldp->zr.cmd_pool);
+		if (res != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: command pool failed: %d", res);
+			return false;
+		}
+	}
+	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+		VkDescriptorSetAllocateInfo ai = {
+		    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		    .descriptorPool = ldp->zr.desc_pool,
+		    .descriptorSetCount = 1,
+		    .pSetLayouts = &ldp->zr.desc_layout,
+		};
+		VkCommandBufferAllocateInfo cbi = {
+		    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		    .commandPool = ldp->zr.cmd_pool,
+		    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		    .commandBufferCount = 1,
+		};
+		VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		const VkDeviceSize bytes = 4 * sizeof(uint32_t);
+		void *map = NULL;
+		if (vk->vkAllocateDescriptorSets(vk->device, &ai, &ldp->zr.slot[i].set) != VK_SUCCESS ||
+		    vk->vkAllocateCommandBuffers(vk->device, &cbi, &ldp->zr.slot[i].cmd) != VK_SUCCESS ||
+		    vk->vkCreateFence(vk->device, &fi, NULL, &ldp->zr.slot[i].fence) != VK_SUCCESS ||
+		    !vk_buffer_init(vk, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		                    &ldp->zr.slot[i].buf, &ldp->zr.slot[i].mem) ||
+		    vk->vkMapMemory(vk->device, ldp->zr.slot[i].mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
+			U_LOG_E("leia_lnx_dp: zone mask read: slot %d objects failed", i);
+			return false;
+		}
+		ldp->zr.slot[i].map = (volatile uint32_t *)map;
+		// The result word never changes: bind it once.
+		VkDescriptorBufferInfo bi = {.buffer = ldp->zr.slot[i].buf, .offset = 0, .range = VK_WHOLE_SIZE};
+		VkWriteDescriptorSet w = {
+		    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		    .dstSet = ldp->zr.slot[i].set,
+		    .dstBinding = 1,
+		    .descriptorCount = 1,
+		    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		    .pBufferInfo = &bi,
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 1, &w, 0, NULL);
+	}
+	ldp->zr.inited = true;
+	U_LOG_W("leia_lnx_dp: zone mask read initialized (asynchronous, %d slots)", LEIA_ZONE_READ_SLOTS);
+	return true;
+}
+
+/*!
+ * Record and submit the read of @p view into slot @p i. No wait: the result is
+ * collected by zone_reads_collect_locked once the slot's fence signals.
+ * zr.lock held; takes only the queue's lock around the submit.
+ */
+static bool
+zone_read_start(struct leia_dp_linux *ldp, int i, VkImageView view, uint32_t w, uint32_t h)
+{
+	struct vk_bundle *vk = ldp->vk;
+	VkCommandBuffer cmd = ldp->zr.slot[i].cmd;
+
+	VkDescriptorImageInfo ii = {
+	    .sampler = ldp->zr.sampler,
+	    .imageView = view,
+	    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	};
+	VkWriteDescriptorSet wr = {
+	    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	    .dstSet = ldp->zr.slot[i].set,
+	    .dstBinding = 0,
+	    .descriptorCount = 1,
+	    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	    .pImageInfo = &ii,
+	};
+	vk->vkUpdateDescriptorSets(vk->device, 1, &wr, 0, NULL);
+	// A host write before the submit is visible to it (coherent memory; the
+	// submit is the host-to-device dependency).
+	*ldp->zr.slot[i].map = 0u;
+
+	VkCommandBufferBeginInfo begin = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	if (vk->vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vk->vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+		return false;
+	}
+	// After every earlier write (the runtime's upload of this mask).
+	VkMemoryBarrier in = {
+	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+	    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+	    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	};
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+	                         &in, 0, NULL, 0, NULL);
+	vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ldp->zr.pipeline);
+	vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ldp->zr.pipeline_layout, 0, 1,
+	                            &ldp->zr.slot[i].set, 0, NULL);
+	vk->vkCmdDispatch(cmd, (w + 15) / 16, (h + 15) / 16, 1);
+	// The result to the host, and every later command on this queue (the
+	// runtime's next upload into the mask image) after this read.
+	VkMemoryBarrier out = {
+	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+	    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+	    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+	};
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &out, 0, NULL, 0,
+	                         NULL);
+	if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+		return false;
+	}
+	VkSubmitInfo si = {
+	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	    .commandBufferCount = 1,
+	    .pCommandBuffers = &cmd,
+	};
+	// The runtime's queue lock (vk_queue_lock), as for the SR calls (#706).
+	pthread_mutex_lock(&vk->main_queue->mutex.mutex);
+	VkResult res = vk->vkQueueSubmit(vk->main_queue->queue, 1, &si, ldp->zr.slot[i].fence);
+	pthread_mutex_unlock(&vk->main_queue->mutex.mutex);
+	if (res != VK_SUCCESS && !ldp->zr.start_logged) {
+		U_LOG_E("leia_lnx_dp: zone mask read: submit failed: %d (retried at the next publish)", res);
+		ldp->zr.start_logged = true;
+	}
+	return res == VK_SUCCESS;
+}
+
+/*!
+ * Cast a collected result (@p want_3d: the mask had a non-zero cell) as this
+ * instance's vote, on an edge only (leia_zone_wish_on_result). A failed cast is
+ * retried at a later publish or process_atlas, at most once a second.
+ * zr.lock held.
+ */
+static void
+zone_cast_result_locked(struct leia_dp_linux *ldp, bool want_3d)
+{
+	ldp->zr.cast_owed = false;
+	if (ldp->sr == NULL) {
+		return;
+	}
+	const enum leia_zone_cast c = leia_zone_wish_on_result(&ldp->zone_wish, want_3d);
+	if (c == LEIA_ZONE_CAST_NONE) {
+		return;
+	}
+	const bool ok = leiasr_lnx_set_zone_mask_wish(ldp->sr, want_3d);
+	leia_zone_wish_record_mask(&ldp->zone_wish, want_3d, ok);
+	if (ok) {
+		// An edge of this instance's mask vote, not a per-frame line.
+		U_LOG_W("leia_lnx_dp: zone mask %s -> lens vote %s",
+		        want_3d ? "has a 3D area" : "is empty (no 3D area on this screen)", want_3d ? "3D" : "2D");
+	} else {
+		ldp->zr.cast_owed = true;
+		ldp->zr.owed_3d = want_3d;
+		ldp->zr.retry_ns = dp_mono_ns() + 1000000000ull;
+	}
+}
+
+//! Collect every finished read (no wait), cast the newest generation's result,
+//! and retry an owed cast. zr.lock held.
+static void
+zone_reads_collect_locked(struct leia_dp_linux *ldp)
+{
+	struct vk_bundle *vk = ldp->vk;
+	if (ldp->zr.inited) {
+		for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
+			if (!ldp->zr.reads.busy[i]) {
+				continue;
+			}
+			const VkResult st = vk->vkGetFenceStatus(vk->device, ldp->zr.slot[i].fence);
+			if (st == VK_NOT_READY) {
+				continue;
+			}
+			const bool nonzero = st == VK_SUCCESS && *ldp->zr.slot[i].map != 0u;
+			(void)vk->vkResetFences(vk->device, 1, &ldp->zr.slot[i].fence);
+			if (!leia_zone_reads_on_done(&ldp->zr.reads, i)) {
+				continue; // a newer generation was published, or a clear came: dropped
+			}
+			if (st != VK_SUCCESS) {
+				U_LOG_E("leia_lnx_dp: zone mask read lost (%d); the next generation is read again", st);
+				continue;
+			}
+			zone_cast_result_locked(ldp, nonzero);
+		}
+	}
+	if (ldp->zr.cast_owed && dp_mono_ns() >= ldp->zr.retry_ns) {
+		zone_cast_result_locked(ldp, ldp->zr.owed_3d);
+	}
+}
+
+//! process_atlas's collection: never blocks the frame (trylock; a publish or a
+//! clear holding the lock collects itself).
+static void
+zone_reads_poll(struct leia_dp_linux *ldp)
+{
+	if (!ldp->zr.lock_init || pthread_mutex_trylock(&ldp->zr.lock) != 0) {
+		return;
+	}
+	if (leia_zone_reads_any_busy(&ldp->zr.reads) || ldp->zr.cast_owed) {
+		zone_reads_collect_locked(ldp);
+	}
+	pthread_mutex_unlock(&ldp->zr.lock);
+}
+
 static bool
 leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
                                     VkImageView mask_view,
@@ -2692,17 +3136,17 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
                                     uint64_t seq)
 {
 	struct leia_dp_linux *ldp = leia_dp_linux(xdp);
-	if (mask_view == VK_NULL_HANDLE || mask_width == 0 || mask_height == 0) {
+	if (mask_view == VK_NULL_HANDLE || mask_width == 0 || mask_height == 0 || !ldp->zr.lock_init) {
 		return false;
 	}
 	// The zone content itself is already composited into the atlas the weaver
 	// samples; what the mask decides here is the panel's lens. The Odyssey /
 	// DS1 are single-zone panels, so the wish collapses to one global on/off,
 	// cast as this instance's vote in the per-DP lens table (#705) -- the SAME
-	// vote request_display_mode writes, so 2D withdraws both. The image is not
-	// read back: the runtime publishes only while some area is 3D and clears
-	// when none is left (leia_lens_owner_linux.h, "the local-zone mask as a
-	// vote"), so a publish IS "the mask has a non-zero pixel".
+	// vote request_display_mode writes. A new generation is a declaration:
+	// any non-zero cell = 3D, ALL-ZERO = "no 3D area on this screen" (2D)
+	// (runtime #3172). Its content is read asynchronously ("the mask read").
+	pthread_mutex_lock(&ldp->zr.lock);
 	bool geo_changed = !ldp->zone_active || screen_x != ldp->zone_last_x || screen_y != ldp->zone_last_y ||
 	                   screen_w != ldp->zone_last_w || screen_h != ldp->zone_last_h ||
 	                   mask_width != ldp->zone_last_mask_w || mask_height != ldp->zone_last_mask_h;
@@ -2719,16 +3163,44 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	ldp->zone_last_mask_h = mask_height;
 	ldp->zone_last_seq = seq;
 
-	if (ldp->sr != NULL && leia_zone_wish_on_publish(&ldp->zone_wish, seq)) {
-		const bool ok = leiasr_lnx_set_zone_mask_wish(ldp->sr, true);
-		if (ok && (!ldp->zone_wish.cast || !ldp->zone_wish.want_3d)) {
-			// An edge of this instance's mask vote, not a per-frame line. A
-			// failed cast is logged once by the backend and retried at the
-			// next publish.
-			U_LOG_W("leia_lnx_dp: zone mask has a 3D area -> lens vote 3D");
+	if (!ldp->zr.inited && !ldp->zr.init_failed && ldp->vk != NULL) {
+		if (!zone_reads_init(ldp)) {
+			zone_reads_fini(ldp);
+			ldp->zr.init_failed = true;
+			U_LOG_E("leia_lnx_dp: zone mask read unavailable -- every new mask generation counts as a 3D "
+			        "area (an all-zero mask cannot turn the lens off)");
 		}
-		leia_zone_wish_record(&ldp->zone_wish, true, seq, ok);
 	}
+
+	if (ldp->zr.init_failed || ldp->vk == NULL) {
+		// Fallback without a read: a new generation votes 3D (the behaviour
+		// before runtime #3172).
+		const bool fresh = !ldp->zr.reads.have_seq || ldp->zr.reads.seq != seq;
+		ldp->zr.reads.have_seq = true;
+		ldp->zr.reads.seq = seq;
+		if (fresh || ldp->zr.cast_owed) {
+			zone_cast_result_locked(ldp, true);
+		}
+		pthread_mutex_unlock(&ldp->zr.lock);
+		return true;
+	}
+
+	// Newer wins: mark the reads of older generations stale BEFORE collecting,
+	// so an older result never casts after a newer generation arrived.
+	(void)leia_zone_reads_on_publish(&ldp->zr.reads, seq);
+	zone_reads_collect_locked(ldp);
+	const int slot = leia_zone_reads_on_publish(&ldp->zr.reads, seq);
+	if (slot >= 0) {
+		const bool ok = zone_read_start(ldp, slot, mask_view, mask_width, mask_height);
+		leia_zone_reads_started(&ldp->zr.reads, slot, ok);
+	} else if (!ldp->zr.reads.started && !ldp->zr.owed_logged) {
+		// Every slot still reads an older generation: this one is read at the
+		// next publish (the runtime republishes the same generation then).
+		U_LOG_W("leia_lnx_dp: zone mask generation %llu: every read slot busy, read at the next publish",
+		        (unsigned long long)seq);
+		ldp->zr.owed_logged = true;
+	}
+	pthread_mutex_unlock(&ldp->zr.lock);
 	return true;
 }
 
@@ -2736,20 +3208,37 @@ static bool
 leia_lnx_dp_clear_local_zone_mask(struct xrt_display_processor *xdp)
 {
 	struct leia_dp_linux *ldp = leia_dp_linux(xdp);
+	if (!ldp->zr.lock_init) {
+		return false;
+	}
+	pthread_mutex_lock(&ldp->zr.lock);
 	if (ldp->zone_active) {
 		U_LOG_W("leia_lnx_dp: zone cleared");
 	}
 	ldp->zone_active = false;
-	// A clear is the runtime's "no 3D area" (it never publishes an all-zero
-	// mask): withdraw this instance's 3D mask vote, if it cast one.
-	if (ldp->sr != NULL && leia_zone_wish_on_clear(&ldp->zone_wish)) {
-		const bool ok = leiasr_lnx_set_zone_mask_wish(ldp->sr, false);
-		U_LOG_W("leia_lnx_dp: zone mask cleared -> lens vote 2D (%s)",
+	// A clear is NOT an empty mask (runtime #3172): this instance no longer
+	// speaks for the screen, so the lens goes back to its display mode -- the
+	// vote request_display_mode cast last, or no vote at all if it never asked
+	// (Windows parity: leia_dp_d3d11_clear_local_zone_mask). A read still in
+	// flight is dropped with it.
+	leia_zone_reads_on_clear(&ldp->zr.reads);
+	ldp->zr.cast_owed = false;
+	const enum leia_zone_cast c = leia_zone_wish_on_clear(&ldp->zone_wish);
+	bool ok = true;
+	if (ldp->sr != NULL && c != LEIA_ZONE_CAST_NONE) {
+		ok = c == LEIA_ZONE_CAST_WITHDRAW ? leiasr_lnx_withdraw_vote(ldp->sr)
+		                                  : leiasr_lnx_set_zone_mask_wish(ldp->sr, c == LEIA_ZONE_CAST_3D);
+		U_LOG_W("leia_lnx_dp: zone mask cleared -> lens back to the display mode: %s (%s)",
+		        c == LEIA_ZONE_CAST_WITHDRAW ? "no mode requested, vote withdrawn"
+		        : c == LEIA_ZONE_CAST_3D     ? "vote 3D"
+		                                     : "vote 2D",
 		        ok ? "cast" : "not cast, retried at the next clear");
-		leia_zone_wish_record(&ldp->zone_wish, false, 0, ok);
 	}
+	leia_zone_wish_record_clear(&ldp->zone_wish, ok);
+	pthread_mutex_unlock(&ldp->zr.lock);
 	return true;
 }
+
 
 
 /*
@@ -2848,6 +3337,7 @@ leia_lnx_dp_create(void *vk_bundle,
 	// TODO(Track B): get_window_metrics (window-scoped Kooima, needs the
 	// X11 window position).
 	ldp->vk = vk;
+	ldp->zr.lock_init = pthread_mutex_init(&ldp->zr.lock, NULL) == 0;
 	ldp->view_count = 2;
 
 	// Multi-screen M4: the SR display this DP's screen is, for the weaver's

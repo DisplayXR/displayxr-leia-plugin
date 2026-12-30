@@ -2906,6 +2906,33 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
+leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx)
+{
+	if (lnx == NULL) {
+		return false;
+	}
+	/* Same as leiasr_lnx_destroy's vote step, but the instance lives on: its
+	 * slot is freed and a later vote takes one again. */
+	bool ok = true;
+	pthread_mutex_lock(&g_ctx_lock);
+	{
+		const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, lnx);
+		if (va != LEIA_LENS_ACTION_NONE) {
+			ok = g_ctx.lens != NULL &&
+			     sr_ctx_send_lens_locked(va, "a display processor's zone mask was cleared — the remaining votes decide");
+			if (ok) {
+				U_LOG_W("leia_sr_sdk: lens %s — DP %p withdrew its vote (zone mask cleared, no display mode "
+				        "of its own), the remaining display processors' votes decide",
+				        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
+			}
+		}
+		sdk_lens_flat_refresh_locked();
+	}
+	pthread_mutex_unlock(&g_ctx_lock);
+	return ok;
+}
+
+bool
 leiasr_lnx_get_hardware_3d_state(struct leiasr_lnx *lnx, bool *out_is_3d)
 {
 	(void)lnx;

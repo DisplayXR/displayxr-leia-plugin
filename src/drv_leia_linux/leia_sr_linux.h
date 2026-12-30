@@ -571,15 +571,28 @@ leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d);
 
 /*!
  * This instance's local-zone mask as a lens wish (ADR-027; ADR-067: one mask
- * writer per screen): @p mask_has_3d = the mask has any 3D pixel; false for an
- * empty or cleared mask. Writes the SAME vote as leiasr_lnx_request_display_mode
- * (every DP instance has one vote; the lens is ON while any live one votes 3D),
- * so turning 3D off withdraws both. Called by the Linux DP's
- * publish_local_zone_mask (true) and clear_local_zone_mask (false), edge-gated
- * per instance (struct leia_zone_wish in leia_lens_owner_linux.h).
+ * writer per screen): @p mask_has_3d = the mask has any non-zero cell; false for
+ * an all-zero mask ("no 3D area on this screen"). Writes the SAME vote as
+ * leiasr_lnx_request_display_mode (every DP instance has one vote; the lens is
+ * ON while any live one votes 3D), so turning 3D off withdraws both. Called by
+ * the Linux DP when the asynchronous read of a newly published mask generation
+ * is collected, and by its clear_local_zone_mask to restore the display mode's
+ * vote; edge-gated per instance (struct leia_zone_wish in
+ * leia_lens_owner_linux.h).
  */
 bool
 leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d);
+
+/*!
+ * Drop this instance's lens vote without destroying it: the lens follows the
+ * remaining votes (leia_lens_owner_on_voter_gone; with no vote left, no call is
+ * made). Called by the Linux DP's clear_local_zone_mask when the mask had cast
+ * the instance's vote and the instance never requested a display mode, i.e.
+ * "back to the display mode" with no mode of its own. A later request or mask
+ * casts a vote again. Stub: no state to change, returns true.
+ */
+bool
+leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx);
 
 /*!
  * Does the display processor hold the lens off now (leia_lens_owner_holds_2d:

@@ -431,6 +431,13 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
+leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx)
+{
+	/* One state per instance, nothing to fall back to: keep it. */
+	return lnx != NULL;
+}
+
+bool
 leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx)
 {
 	/* No lens: the stub's passthrough is never held flat. */

@@ -1,0 +1,33 @@
+// Copyright 2026, Leia Inc / DisplayXR
+// SPDX-License-Identifier: Apache-2.0
+//
+// Does the published local-zone mask (R8_UNORM, runtime-owned, SHADER_READ_ONLY)
+// have ANY non-zero cell? The Linux DP's asynchronous mask read
+// (leia_display_processor_linux.c, "the mask read"): one invocation per cell,
+// any non-zero cell stores 1 into a host-visible word the DP zeroed before the
+// submit and reads after the fence. An all-zero mask leaves it 0, which the
+// runtime means as "no 3D area on this screen" (runtime #3172).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D mask_tex;
+
+layout(std430, set = 0, binding = 1) buffer Result
+{
+	uint any_nonzero;
+} result;
+
+void
+main()
+{
+	ivec2 size = textureSize(mask_tex, 0);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= size.x || p.y >= size.y) {
+		return;
+	}
+	// Every writer stores the same value, so plain stores need no atomic.
+	if (texelFetch(mask_tex, p, 0).r > 0.0) {
+		result.any_nonzero = 1u;
+	}
+}
