@@ -431,10 +431,30 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
-leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx)
+leiasr_lnx_zone_clear(struct leiasr_lnx *lnx, int to)
 {
-	/* One state per instance, nothing to fall back to: keep it. */
-	return lnx != NULL;
+	/* One state per instance: a mode vote is recorded, a withdrawal keeps it. */
+	if (to < 0) {
+		return lnx != NULL;
+	}
+	return leiasr_lnx_request_display_mode(lnx, to > 0);
+}
+
+void
+leiasr_lnx_zone_read_started(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+}
+
+void
+leiasr_lnx_zone_read_done(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+}
+
+void
+leiasr_lnx_zone_tick(void)
+{
 }
 
 bool

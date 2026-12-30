@@ -504,7 +504,7 @@ enum leia_zone_cast
 	LEIA_ZONE_CAST_NONE = 0, //!< no call
 	LEIA_ZONE_CAST_2D,       //!< vote 2D (leiasr_lnx_set_zone_mask_wish(false))
 	LEIA_ZONE_CAST_3D,       //!< vote 3D (leiasr_lnx_set_zone_mask_wish(true))
-	LEIA_ZONE_CAST_WITHDRAW, //!< drop the vote (leiasr_lnx_withdraw_vote)
+	LEIA_ZONE_CAST_WITHDRAW, //!< drop the vote (leiasr_lnx_zone_clear(-1))
 };
 
 struct leia_zone_wish
@@ -663,6 +663,213 @@ leia_zone_reads_on_clear(struct leia_zone_reads *r)
 	}
 	r->have_seq = false;
 	r->started = false;
+}
+
+/*
+ * Make before break across instances: the held clear (runtime #3172 risk 2).
+ *
+ * On a carrier change the runtime publishes the new carrier's mask BEFORE it
+ * clears the old carrier, but the new carrier's vote only exists once its
+ * asynchronous read is collected (one or two frames later). If the old
+ * carrier's clear took its 3D vote away at once, the lens could go off for
+ * those frames and back on. So a clear (or a teardown) that would take a 3D
+ * vote away while ANOTHER instance has a mask read in flight is HELD: the old
+ * vote keeps counting until every other instance's read in flight has been
+ * collected (its result cast first), or until the hold's deadline
+ * (LEIA_LENS_HOLD_NS, ~100 ms) passes, so a stuck read can never pin the lens.
+ * A clear with no other read in flight applies at once. Any newer vote of the
+ * held instance cancels its hold. The single-read rule is unchanged: one
+ * collected result casts.
+ *
+ * Reads in flight are counted per instance (struct leia_lens_readers, its own
+ * lock in the caller, so the frame path never waits behind the context lock);
+ * holds live in the owner (under the context lock). Pure logic, no clock: the
+ * caller passes the time.
+ */
+#define LEIA_LENS_HOLD_NS 100000000ull
+
+struct leia_lens_reader
+{
+	const void *id; //!< NULL = free slot
+	uint32_t n;     //!< mask reads in flight
+};
+
+struct leia_lens_readers
+{
+	struct leia_lens_reader r[LEIA_LENS_MAX_VOTERS];
+};
+
+//! Instance @p id submitted a mask read.
+static inline void
+leia_lens_readers_started(struct leia_lens_readers *rs, const void *id)
+{
+	struct leia_lens_reader *free_slot = NULL;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (rs->r[i].id == id) {
+			rs->r[i].n++;
+			return;
+		}
+		if (rs->r[i].id == NULL && free_slot == NULL) {
+			free_slot = &rs->r[i];
+		}
+	}
+	if (free_slot != NULL) {
+		free_slot->id = id;
+		free_slot->n = 1;
+	}
+}
+
+//! One of instance @p id's mask reads was collected (or dropped, or lost).
+static inline void
+leia_lens_readers_done(struct leia_lens_readers *rs, const void *id)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (rs->r[i].id == id && id != NULL) {
+			if (rs->r[i].n > 0) {
+				rs->r[i].n--;
+			}
+			if (rs->r[i].n == 0) {
+				rs->r[i].id = NULL;
+			}
+			return;
+		}
+	}
+}
+
+//! Instance @p id goes away: forget its count.
+static inline void
+leia_lens_readers_forget(struct leia_lens_readers *rs, const void *id)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (rs->r[i].id == id && id != NULL) {
+			rs->r[i].id = NULL;
+			rs->r[i].n = 0;
+		}
+	}
+}
+
+//! Does any instance other than @p id have a mask read in flight?
+static inline bool
+leia_lens_readers_others(const struct leia_lens_readers *rs, const void *id)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (rs->r[i].id != NULL && rs->r[i].id != id && rs->r[i].n > 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct leia_lens_hold
+{
+	const void *id;          //!< NULL = free slot
+	enum leia_lens_vote to;  //!< the vote to apply; NONE = withdraw
+	uint64_t deadline_ns;    //!< apply by then whatever the reads do
+};
+
+struct leia_lens_holds
+{
+	struct leia_lens_hold h[LEIA_LENS_MAX_VOTERS];
+};
+
+/*!
+ * Must instance @p id's change to @p to (NONE = withdraw) be held? Only a
+ * change that takes a 3D vote away, and only while another instance has a mask
+ * read in flight.
+ */
+static inline bool
+leia_lens_hold_needed(const struct leia_lens_owner *o,
+                      const struct leia_lens_readers *rs,
+                      const void *id,
+                      enum leia_lens_vote to)
+{
+	return leia_lens_owner_vote_of(o, id) == LEIA_LENS_VOTE_3D && to != LEIA_LENS_VOTE_3D &&
+	       leia_lens_readers_others(rs, id);
+}
+
+//! Cancel instance @p id's hold (a newer vote, or it went away). True if one was held.
+static inline bool
+leia_lens_hold_cancel(struct leia_lens_holds *hs, const void *id)
+{
+	bool had = false;
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (hs->h[i].id == id && id != NULL) {
+			hs->h[i].id = NULL;
+			had = true;
+		}
+	}
+	return had;
+}
+
+//! Hold instance @p id's change to @p to until @p deadline_ns (replaces an older
+//! hold of it). False when the table is full: the caller applies it at once.
+static inline bool
+leia_lens_hold_add(struct leia_lens_holds *hs, const void *id, enum leia_lens_vote to, uint64_t deadline_ns)
+{
+	(void)leia_lens_hold_cancel(hs, id);
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (hs->h[i].id == NULL) {
+			hs->h[i].id = id;
+			hs->h[i].to = to;
+			hs->h[i].deadline_ns = deadline_ns;
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Any hold pending?
+static inline bool
+leia_lens_hold_any(const struct leia_lens_holds *hs)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (hs->h[i].id != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
+ * Take one hold that is due at @p now_ns: no other instance has a read in
+ * flight any more, or its deadline passed. Returns false when none is due.
+ * The caller applies it (vote @p out_to, or withdraw for NONE) and calls again.
+ */
+static inline bool
+leia_lens_hold_take_due(struct leia_lens_holds *hs,
+                        const struct leia_lens_readers *rs,
+                        uint64_t now_ns,
+                        const void **out_id,
+                        enum leia_lens_vote *out_to)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		struct leia_lens_hold *h = &hs->h[i];
+		if (h->id == NULL) {
+			continue;
+		}
+		if (now_ns >= h->deadline_ns || !leia_lens_readers_others(rs, h->id)) {
+			*out_id = h->id;
+			*out_to = h->to;
+			h->id = NULL;
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Move instance @p from's vote to identity @p to (an instance torn down while
+//! its 3D vote is held keeps counting under a stand-in identity until the hold
+//! is applied). False if @p from has no vote.
+static inline bool
+leia_lens_owner_rekey(struct leia_lens_owner *o, const void *from, const void *to)
+{
+	for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS; i++) {
+		if (o->voters[i].id == from && from != NULL) {
+			o->voters[i].id = to;
+			return true;
+		}
+	}
+	return false;
 }
 
 //! Any read in flight (the caller polls its fence)?

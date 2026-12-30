@@ -213,6 +213,15 @@ above are applied to that combined vote, not to the last request.
   signalled: the next publish, or the next `process_atlas` (so the last generation is collected
   even when no publish follows it). A newer generation makes an older read still in flight
   stale; its result is dropped. A publish of the same generation starts no read.
+- **Make before break.** On a carrier change the runtime publishes the new carrier's mask before
+  it clears the old carrier, but the new carrier's vote exists only once its read is collected.
+  So a clear (or a teardown) that would take a 3D vote away while another display processor has
+  a mask read in flight is held: the old vote keeps counting until that read is collected (its
+  result is cast first), or for 100 ms at most, so a stuck read cannot pin the lens. A clear with
+  no other read in flight applies at once. One collected result still casts.
+- The read is submitted inside `publish_local_zone_mask`, on the runtime's main queue under its
+  lock. It runs after the call returns, which relies on the runtime waiting for that queue before
+  it frees or replaces a mask image (displayxr-runtime #3191).
 - A display processor that has **never voted counts as nothing**: creating a window does not
   switch the lens on or off. (An EXTERNAL-routed weaver's creation still turns the lens on, as
   before: it stands in for the vote such a weaver never casts.)

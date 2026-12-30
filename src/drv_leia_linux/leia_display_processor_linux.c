@@ -2792,6 +2792,9 @@ zone_reads_fini(struct leia_dp_linux *ldp)
 			pthread_mutex_unlock(&vk->main_queue->mutex.mutex);
 		}
 		(void)leia_zone_reads_on_done(&ldp->zr.reads, i);
+		if (ldp->sr != NULL) {
+			leiasr_lnx_zone_read_done(ldp->sr);
+		}
 	}
 	for (int i = 0; i < LEIA_ZONE_READ_SLOTS; i++) {
 		if (ldp->zr.slot[i].map != NULL) {
@@ -3037,7 +3040,13 @@ zone_read_start(struct leia_dp_linux *ldp, int i, VkImageView view, uint32_t w, 
 	    .commandBufferCount = 1,
 	    .pCommandBuffers = &cmd,
 	};
-	// The runtime's queue lock (vk_queue_lock), as for the SR calls (#706).
+	// Submitted HERE, inside publish_local_zone_mask, never recorded for later:
+	// the view is the runtime's only for this call. The read runs after we
+	// return, which relies on the runtime waiting for this same queue before it
+	// frees or replaces a mask image (displayxr-runtime #3191: the engine waits
+	// for the bundle's main queue under the shared queue lock). That wait
+	// covers only vk->main_queue, so this must stay on vk->main_queue, under
+	// its lock (vk_queue_lock), as the SR calls are (#706).
 	pthread_mutex_lock(&vk->main_queue->mutex.mutex);
 	VkResult res = vk->vkQueueSubmit(vk->main_queue->queue, 1, &si, ldp->zr.slot[i].fence);
 	pthread_mutex_unlock(&vk->main_queue->mutex.mutex);
@@ -3096,13 +3105,17 @@ zone_reads_collect_locked(struct leia_dp_linux *ldp)
 			const bool nonzero = st == VK_SUCCESS && *ldp->zr.slot[i].map != 0u;
 			(void)vk->vkResetFences(vk->device, 1, &ldp->zr.slot[i].fence);
 			if (!leia_zone_reads_on_done(&ldp->zr.reads, i)) {
-				continue; // a newer generation was published, or a clear came: dropped
-			}
-			if (st != VK_SUCCESS) {
+				// a newer generation was published, or a clear came: dropped
+			} else if (st != VK_SUCCESS) {
 				U_LOG_E("leia_lnx_dp: zone mask read lost (%d); the next generation is read again", st);
-				continue;
+			} else {
+				zone_cast_result_locked(ldp, nonzero);
 			}
-			zone_cast_result_locked(ldp, nonzero);
+			// After the cast: a clear of another instance held for this read
+			// (make before break) is applied now, never before our vote.
+			if (ldp->sr != NULL) {
+				leiasr_lnx_zone_read_done(ldp->sr);
+			}
 		}
 	}
 	if (ldp->zr.cast_owed && dp_mono_ns() >= ldp->zr.retry_ns) {
@@ -3115,6 +3128,11 @@ zone_reads_collect_locked(struct leia_dp_linux *ldp)
 static void
 zone_reads_poll(struct leia_dp_linux *ldp)
 {
+	// A clear held for another instance's read expires here too (~100 ms),
+	// so a stuck read never pins the lens. Atomic check unless one is held.
+	if (ldp->sr != NULL) {
+		leiasr_lnx_zone_tick();
+	}
 	if (!ldp->zr.lock_init || pthread_mutex_trylock(&ldp->zr.lock) != 0) {
 		return;
 	}
@@ -3193,6 +3211,12 @@ leia_lnx_dp_publish_local_zone_mask(struct xrt_display_processor *xdp,
 	if (slot >= 0) {
 		const bool ok = zone_read_start(ldp, slot, mask_view, mask_width, mask_height);
 		leia_zone_reads_started(&ldp->zr.reads, slot, ok);
+		if (ok && ldp->sr != NULL) {
+			// Counted BEFORE publish returns: the runtime clears the former
+			// carrier only after this publish, so that clear sees this read
+			// in flight and is held until it is collected.
+			leiasr_lnx_zone_read_started(ldp->sr);
+		}
 	} else if (!ldp->zr.reads.started && !ldp->zr.owed_logged) {
 		// Every slot still reads an older generation: this one is read at the
 		// next publish (the runtime republishes the same generation then).
@@ -3226,8 +3250,7 @@ leia_lnx_dp_clear_local_zone_mask(struct xrt_display_processor *xdp)
 	const enum leia_zone_cast c = leia_zone_wish_on_clear(&ldp->zone_wish);
 	bool ok = true;
 	if (ldp->sr != NULL && c != LEIA_ZONE_CAST_NONE) {
-		ok = c == LEIA_ZONE_CAST_WITHDRAW ? leiasr_lnx_withdraw_vote(ldp->sr)
-		                                  : leiasr_lnx_set_zone_mask_wish(ldp->sr, c == LEIA_ZONE_CAST_3D);
+		ok = leiasr_lnx_zone_clear(ldp->sr, c == LEIA_ZONE_CAST_WITHDRAW ? -1 : (c == LEIA_ZONE_CAST_3D ? 1 : 0));
 		U_LOG_W("leia_lnx_dp: zone mask cleared -> lens back to the display mode: %s (%s)",
 		        c == LEIA_ZONE_CAST_WITHDRAW ? "no mode requested, vote withdrawn"
 		        : c == LEIA_ZONE_CAST_3D     ? "vote 3D"

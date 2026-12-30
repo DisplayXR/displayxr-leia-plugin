@@ -100,6 +100,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +223,24 @@ static struct sr_ctx g_ctx = {
  * The rules are in leia_lens_owner_linux.h.
  */
 static struct leia_lens_owner g_lens_owner;
+/* Held clears (leia_lens_owner_linux.h, "make before break across
+ * instances"): under g_ctx_lock. g_lens_holds_pending mirrors "any hold" so the
+ * frame path checks it without the lock. */
+static struct leia_lens_holds g_lens_holds;
+static atomic_bool g_lens_holds_pending;
+/* Mask reads in flight per instance: their own lock (taken alone, or inside
+ * g_ctx_lock, never the other way), so the frame path never waits behind the
+ * context lock to count a read. */
+static struct leia_lens_readers g_lens_readers;
+static pthread_mutex_t g_lens_readers_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Stand-in identities for a torn-down instance whose 3D vote is held. */
+static char g_lens_ghosts[LEIA_LENS_MAX_VOTERS];
+static uint64_t
+sdk_mono_ns(void);
+static bool
+sdk_hold_needed_locked(const void *id, enum leia_lens_vote to);
+static void
+sdk_holds_apply_due_locked(void);
 
 /*
  * leia_lens_owner_holds_2d(&g_lens_owner), mirrored for the render path
@@ -2148,14 +2167,46 @@ leiasr_lnx_destroy(struct leiasr_lnx *lnx)
 	 * vote left this makes no call; the EXTERNAL release below still runs. */
 	pthread_mutex_lock(&g_ctx_lock);
 	{
-		const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, lnx);
-		if (va != LEIA_LENS_ACTION_NONE) {
-			if (g_ctx.lens != NULL &&
-			    sr_ctx_send_lens_locked(va, "a display processor closed — the remaining votes decide")) {
-				U_LOG_W("leia_sr_sdk: lens %s — DP %p closed, the remaining display processors' votes decide",
-				        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
+		(void)leia_lens_hold_cancel(&g_lens_holds, lnx);
+		/* Its own reads were waited for by the DP; forget any count left. */
+		pthread_mutex_lock(&g_lens_readers_lock);
+		leia_lens_readers_forget(&g_lens_readers, lnx);
+		pthread_mutex_unlock(&g_lens_readers_lock);
+		/* Torn down while another instance's mask read is in flight (the
+		 * window that carried the mask closed, its successor's read not yet
+		 * collected): its 3D vote keeps counting under a stand-in identity
+		 * until that read is collected or the hold expires (make before
+		 * break). */
+		const void *ghost = NULL;
+		if (sdk_hold_needed_locked(lnx, LEIA_LENS_VOTE_NONE)) {
+			for (uint32_t i = 0; i < LEIA_LENS_MAX_VOTERS && ghost == NULL; i++) {
+				const void *cand = &g_lens_ghosts[i];
+				if (leia_lens_owner_vote_of(&g_lens_owner, cand) == LEIA_LENS_VOTE_NONE) {
+					ghost = cand;
+				}
 			}
 		}
+		if (ghost != NULL && leia_lens_owner_rekey(&g_lens_owner, lnx, ghost) &&
+		    leia_lens_hold_add(&g_lens_holds, ghost, LEIA_LENS_VOTE_NONE, sdk_mono_ns() + LEIA_LENS_HOLD_NS)) {
+			atomic_store(&g_lens_holds_pending, true);
+			U_LOG_W("leia_sr_sdk: DP %p closed while another display processor's mask read is in flight — its "
+			        "3D vote is held until that read is collected",
+			        (void *)lnx);
+		} else {
+			if (ghost != NULL) {
+				(void)leia_lens_owner_rekey(&g_lens_owner, ghost, lnx); // hold table full: apply now
+			}
+			const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, lnx);
+			if (va != LEIA_LENS_ACTION_NONE) {
+				if (g_ctx.lens != NULL &&
+				    sr_ctx_send_lens_locked(va, "a display processor closed — the remaining votes decide")) {
+					U_LOG_W("leia_sr_sdk: lens %s — DP %p closed, the remaining display processors' votes "
+					        "decide",
+					        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
+				}
+			}
+		}
+		sdk_holds_apply_due_locked();
 		sdk_lens_flat_refresh_locked();
 	}
 	pthread_mutex_unlock(&g_ctx_lock);
@@ -2839,10 +2890,74 @@ leiasr_lnx_query_display_info(struct leiasr_lnx_display_info *out_info)
  * rules above apply to that combined vote (leia_lens_owner_linux.h, "the vote
  * table"). A request and a local-zone mask write the same vote.
  */
+static uint64_t
+sdk_mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Is a change of @p id to @p to to be held now? Caller holds g_ctx_lock. */
+static bool
+sdk_hold_needed_locked(const void *id, enum leia_lens_vote to)
+{
+	pthread_mutex_lock(&g_lens_readers_lock);
+	const bool need = leia_lens_hold_needed(&g_lens_owner, &g_lens_readers, id, to);
+	pthread_mutex_unlock(&g_lens_readers_lock);
+	return need;
+}
+
+/* Apply a (formerly held) change of @p id: vote @p to, or withdraw for NONE.
+ * Caller holds g_ctx_lock. */
+static void
+sdk_apply_change_locked(const void *id, enum leia_lens_vote to, const char *why)
+{
+	if (to == LEIA_LENS_VOTE_NONE) {
+		const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, id);
+		if (va != LEIA_LENS_ACTION_NONE && g_ctx.lens != NULL && sr_ctx_send_lens_locked(va, why)) {
+			U_LOG_W("leia_sr_sdk: lens %s — %s, the remaining display processors' votes decide",
+			        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", why);
+		}
+	} else {
+		const bool want_3d = to == LEIA_LENS_VOTE_3D;
+		const enum leia_lens_action va = leia_lens_owner_on_vote(&g_lens_owner, id, want_3d);
+		if (va == LEIA_LENS_ACTION_NONE || (g_ctx.lens != NULL && sr_ctx_send_lens_locked(va, why))) {
+			(void)leia_lens_owner_record_vote(&g_lens_owner, id, want_3d);
+		}
+	}
+	sdk_lens_flat_refresh_locked();
+}
+
+/* Apply every held change that is due. Caller holds g_ctx_lock. */
+static void
+sdk_holds_apply_due_locked(void)
+{
+	const uint64_t now = sdk_mono_ns();
+	for (;;) {
+		const void *id = NULL;
+		enum leia_lens_vote to = LEIA_LENS_VOTE_NONE;
+		pthread_mutex_lock(&g_lens_readers_lock);
+		const bool due = leia_lens_hold_take_due(&g_lens_holds, &g_lens_readers, now, &id, &to);
+		pthread_mutex_unlock(&g_lens_readers_lock);
+		if (!due) {
+			break;
+		}
+		U_LOG_W("leia_sr_sdk: held lens change of DP %p applied now (%s)", id,
+		        to == LEIA_LENS_VOTE_NONE ? "vote withdrawn" : to == LEIA_LENS_VOTE_3D ? "vote 3D" : "vote 2D");
+		sdk_apply_change_locked(id, to, "a held zone-mask clear");
+	}
+	atomic_store(&g_lens_holds_pending, leia_lens_hold_any(&g_lens_holds));
+}
+
 static bool
 sdk_lens_vote(struct leiasr_lnx *lnx, bool want_3d, const char *what)
 {
 	pthread_mutex_lock(&g_ctx_lock);
+	/* A newer vote of this instance supersedes a change of it still held. */
+	if (leia_lens_hold_cancel(&g_lens_holds, lnx)) {
+		atomic_store(&g_lens_holds_pending, leia_lens_hold_any(&g_lens_holds));
+	}
 	if (g_ctx.lens == NULL) {
 		pthread_mutex_unlock(&g_ctx_lock);
 		static bool logged;
@@ -2906,30 +3021,67 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
-leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx)
+leiasr_lnx_zone_clear(struct leiasr_lnx *lnx, int to)
 {
 	if (lnx == NULL) {
 		return false;
 	}
-	/* Same as leiasr_lnx_destroy's vote step, but the instance lives on: its
-	 * slot is freed and a later vote takes one again. */
-	bool ok = true;
+	const enum leia_lens_vote to_v =
+	    to < 0 ? LEIA_LENS_VOTE_NONE : (to > 0 ? LEIA_LENS_VOTE_3D : LEIA_LENS_VOTE_2D);
 	pthread_mutex_lock(&g_ctx_lock);
-	{
-		const enum leia_lens_action va = leia_lens_owner_on_voter_gone(&g_lens_owner, lnx);
-		if (va != LEIA_LENS_ACTION_NONE) {
-			ok = g_ctx.lens != NULL &&
-			     sr_ctx_send_lens_locked(va, "a display processor's zone mask was cleared — the remaining votes decide");
-			if (ok) {
-				U_LOG_W("leia_sr_sdk: lens %s — DP %p withdrew its vote (zone mask cleared, no display mode "
-				        "of its own), the remaining display processors' votes decide",
-				        va == LEIA_LENS_ACTION_ENABLE ? "ON" : "OFF", (void *)lnx);
-			}
-		}
-		sdk_lens_flat_refresh_locked();
+	(void)leia_lens_hold_cancel(&g_lens_holds, lnx);
+	if (sdk_hold_needed_locked(lnx, to_v) &&
+	    leia_lens_hold_add(&g_lens_holds, lnx, to_v, sdk_mono_ns() + LEIA_LENS_HOLD_NS)) {
+		/* Make before break: another instance's mask read is in flight
+		 * (the new carrier), so this 3D vote keeps counting until that read
+		 * is collected, or LEIA_LENS_HOLD_NS at most. */
+		atomic_store(&g_lens_holds_pending, true);
+		U_LOG_W("leia_sr_sdk: zone mask of DP %p cleared while another display processor's mask read is in "
+		        "flight — its 3D vote is held until that read is collected (%llu ms at most)",
+		        (void *)lnx, (unsigned long long)(LEIA_LENS_HOLD_NS / 1000000ull));
+		pthread_mutex_unlock(&g_ctx_lock);
+		return true;
 	}
+	bool ok = true;
+	if (to_v == LEIA_LENS_VOTE_NONE) {
+		sdk_apply_change_locked(lnx, LEIA_LENS_VOTE_NONE,
+		                        "a display processor's zone mask was cleared (no display mode of its own)");
+	}
+	sdk_holds_apply_due_locked();
 	pthread_mutex_unlock(&g_ctx_lock);
+	if (to_v != LEIA_LENS_VOTE_NONE) {
+		ok = sdk_lens_vote(lnx, to_v == LEIA_LENS_VOTE_3D, "zone mask cleared, back to the display mode");
+	}
 	return ok;
+}
+
+void
+leiasr_lnx_zone_read_started(struct leiasr_lnx *lnx)
+{
+	pthread_mutex_lock(&g_lens_readers_lock);
+	leia_lens_readers_started(&g_lens_readers, lnx);
+	pthread_mutex_unlock(&g_lens_readers_lock);
+}
+
+void
+leiasr_lnx_zone_tick(void)
+{
+	/* Frame path: an atomic check, then TRY only (the context lock is held
+	 * for seconds at times); the deadline is met at a later frame then. */
+	if (!atomic_load(&g_lens_holds_pending) || pthread_mutex_trylock(&g_ctx_lock) != 0) {
+		return;
+	}
+	sdk_holds_apply_due_locked();
+	pthread_mutex_unlock(&g_ctx_lock);
+}
+
+void
+leiasr_lnx_zone_read_done(struct leiasr_lnx *lnx)
+{
+	pthread_mutex_lock(&g_lens_readers_lock);
+	leia_lens_readers_done(&g_lens_readers, lnx);
+	pthread_mutex_unlock(&g_lens_readers_lock);
+	leiasr_lnx_zone_tick();
 }
 
 bool

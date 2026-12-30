@@ -661,7 +661,7 @@ dp_apply(struct fake_ctx *c, struct leia_lens_owner *o, const void *id, enum lei
 	switch (k) {
 	case LEIA_ZONE_CAST_2D: mask(c, o, id, false); break;
 	case LEIA_ZONE_CAST_3D: mask(c, o, id, true); break;
-	case LEIA_ZONE_CAST_WITHDRAW: gone(c, o, id); break; // leiasr_lnx_withdraw_vote
+	case LEIA_ZONE_CAST_WITHDRAW: gone(c, o, id); break; // leiasr_lnx_zone_clear(-1), no hold
 	default: break;
 	}
 }
@@ -978,6 +978,180 @@ test_zone_newer_seq_wins(void)
 	CHECK(leia_lens_owner_vote_of(&o, DP_A) == LEIA_LENS_VOTE_2D);
 }
 
+/*
+ * Make before break across instances: what leiasr_lnx_zone_clear /
+ * _zone_read_started / _zone_read_done / _zone_tick / leiasr_lnx_destroy do
+ * with the hold table, replayed with an explicit clock.
+ */
+struct hold_env
+{
+	struct fake_ctx c;
+	struct leia_lens_owner o;
+	struct leia_lens_readers rs;
+	struct leia_lens_holds hs;
+	uint64_t now;
+};
+
+static void
+he_apply_due(struct hold_env *e)
+{
+	const void *id = NULL;
+	enum leia_lens_vote to = LEIA_LENS_VOTE_NONE;
+	while (leia_lens_hold_take_due(&e->hs, &e->rs, e->now, &id, &to)) {
+		if (to == LEIA_LENS_VOTE_NONE) {
+			gone(&e->c, &e->o, id);
+		} else {
+			mask(&e->c, &e->o, id, to == LEIA_LENS_VOTE_3D);
+		}
+	}
+}
+
+/* leiasr_lnx_zone_clear: to = NONE withdraws. Returns true when held. */
+static bool
+he_clear(struct hold_env *e, const void *id, enum leia_lens_vote to)
+{
+	(void)leia_lens_hold_cancel(&e->hs, id);
+	if (leia_lens_hold_needed(&e->o, &e->rs, id, to) &&
+	    leia_lens_hold_add(&e->hs, id, to, e->now + LEIA_LENS_HOLD_NS)) {
+		return true;
+	}
+	if (to == LEIA_LENS_VOTE_NONE) {
+		gone(&e->c, &e->o, id);
+	} else {
+		mask(&e->c, &e->o, id, to == LEIA_LENS_VOTE_3D);
+	}
+	he_apply_due(e);
+	return false;
+}
+
+/* A collected read: cast first, then count it done (DP order). */
+static void
+he_read_done(struct hold_env *e, const void *id, bool cast, bool nonzero)
+{
+	if (cast) {
+		(void)leia_lens_hold_cancel(&e->hs, id); // a newer vote of id
+		mask(&e->c, &e->o, id, nonzero);
+	}
+	leia_lens_readers_done(&e->rs, id);
+	he_apply_due(e);
+}
+
+static void
+he_init(struct hold_env *e)
+{
+	*e = (struct hold_env){0};
+	new_context(&e->c, &e->o);
+	e->now = 1000000000ull;
+}
+
+/* Rule: on a carrier change the lens never goes off between the old carrier's
+ * clear and the new carrier's first collected result. */
+static void
+test_hold_carrier_change_no_flip(void)
+{
+	struct hold_env e;
+	he_init(&e);
+	vote(&e.c, &e.o, DP_B, false); // another window asked 2D: the lens is ours
+	mask(&e.c, &e.o, DP_A, true);  // A carries a mask with a 3D area: on
+	CHECK(e.c.pref_on);
+	const int d0 = e.c.disables;
+
+	// The runtime: C publishes (read submitted), THEN A is cleared.
+	leia_lens_readers_started(&e.rs, DP_C);
+	CHECK(he_clear(&e, DP_A, LEIA_LENS_VOTE_NONE)); // held
+	CHECK(e.c.pref_on && e.c.disables == d0);
+	e.now += 16000000ull; // a frame: still in flight, still held
+	he_apply_due(&e);
+	CHECK(e.c.pref_on && e.c.disables == d0);
+
+	// C's read is collected: its 3D first, then A's withdrawal. No flip.
+	he_read_done(&e, DP_C, true, true);
+	CHECK(e.c.pref_on && e.c.disables == d0);
+	CHECK(leia_lens_owner_vote_of(&e.o, DP_A) == LEIA_LENS_VOTE_NONE);
+	CHECK(!leia_lens_hold_any(&e.hs));
+
+	// Same with the old carrier TORN DOWN (window closed): its vote moves to a
+	// stand-in identity and is held the same way.
+	static char ghost;
+	leia_lens_readers_started(&e.rs, DP_D);
+	CHECK(leia_lens_hold_needed(&e.o, &e.rs, DP_C, LEIA_LENS_VOTE_NONE));
+	CHECK(leia_lens_owner_rekey(&e.o, DP_C, &ghost));
+	CHECK(leia_lens_hold_add(&e.hs, &ghost, LEIA_LENS_VOTE_NONE, e.now + LEIA_LENS_HOLD_NS));
+	CHECK(e.c.pref_on && e.c.disables == d0);
+	he_read_done(&e, DP_D, true, true);
+	CHECK(e.c.pref_on && e.c.disables == d0);
+	CHECK(leia_lens_owner_vote_of(&e.o, &ghost) == LEIA_LENS_VOTE_NONE);
+}
+
+/* Rule: a clear with no other read in flight applies at once; so does one that
+ * takes no 3D vote away, and the clearing instance's own reads do not count. */
+static void
+test_hold_clear_without_reads_applies_at_once(void)
+{
+	struct hold_env e;
+	he_init(&e);
+	vote(&e.c, &e.o, DP_B, false);
+	mask(&e.c, &e.o, DP_A, true);
+	leia_lens_readers_started(&e.rs, DP_A); // A's own read: does not hold A
+	CHECK(!he_clear(&e, DP_A, LEIA_LENS_VOTE_NONE));
+	CHECK(!e.c.pref_on);
+
+	// A 2D vote taken away (another read in flight): nothing to protect.
+	mask(&e.c, &e.o, DP_C, false);
+	leia_lens_readers_started(&e.rs, DP_D);
+	CHECK(!he_clear(&e, DP_C, LEIA_LENS_VOTE_NONE));
+	// A clear back to a 3D mode is never held.
+	mask(&e.c, &e.o, DP_C, false);
+	CHECK(!he_clear(&e, DP_C, LEIA_LENS_VOTE_3D));
+	CHECK(e.c.pref_on);
+}
+
+/* Rule: the single-read rule stands with holds in play: the new carrier's one
+ * empty result (no publish follows it) is collected and votes 2D, and the held
+ * clear is applied after it -- the lens goes off, as the screen asks. */
+static void
+test_hold_empty_last_mask_votes_2d(void)
+{
+	struct hold_env e;
+	he_init(&e);
+	vote(&e.c, &e.o, DP_B, false);
+	mask(&e.c, &e.o, DP_A, true);
+	leia_lens_readers_started(&e.rs, DP_C); // C carries now; its mask is empty
+	CHECK(he_clear(&e, DP_A, LEIA_LENS_VOTE_NONE));
+	CHECK(e.c.pref_on);
+	he_read_done(&e, DP_C, true, false); // one result, all-zero
+	CHECK(!e.c.pref_on && leia_lens_owner_combined(&e.o) == LEIA_LENS_VOTE_2D);
+	CHECK(!leia_lens_hold_any(&e.hs));
+}
+
+/* Rule: the hold is bounded: a read that is never collected cannot pin the
+ * lens past LEIA_LENS_HOLD_NS. A newer vote of the held instance cancels it. */
+static void
+test_hold_expires(void)
+{
+	struct hold_env e;
+	he_init(&e);
+	vote(&e.c, &e.o, DP_B, false);
+	mask(&e.c, &e.o, DP_A, true);
+	leia_lens_readers_started(&e.rs, DP_C); // stuck: never collected
+	CHECK(he_clear(&e, DP_A, LEIA_LENS_VOTE_2D));
+	e.now += LEIA_LENS_HOLD_NS - 1;
+	he_apply_due(&e);
+	CHECK(e.c.pref_on); // not yet
+	e.now += 1;
+	he_apply_due(&e); // the frame-path tick
+	CHECK(!e.c.pref_on && leia_lens_owner_vote_of(&e.o, DP_A) == LEIA_LENS_VOTE_2D);
+	CHECK(!leia_lens_hold_any(&e.hs));
+
+	// Cancelled by a newer vote of the held instance: nothing applied later.
+	mask(&e.c, &e.o, DP_A, true);
+	CHECK(he_clear(&e, DP_A, LEIA_LENS_VOTE_NONE));
+	CHECK(leia_lens_hold_cancel(&e.hs, DP_A)); // e.g. a request_display_mode(3D)
+	e.now += 2 * LEIA_LENS_HOLD_NS;
+	he_apply_due(&e);
+	CHECK(e.c.pref_on && leia_lens_owner_vote_of(&e.o, DP_A) == LEIA_LENS_VOTE_3D);
+}
+
 /* Rule: while the DP holds the lens off, every instance gives a flat picture;
  * the first 3D vote ends it (and the lens comes back on, sent, not left to the
  * weaver). Votes keep counting while it holds. */
@@ -1053,6 +1227,10 @@ main(void)
 	test_zone_clear_back_to_mode();
 	test_zone_empty_last_publish_collected();
 	test_zone_newer_seq_wins();
+	test_hold_carrier_change_no_flip();
+	test_hold_clear_without_reads_applies_at_once();
+	test_hold_empty_last_mask_votes_2d();
+	test_hold_expires();
 	test_holds_2d_follows_the_lens_we_turned_off();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_lens_owner_linux: %d failure(s)\n", g_failures);

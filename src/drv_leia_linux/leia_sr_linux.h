@@ -584,15 +584,30 @@ bool
 leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d);
 
 /*!
- * Drop this instance's lens vote without destroying it: the lens follows the
- * remaining votes (leia_lens_owner_on_voter_gone; with no vote left, no call is
- * made). Called by the Linux DP's clear_local_zone_mask when the mask had cast
- * the instance's vote and the instance never requested a display mode, i.e.
- * "back to the display mode" with no mode of its own. A later request or mask
- * casts a vote again. Stub: no state to change, returns true.
+ * The Linux DP's clear_local_zone_mask: hand this instance's vote back to the
+ * display mode. @p to = 1 vote 3D, 0 vote 2D, -1 withdraw the vote (the
+ * instance never requested a mode; the lens follows the remaining votes). A
+ * change that takes a 3D vote away while ANOTHER instance has a mask read in
+ * flight is held until that read is collected, or LEIA_LENS_HOLD_NS (~100 ms)
+ * at most (leia_lens_owner_linux.h, "make before break across instances").
+ * Stub: votes 2D/3D like a request, ignores a withdrawal.
  */
 bool
-leiasr_lnx_withdraw_vote(struct leiasr_lnx *lnx);
+leiasr_lnx_zone_clear(struct leiasr_lnx *lnx, int to);
+
+//! This instance submitted an asynchronous mask read (counted for the hold above).
+void
+leiasr_lnx_zone_read_started(struct leiasr_lnx *lnx);
+
+//! One of this instance's mask reads was collected, dropped or lost (call
+//! after casting its result): applies a held change that is now due.
+void
+leiasr_lnx_zone_read_done(struct leiasr_lnx *lnx);
+
+//! Frame path: apply held changes past their deadline. Lock-free unless one
+//! is pending; never waits for the context lock.
+void
+leiasr_lnx_zone_tick(void);
 
 /*!
  * Does the display processor hold the lens off now (leia_lens_owner_holds_2d:
