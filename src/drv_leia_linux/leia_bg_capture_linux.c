@@ -212,7 +212,13 @@ struct leia_bg_capture_linux {
 	uint32_t preview_win_w, preview_win_h;
 };
 
-static bool s_pw_inited = false; //!< pw_init() guard (only global mutable state)
+static pthread_once_t s_pw_once = PTHREAD_ONCE_INIT; //!< pw_init() once per process (only global state)
+
+static void
+pipewire_init_once(void)
+{
+	pw_init(NULL, NULL);
+}
 
 // ---------------------------------------------------------------------------
 // Vulkan helpers
@@ -1429,10 +1435,9 @@ build_format_params(struct spa_pod_builder *b, const struct spa_pod **params,
 static bool
 pipewire_start(struct leia_bg_capture_linux *c)
 {
-	if (!s_pw_inited) {
-		pw_init(NULL, NULL);
-		s_pw_inited = true;
-	}
+	// Captures are created from several display processors' threads at once:
+	// a plain flag let two of them run pw_init together.
+	(void)pthread_once(&s_pw_once, pipewire_init_once);
 
 	c->loop = pw_thread_loop_new("dxr-bgcap", NULL);
 	if (c->loop == NULL) {

@@ -26,6 +26,7 @@ spirv_shaders(
         shaders/fullscreen_tri.vert
         shaders/compose_under_bg.frag
         shaders/alpha_gate.frag
+        shaders/zone_mask_any.comp
 )
 
 # xcb + xcb-randr for the transient panel-position query (#91 / runtime#715):
@@ -340,6 +341,8 @@ install(TARGETS DisplayXR-LeiaSR
 # builds and runs in both weaver arms. scripts/build-linux.sh and CI run it.
 add_executable(test_lens_owner_linux tests/test_lens_owner_linux.c)
 target_include_directories(test_lens_owner_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+find_package(Threads REQUIRED) # the zone-mask collector thread test (leia_zone_worker_linux.h)
+target_link_libraries(test_lens_owner_linux PRIVATE Threads::Threads)
 add_test(NAME test_lens_owner_linux COMMAND test_lens_owner_linux)
 
 # --- Host unit test: exit-time SR teardown order -------------------------

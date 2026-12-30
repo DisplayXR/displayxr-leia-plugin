@@ -36,6 +36,7 @@
 #error "drv_leia_linux is Linux-desktop only (XRT_OS_LINUX && !XRT_OS_ANDROID); Android uses drv_leia_android."
 #endif
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -80,6 +81,20 @@ struct leiasr_lnx_create_info
 	VkQueue graphics_queue;         //!< graphics-capable queue (R-W2)
 	uint32_t graphics_queue_family; //!< family index of @ref graphics_queue
 	VkCommandPool command_pool;
+
+	/*!
+	 * The lock that serialises @ref graphics_queue (and the device-wide waits
+	 * on it) with the runtime: the runtime's own `vk_bundle_queue::mutex` of
+	 * the queue it passed (vk_queue_lock / vk_queue_unlock), taken through its
+	 * pthread member. The SR SDK's Vulkan weaver submits to and waits on that
+	 * queue inside srCreateWeaverVulkan, srDestroyWeaver (vkDeviceWaitIdle)
+	 * and, at times, srWeaverWeave (vkQueueWaitIdle), with no lock across
+	 * weavers; and the runtime submits to the same queue from other threads.
+	 * The backend holds this lock around exactly those calls, and never takes
+	 * another lock while holding it (it is a leaf). NULL = a process-wide
+	 * plug-in mutex instead, which only serialises the plug-in's own weavers.
+	 */
+	pthread_mutex_t *queue_lock;
 
 	/*!
 	 * Optional X11 window (R-W3). NULL ⟹ display-scoped weaving (full-panel
@@ -556,14 +571,53 @@ leiasr_lnx_request_display_mode(struct leiasr_lnx *lnx, bool enable_3d);
 
 /*!
  * This instance's local-zone mask as a lens wish (ADR-027; ADR-067: one mask
- * writer per screen): @p mask_has_3d = the mask has any 3D pixel; false for an
- * empty or cleared mask. Writes the SAME vote as leiasr_lnx_request_display_mode
- * (every DP instance has one vote; the lens is ON while any live one votes 3D),
- * so turning 3D off withdraws both. Not called yet: the Linux DP's
- * publish_local_zone_mask does not read the mask's content.
+ * writer per screen): @p mask_has_3d = the mask has any non-zero cell; false for
+ * an all-zero mask ("no 3D area on this screen"). Writes the SAME vote as
+ * leiasr_lnx_request_display_mode (every DP instance has one vote; the lens is
+ * ON while any live one votes 3D), so turning 3D off withdraws both. Called by
+ * the Linux DP when the asynchronous read of a newly published mask generation
+ * is collected, and by its clear_local_zone_mask to restore the display mode's
+ * vote; edge-gated per instance (struct leia_zone_wish in
+ * leia_lens_owner_linux.h).
  */
 bool
 leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d);
+
+/*!
+ * The Linux DP's clear_local_zone_mask: hand this instance's vote back to the
+ * display mode. @p to = 1 vote 3D, 0 vote 2D, -1 withdraw the vote (the
+ * instance never requested a mode; the lens follows the remaining votes). A
+ * change that takes a 3D vote away while ANOTHER instance has a mask read in
+ * flight is held until that read is collected, or LEIA_LENS_HOLD_NS (~100 ms)
+ * at most (leia_lens_owner_linux.h, "make before break across instances").
+ * Stub: votes 2D/3D like a request, ignores a withdrawal.
+ */
+bool
+leiasr_lnx_zone_clear(struct leiasr_lnx *lnx, int to);
+
+//! This instance submitted an asynchronous mask read (counted for the hold above).
+void
+leiasr_lnx_zone_read_started(struct leiasr_lnx *lnx);
+
+//! One of this instance's mask reads was collected, dropped or lost (call
+//! after casting its result): applies a held change that is now due.
+void
+leiasr_lnx_zone_read_done(struct leiasr_lnx *lnx);
+
+//! Frame path: apply held changes past their deadline. Lock-free unless one
+//! is pending; never waits for the context lock.
+void
+leiasr_lnx_zone_tick(void);
+
+/*!
+ * Does the display processor hold the lens off now (leia_lens_owner_holds_2d:
+ * the last lens call was a disable and no live instance votes 3D)? While it
+ * does, the DP gives a clean flat picture -- the first view across its whole
+ * canvas, no weave -- and keeps taking votes and masks, so a 3D vote turns the
+ * lens on and the weave back on at once. Lock-free (per frame). Stub: false.
+ */
+bool
+leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx);
 
 /*!
  * Read the current hardware 2D/3D state (R-D2). Backs the runtime's

@@ -431,6 +431,41 @@ leiasr_lnx_set_zone_mask_wish(struct leiasr_lnx *lnx, bool mask_has_3d)
 }
 
 bool
+leiasr_lnx_zone_clear(struct leiasr_lnx *lnx, int to)
+{
+	/* One state per instance: a mode vote is recorded, a withdrawal keeps it. */
+	if (to < 0) {
+		return lnx != NULL;
+	}
+	return leiasr_lnx_request_display_mode(lnx, to > 0);
+}
+
+void
+leiasr_lnx_zone_read_started(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+}
+
+void
+leiasr_lnx_zone_read_done(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+}
+
+void
+leiasr_lnx_zone_tick(void)
+{
+}
+
+bool
+leiasr_lnx_lens_held_2d(struct leiasr_lnx *lnx)
+{
+	/* No lens: the stub's passthrough is never held flat. */
+	(void)lnx;
+	return false;
+}
+
+bool
 leiasr_lnx_get_hardware_3d_state(struct leiasr_lnx *lnx, bool *out_is_3d)
 {
 	/* TODO(Track B): read the real lens state from the SDK (R-D2). */

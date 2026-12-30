@@ -199,9 +199,30 @@ context, so they share one lens preference. Each display processor therefore has
 above are applied to that combined vote, not to the last request.
 
 - A `request_display_mode` and a local-zone mask write the **same** vote of that display
-  processor (a mask with any 3D pixel = 3D, an empty or cleared mask = 2D), so turning 3D off
-  withdraws both. The Linux DP's `publish_local_zone_mask` does not read the mask content yet;
-  `leiasr_lnx_set_zone_mask_wish` is the hook it will call.
+  processor, so turning 3D off withdraws both. A published mask with any non-zero cell votes
+  3D; an **all-zero** mask votes 2D. The runtime publishes the all-zero mask as "no 3D area on
+  this screen" (runtime #3172, ADR-067 R8), also for a screen that starts with no areas.
+- A **clear** (`clear_local_zone_mask`) is not an empty mask. It means "this display processor no
+  longer speaks for the screen" (the screen's mask moved to another window, or teardown), so the
+  vote goes back to the display mode: what `request_display_mode` asked last, or no vote at all
+  if it never asked. An in-process app that destroys its mask while in a 3D mode stays 3D.
+  Windows does the same (`leia_dp_d3d11_clear_local_zone_mask`).
+- The Linux DP gets the mask as a GPU image only, so it reads it without waiting: each publish
+  of a new content generation submits a small compute pass (`shaders/zone_mask_any.comp`) that
+  reduces the mask to one word. A collector thread per display processor waits on the read's
+  fence and casts the vote within a few milliseconds, also when no later call reaches the display
+  processor (on the window-object route an all-zero mask is published once and then nothing is
+  woven, so no `process_atlas` follows). A newer generation makes an older read still in flight
+  stale; its result is dropped. A publish of the same generation starts no read.
+- **Make before break.** On a carrier change the runtime publishes the new carrier's mask before
+  it clears the old carrier, but the new carrier's vote exists only once its read is collected.
+  So a clear (or a teardown) that would take a 3D vote away while another display processor has
+  a mask read in flight is held: the old vote keeps counting until that read is collected (its
+  result is cast first), or for 100 ms at most, so a stuck read cannot pin the lens. A clear with
+  no other read in flight applies at once. One collected result still casts.
+- The read is submitted inside `publish_local_zone_mask`, on the runtime's main queue under its
+  lock. It runs after the call returns, which relies on the runtime waiting for that queue before
+  it frees or replaces a mask image (displayxr-runtime #3191).
 - A display processor that has **never voted counts as nothing**: creating a window does not
   switch the lens on or off. (An EXTERNAL-routed weaver's creation still turns the lens on, as
   before: it stands in for the vote such a weaver never casts.)
