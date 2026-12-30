@@ -516,6 +516,8 @@ The Linux SR weaver (`src/drv_leia_linux`, Vulkan) follows the same rules and re
   per weaver, `... clock gate OK|NOT CLOCK_MONOTONIC`, `weave target time LIVE` after the first
   accepted target, the stamp-to-light lines as on Windows, and
   `leia_sr_sdk: eyes-at: srWeaverPredictEyePositionsAt in use|not used (<reason>)`.
+  `DXR_LEIA_SR_TARGET_STATS=1` (the Windows knob) adds a 5 s summary: the runtime's horizon before
+  the clamp, the target's distance ahead of `srGetTimeUs`, and the eyes-at asks.
 
 ---
 

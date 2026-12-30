@@ -1193,6 +1193,21 @@ struct leiasr_lnx
 	 * 0 usable or not asked yet, 2 refused by this SR runtime. Any thread. */
 	atomic_int eyes_at_state;
 	atomic_bool eyes_at_logged;
+
+	/* DXR_LEIA_SR_TARGET_STATS=1 (the Windows knob): a 5 s summary of the
+	 * horizons and targets pushed, and of the eyes-at asks. Diagnostic only. */
+	struct
+	{
+		uint32_t n;                //!< weaves with a target in this window
+		uint32_t h_us[1024];       //!< the runtime's horizon before the clamp (0 = a fallback target)
+		uint32_t ahead_us[1024];   //!< target - srGetTimeUs at the push
+		uint64_t win_start_ns;     //!< CLOCK_MONOTONIC start of the window
+		atomic_uint ea_n;          //!< eyes-at asks
+		atomic_uint ea_ok;         //!< answered by SR
+		atomic_llong ea_sum_us;    //!< sum of (asked time - now)
+		atomic_llong ea_min_us;
+		atomic_llong ea_max_us;
+	} tstats;
 };
 
 static void
@@ -1934,6 +1949,8 @@ leiasr_lnx_create(const struct leiasr_lnx_create_info *info, struct leiasr_lnx *
 	}
 	lnx->info = *info;
 	atomic_init(&lnx->loss_mode_wanted, 0u);
+	atomic_init(&lnx->tstats.ea_min_us, INT64_MAX);
+	atomic_init(&lnx->tstats.ea_max_us, INT64_MIN);
 	lnx->loss_mode_lock_init = pthread_mutex_init(&lnx->loss_mode_lock, NULL) == 0;
 
 	if (info->x11_connection != NULL) {
@@ -2552,8 +2569,67 @@ leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx)
 	return engaged;
 }
 
+/*! DXR_LEIA_SR_TARGET_STATS=1: diagnostic summaries. Read once. */
+static bool
+sdk_target_stats_on(void)
+{
+	static atomic_int cached = -1;
+	int v = atomic_load(&cached);
+	if (v < 0) {
+		const char *e = getenv("DXR_LEIA_SR_TARGET_STATS");
+		v = (e != NULL && e[0] == '1') ? 1 : 0;
+		atomic_store(&cached, v);
+	}
+	return v == 1;
+}
+
+static int
+sdk_cmp_u32(const void *a, const void *b)
+{
+	const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+	return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+#ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
+static void
+sdk_target_stats_add(struct leiasr_lnx *lnx, uint64_t mono_now, uint64_t horizon_us, int64_t ahead_us)
+{
+	if (!sdk_target_stats_on()) {
+		return;
+	}
+	if (lnx->tstats.win_start_ns == 0) {
+		lnx->tstats.win_start_ns = mono_now;
+	}
+	if (lnx->tstats.n < 1024) {
+		lnx->tstats.h_us[lnx->tstats.n] = (uint32_t)horizon_us;
+		lnx->tstats.ahead_us[lnx->tstats.n] = (uint32_t)(ahead_us < 0 ? 0 : ahead_us);
+		lnx->tstats.n++;
+	}
+	if (mono_now - lnx->tstats.win_start_ns < 5000000000ull || lnx->tstats.n == 0) {
+		return;
+	}
+	const uint32_t n = lnx->tstats.n;
+	qsort(lnx->tstats.h_us, n, sizeof(uint32_t), sdk_cmp_u32);
+	qsort(lnx->tstats.ahead_us, n, sizeof(uint32_t), sdk_cmp_u32);
+	const unsigned ea_n = atomic_exchange(&lnx->tstats.ea_n, 0);
+	const unsigned ea_ok = atomic_exchange(&lnx->tstats.ea_ok, 0);
+	const long long ea_sum = atomic_exchange(&lnx->tstats.ea_sum_us, 0);
+	const long long ea_min = atomic_exchange(&lnx->tstats.ea_min_us, INT64_MAX);
+	const long long ea_max = atomic_exchange(&lnx->tstats.ea_max_us, INT64_MIN);
+	U_LOG_W("leia_sr_sdk: target stats: %u weaves - runtime horizon (before the clamp; 0 = fallback) ms min %.2f median "
+	        "%.2f max %.2f; target ahead of srGetTimeUs ms min %.2f median %.2f max %.2f; eyes-at %u asks, %u "
+	        "answered, ahead ms min %.2f mean %.2f max %.2f",
+	        n, lnx->tstats.h_us[0] / 1000.0, lnx->tstats.h_us[n / 2] / 1000.0,
+	        lnx->tstats.h_us[n - 1] / 1000.0, lnx->tstats.ahead_us[0] / 1000.0, lnx->tstats.ahead_us[n / 2] / 1000.0,
+	        lnx->tstats.ahead_us[n - 1] / 1000.0, ea_n, ea_ok, ea_n ? ea_min / 1000.0 : 0.0,
+	        ea_n ? (double)ea_sum / ea_n / 1000.0 : 0.0, ea_n ? ea_max / 1000.0 : 0.0);
+	lnx->tstats.n = 0;
+	lnx->tstats.win_start_ns = mono_now;
+}
+#endif
+
 void
-leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us)
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us, uint64_t raw_horizon_us)
 {
 #ifdef DXR_LEIA_LNX_HAVE_SR_TARGET_TIME
 	if (lnx == NULL || lnx->weaver == NULL || lnx->target_state != 1) {
@@ -2582,10 +2658,12 @@ leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uin
 	lnx->target_pending = true;
 	lnx->target_pending_us = target_us;
 	lnx->target_pending_h_us = horizon_us;
+	sdk_target_stats_add(lnx, mono_now, raw_horizon_us, (int64_t)target_us - (int64_t)sr_now);
 #else
 	(void)lnx;
 	(void)target_mono_ns;
 	(void)horizon_us;
+	(void)raw_horizon_us;
 #endif
 }
 
@@ -2776,6 +2854,17 @@ leiasr_lnx_get_eyes_at(struct leiasr_lnx *lnx, int64_t target_mono_ns, struct le
 	if (at_us == 0) {
 		return false;
 	}
+	if (sdk_target_stats_on()) {
+		const long long ahead = ((long long)target_mono_ns - (long long)mono_now) / 1000;
+		atomic_fetch_add(&lnx->tstats.ea_n, 1);
+		atomic_fetch_add(&lnx->tstats.ea_sum_us, ahead);
+		long long cur = atomic_load(&lnx->tstats.ea_min_us);
+		while (ahead < cur && !atomic_compare_exchange_weak(&lnx->tstats.ea_min_us, &cur, ahead)) {
+		}
+		cur = atomic_load(&lnx->tstats.ea_max_us);
+		while (ahead > cur && !atomic_compare_exchange_weak(&lnx->tstats.ea_max_us, &cur, ahead)) {
+		}
+	}
 	SrPoint3f l = {0}, rr = {0};
 	r = srWeaverPredictEyePositionsAt(lnx->weaver, at_us, &l, &rr);
 	if (r == SR_ERROR_FUNCTION_UNSUPPORTED || r == SR_ERROR_FEATURE_NOT_SUPPORTED) {
@@ -2797,6 +2886,9 @@ leiasr_lnx_get_eyes_at(struct leiasr_lnx *lnx, int64_t target_mono_ns, struct le
 	out_pair->right_mm[0] = rr.x;
 	out_pair->right_mm[1] = rr.y;
 	out_pair->right_mm[2] = rr.z;
+	if (sdk_target_stats_on()) {
+		atomic_fetch_add(&lnx->tstats.ea_ok, 1);
+	}
 	return true;
 #else
 	(void)lnx;

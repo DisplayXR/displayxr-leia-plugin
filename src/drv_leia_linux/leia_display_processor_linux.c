@@ -1900,7 +1900,8 @@ dp_push_weave_target(struct leia_dp_linux *ldp)
 		                                          : "no fresh runtime horizon, no period - the last horizon ahead",
 		        (unsigned long long)horizon_us);
 	}
-	leiasr_lnx_set_weave_target(ldp->sr, target_ns, horizon_us);
+	leiasr_lnx_set_weave_target(ldp->sr, target_ns, horizon_us,
+	                            src == LEIA_WEAVE_TARGET_FORWARD ? ldp->timing.forward_us : 0);
 }
 
 static void
@@ -2509,6 +2510,10 @@ static void
 leia_lnx_dp_set_predicted_scanout(struct xrt_display_processor_vk *xdp_vk, uint64_t predicted_weave_to_scanout_ns)
 {
 	struct leia_dp_linux *ldp = (struct leia_dp_linux *)xdp_vk;
+	if (ldp->timing.forward_stamp_ns == 0 && predicted_weave_to_scanout_ns > 0) {
+		U_LOG_W("Leia Linux weave target: first runtime horizon %.2f ms (set_predicted_scanout)",
+		        (double)predicted_weave_to_scanout_ns / 1e6);
+	}
 	leia_weave_timing_set_forward(&ldp->timing, predicted_weave_to_scanout_ns, dp_mono_ns());
 }
 #endif

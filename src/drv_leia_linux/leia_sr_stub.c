@@ -297,11 +297,12 @@ leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx)
 }
 
 void
-leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us)
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us, uint64_t raw_horizon_us)
 {
 	(void)lnx;
 	(void)target_mono_ns;
 	(void)horizon_us;
+	(void)raw_horizon_us;
 }
 
 bool

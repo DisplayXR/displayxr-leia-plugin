@@ -373,7 +373,9 @@ leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx);
 
 /*!
  * The scan-out instant of the weave about to run, CLOCK_MONOTONIC ns, and the
- * horizon it was built from (for the one acceptance log line). Converted to
+ * horizon it was built from (for the one acceptance log line), and the
+ * runtime's horizon before the clamp (0 when the target is a fallback; for
+ * the DXR_LEIA_SR_TARGET_STATS summary only). Converted to
  * the srGetTimeUs clock (leia_lnx_mono_to_sr_us) and handed to
  * srWeaverSetTargetTime. Only on a weaver for which
  * @ref leiasr_lnx_weave_target_engage returned true; render thread, right
@@ -381,7 +383,7 @@ leiasr_lnx_weave_target_engage(struct leiasr_lnx *lnx);
  * (logged once). No-op in the stub.
  */
 void
-leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us);
+leiasr_lnx_set_weave_target(struct leiasr_lnx *lnx, uint64_t target_mono_ns, uint64_t horizon_us, uint64_t raw_horizon_us);
 
 /*!
  * Can this weaver answer @ref leiasr_lnx_get_eyes_at? Asked once, when the DP
