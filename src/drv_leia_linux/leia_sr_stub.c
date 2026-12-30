@@ -290,6 +290,22 @@ leiasr_lnx_set_latency_us(struct leiasr_lnx *lnx, uint64_t latency_us)
 }
 
 void
+leiasr_lnx_set_weave_horizon_us(struct leiasr_lnx *lnx, uint64_t horizon_us, bool latency_push_due)
+{
+	/* No SDK: record the horizon for parity, like set_latency_us. */
+	if (lnx != NULL && latency_push_due) {
+		lnx->latency_us = horizon_us;
+	}
+}
+
+bool
+leiasr_lnx_weave_target_engaged(struct leiasr_lnx *lnx)
+{
+	(void)lnx;
+	return false;
+}
+
+void
 leiasr_lnx_set_atlas_linear(struct leiasr_lnx *lnx, bool atlas_linear)
 {
 	/* TODO(Track B): the sdk backend maps this onto the weave shader's

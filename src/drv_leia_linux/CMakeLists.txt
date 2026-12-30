@@ -224,6 +224,30 @@ int main(void)
                        "srWeaverSetComposeInputsVulkan) - the runtime keeps blending its 2D over-layer post-weave")
     endif()
 
+    # --- Absolute weave target time (SR 1584 API; Linux slots pending) -----
+    # srWeaverSetTargetTime + srGetTimeUs, through the loader trampolines, so
+    # the same compile-AND-link probe as the snap. OPTIONAL: without them the
+    # runtime's horizon is pushed as a duration (srWeaverSetLatency). With
+    # them it is still only used when DXR_LEIA_SR_TARGET_TIME opts in AND the
+    # installed SR runtime fills the two dispatch slots -- the Linux runtime
+    # leaves them NULL until LeiaSR enables them, and the trampoline then
+    # answers SR_ERROR_FUNCTION_UNSUPPORTED, which keeps the duration path.
+    set(CMAKE_REQUIRED_INCLUDES "${_srsdk_snap_inc}")
+    set(CMAKE_REQUIRED_LIBRARIES srSDK::loader)
+    check_symbol_exists(srWeaverSetTargetTime "sr/sr.h;sr/sr_weaver.h" DXR_LEIA_LNX_HAVE_SR_SET_TARGET_TIME)
+    check_symbol_exists(srGetTimeUs "sr/sr.h;sr/sr_instance.h" DXR_LEIA_LNX_HAVE_SR_GET_TIME_US)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(DXR_LEIA_LNX_HAVE_SR_SET_TARGET_TIME AND DXR_LEIA_LNX_HAVE_SR_GET_TIME_US)
+        target_compile_definitions(leia_weaver_backend INTERFACE DXR_LEIA_LNX_HAVE_SR_TARGET_TIME=1)
+        message(STATUS "DisplayXR-LeiaSR: SR absolute weave target time COMPILED IN (srWeaverSetTargetTime + "
+                       "srGetTimeUs) - opt-in DXR_LEIA_SR_TARGET_TIME, engaged only when the SR runtime fills it")
+    else()
+        message(STATUS "DisplayXR-LeiaSR: SR absolute weave target time COMPILED OUT - the SDK at "
+                       "${_srsdk_snap_inc} predates srWeaverSetTargetTime/srGetTimeUs; horizon goes through "
+                       "srWeaverSetLatency")
+    endif()
+
     # DEV-ONLY convenience: bake the SDK lib dir as DT_RUNPATH so the static
     # loader's dlopen("libLeiaSR_runtime.so") resolves with zero environment
     # setup on a spike/bring-up box (glibc honors the CALLING object's
@@ -366,6 +390,12 @@ target_compile_definitions(test_sr_unload_linux
     PRIVATE TEST_SR_UNLOAD_MODULE="$<TARGET_FILE:test_sr_unload_module>")
 add_dependencies(test_sr_unload_linux test_sr_unload_module)
 add_test(NAME test_sr_unload_linux COMMAND test_sr_unload_linux)
+
+# --- Host unit test: weave horizon pick + target-time arithmetic --------
+# Pure logic from leia_weave_horizon_linux.h; no SDK, no Vulkan.
+add_executable(test_weave_horizon_linux tests/test_weave_horizon_linux.c)
+target_include_directories(test_weave_horizon_linux PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_weave_horizon_linux COMMAND test_weave_horizon_linux)
 
 # --- Host unit test: lost-capture re-create schedule (#364) --------------
 # Pure logic from leia_bg_capture_recovery_linux.h; no D-Bus, no PipeWire.
