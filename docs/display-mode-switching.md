@@ -90,9 +90,11 @@ with no swapchain change.
   whatever API an app uses.
 - **What it does.** With one person in front the picture is the same as `Default (primary viewer)`; the weaver's
   multi-viewer path engages with two or more tracked viewers. The app still renders one stereo
-  pair. The `ON` override weaves every tracked viewer, up to four, and does not apply the
-  viewer cap of the LeiaSR system setting; `Default (primary viewer)` (no override) honours the
-  system setting.
+  pair. The mode only turns multi-viewer weaving on. How many viewers are woven, and how they are
+  weighed, comes from the LeiaSR device configuration: from LeiaSR 1.40 on, the `ON` override
+  honours the device's viewer cap (`[MultiViewer] max_woven`, 2 by default). Earlier LeiaSR
+  runtimes and 1.40 pre-releases ignore the cap under the override and weave every tracked
+  viewer, up to four. `Default (primary viewer)` (no override) honours the system setting.
   The override is per weaver, so it does not change the system setting or other apps.
 - **How it reaches the weavers.** For the head device's screen, the runtime names the entry
   through the device's `OUTPUT_MODE` property (`leia_hmd_set_property`, `leia_device.c`), kept
