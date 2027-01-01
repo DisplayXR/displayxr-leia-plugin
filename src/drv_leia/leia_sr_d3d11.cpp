@@ -353,6 +353,9 @@ struct leiasr_d3d11
 	//! before every weave: once the senses run, the weaver's own tracking
 	//! feed (no face on this display) wins over a one-time pin.
 	bool viewer_pinned = false;
+	//! SR_SIMULATED_VIEWER is in effect on this weaver (never with
+	//! @ref viewer_pinned): its TRACKING is the viewer. Set at weaver create.
+	bool env_viewer = false;
 #ifdef DXR_LEIA_HAS_SR_MULTI_VIEWER
 	//! #446: the MULTI_VIEWER setting's override as applied to this weaver
 	//! (leia_sr_v2_apply_multiviewer). Re-arms on a new weaver handle.
@@ -818,6 +821,7 @@ create_v2(double max_time, void *hwnd, leiasr_d3d11 &sr)
 		                                               "D3D11", &sr.presence_state);
 		leia_sr_v2_weaver_apply_tracking_policy(sr.weaver_v2, &sr.tracking_held_off, "D3D11");
 	}
+	sr.env_viewer = leia_sr_v2_env_simulated_viewer(pin_viewer, "D3D11");
 	if (!pin_viewer && !leia_sr_v2_initialize(sr.instance_v2)) {
 		// The recorder's senses belong to this instance — take them down
 		// before it, never after.
@@ -3322,8 +3326,11 @@ leiasr_d3d11_get_user_presence(struct leiasr_d3d11 *leiasr)
 		// the current weaver here, so a recreated one picks it up too.
 		const bool manual = leia_sr_v2_sync_tracking_loss_mode(w, &leiasr->loss_mode, "D3D11");
 		leia_sr_v2_sync_keep_tracking(w, &leiasr->keep_tracking, &leiasr->tracking_held_off, "D3D11");
-		return leia_sr_presence_with_weaver_mode(leia_sr_presence_load(leiasr->presence_state),
-		                                         leia_sr_v2_weaver_tracking(w), manual);
+		// SR_SIMULATED_VIEWER: the weaver's TRACKING is the test viewer
+		// (leia_sr_presence_with_weaver_viewer). Read only once READY, like w.
+		const bool env_viewer = w != nullptr && leiasr->env_viewer;
+		return leia_sr_presence_with_weaver_viewer(leia_sr_presence_load(leiasr->presence_state),
+		                                           leia_sr_v2_weaver_tracking(w), manual, env_viewer);
 	}
 #else
 	(void)leiasr;

@@ -58,9 +58,11 @@
  */
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -307,6 +309,54 @@ leia_sr_presence_with_weaver_mode(enum leia_sr_presence p, enum leia_sr_weaver_t
 	case LEIA_SR_WEAVER_TRACKING_RESTED: return LEIA_SR_PRESENCE_ABSENT;
 	default: return leia_sr_presence_with_weaver(p, w);
 	}
+}
+
+/*!
+ * Is @p text a single test viewer as SR_SIMULATED_VIEWER documents it,
+ * "x,y,z,ipd" in millimetres? As strict as SR, which ignores a malformed value
+ * and keeps the real tracker: exactly four finite numbers and nothing after
+ * them, in front of the display (z > 0), eyes more than 1 mm apart.
+ */
+static inline bool
+leia_sr_simulated_viewer_valid(const char *text)
+{
+	if (text == NULL) {
+		return false;
+	}
+	float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	const char *p = text;
+	for (int i = 0; i < 4; i++) {
+		char *end = NULL;
+		v[i] = strtof(p, &end);
+		if (end == p || *end != (i < 3 ? ',' : '\0') || !isfinite(v[i])) {
+			return false;
+		}
+		p = end + 1;
+	}
+	return v[2] > 0.0f && v[3] > 1.0f;
+}
+
+/*!
+ * @ref leia_sr_presence_with_weaver_mode for a weaver that may be weaving for
+ * the SR_SIMULATED_VIEWER test viewer. Display presence comes from the real
+ * camera, which sees nobody in an unattended test, while the weaver weaves for
+ * (and reports) the simulated pair: then the weaver's TRACKING is the viewer,
+ * or the views would be framed for the nominal viewer and woven for another.
+ * Every other weaver answer, RESTED included, folds as without it.
+ *
+ * @param env_viewer  SR_SIMULATED_VIEWER is in effect on this weaver. Never for
+ *                    a viewer the DP pinned itself: that is an untracked screen.
+ */
+static inline enum leia_sr_presence
+leia_sr_presence_with_weaver_viewer(enum leia_sr_presence p,
+                                    enum leia_sr_weaver_tracking w,
+                                    bool manual,
+                                    bool env_viewer)
+{
+	if (env_viewer && w == LEIA_SR_WEAVER_TRACKING_TRACKING) {
+		return LEIA_SR_PRESENCE_PRESENT;
+	}
+	return leia_sr_presence_with_weaver_mode(p, w, manual);
 }
 
 #ifdef __cplusplus
