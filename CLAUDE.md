@@ -296,7 +296,9 @@ Full spec:
 
 ## Testing the weave with nobody at the panel
 
-Set `SR_SIMULATED_VIEWER="x,y,z,ipd"` (millimetres; head centre + interpupillary distance, e.g. `0,0,700,63`) in the process that **creates the weaver**. SR then weaves, lens-filters and phases for those eyes exactly as if they were tracked, without changing the platform's tracking state. API form: `srWeaverSetSimulatedViewer` (`sr_weaver.h`, LeiaSR ST-5804).
+Set `SR_SIMULATED_VIEWER="x,y,z,ipd"` (millimetres; head centre + interpupillary distance, e.g. `0,0,700,63`) in the process that **creates the weaver**. SR then weaves, lens-filters and phases for those eyes exactly as if they were tracked, without changing the platform's own tracking state or presence events. API form: `srWeaverSetSimulatedViewer` (`sr_weaver.h`, LeiaSR ST-5804).
+
+Look-around follows the same viewer: while the weaver reports TRACKING, the Windows arm reports `is_tracking = true` with the simulated eyes, even when the display's camera sees nobody, so the runtime frames the views for the eyes the weave is phased for (`leia_sr_presence_with_weaver_viewer`, all four graphics APIs; the log says `look-around follows the simulated viewer` at weaver creation). Only a single `x,y,z,ipd` viewer does this. A screen where the plug-in pins its own nominal viewer (an untracked secondary screen) ignores the variable and stays untracked, and so does the 2D mode. The runtime's viewpoint ease-back then applies as for a real viewer: for tests of a still, off-axis viewer, turn it off with `DXR_LIFT_RECENTER=off` in the service's environment.
 
 Why it matters: an untracked capture is a different image (the weaver's not-tracking fallback), so anything tracking-dependent, such as a 2D-layer line at a tile edge, can vanish or turn into a darker box as soon as you step away.
 

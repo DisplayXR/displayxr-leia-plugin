@@ -86,6 +86,18 @@ enum leia_sr_weaver_tracking
 leia_sr_v2_weaver_tracking(SrWeaver weaver);
 
 /*!
+ * Does the weaver just created weave for the SR_SIMULATED_VIEWER test viewer?
+ * Call once per weaver creation and keep the answer for
+ * @ref leia_sr_presence_with_weaver_viewer: SR reads the variable at that point
+ * too. Logs one line when the variable is set.
+ *
+ * @param pinned  The DP pins its own simulated viewer on this weaver (an
+ *                untracked screen). That replaces the variable: always false.
+ */
+bool
+leia_sr_v2_env_simulated_viewer(bool pinned, const char *arm);
+
+/*!
  * One DP's MANAGED/MANUAL tracking-loss mode (the runtime's
  * set_eye_tracking_mode) and what its current weaver has actually taken.
  *

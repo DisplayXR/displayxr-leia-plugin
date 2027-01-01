@@ -259,6 +259,65 @@ test_manual_mode_weaver_state_decides(void)
 	      LEIA_SR_PRESENCE_ABSENT);
 }
 
+// SR_SIMULATED_VIEWER: the weaver weaves for a test viewer the camera cannot see.
+static void
+test_env_simulated_viewer(void)
+{
+	const enum leia_sr_presence ps[] = {LEIA_SR_PRESENCE_UNKNOWN, LEIA_SR_PRESENCE_ABSENT, LEIA_SR_PRESENCE_PRESENT};
+	const enum leia_sr_weaver_tracking ws[] = {
+	    LEIA_SR_WEAVER_TRACKING_UNKNOWN, LEIA_SR_WEAVER_TRACKING_TRACKING,    LEIA_SR_WEAVER_TRACKING_LOST,
+	    LEIA_SR_WEAVER_TRACKING_RESTED,  LEIA_SR_WEAVER_TRACKING_OUT_OF_ZONE,
+	};
+	for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); i++) {
+		const enum leia_sr_presence p = ps[i];
+		// The simulated viewer is a viewer, whatever the camera sees.
+		CHECK(leia_sr_presence_with_weaver_viewer(p, LEIA_SR_WEAVER_TRACKING_TRACKING, false, true) ==
+		      LEIA_SR_PRESENCE_PRESENT);
+		// RESTED still wins.
+		CHECK(leia_sr_presence_with_weaver_viewer(p, LEIA_SR_WEAVER_TRACKING_RESTED, false, true) ==
+		      LEIA_SR_PRESENCE_ABSENT);
+		// The other answers change nothing.
+		CHECK(leia_sr_presence_with_weaver_viewer(p, LEIA_SR_WEAVER_TRACKING_LOST, false, true) == p);
+		CHECK(leia_sr_presence_with_weaver_viewer(p, LEIA_SR_WEAVER_TRACKING_OUT_OF_ZONE, false, true) == p);
+		CHECK(leia_sr_presence_with_weaver_viewer(p, LEIA_SR_WEAVER_TRACKING_UNKNOWN, false, true) == p);
+		for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) {
+			const enum leia_sr_weaver_tracking w = ws[j];
+			// No test viewer: MANAGED is the old fold, spelled out here.
+			CHECK(leia_sr_presence_with_weaver_viewer(p, w, false, false) ==
+			      (w == LEIA_SR_WEAVER_TRACKING_RESTED ? LEIA_SR_PRESENCE_ABSENT : p));
+			// MANUAL is the same with and without one.
+			CHECK(leia_sr_presence_with_weaver_viewer(p, w, true, false) ==
+			      leia_sr_presence_with_weaver_mode(p, w, true));
+			CHECK(leia_sr_presence_with_weaver_viewer(p, w, true, true) ==
+			      leia_sr_presence_with_weaver_mode(p, w, true));
+		}
+	}
+	// Down to is_tracking: tracked; rested with a full pair; lost with nobody there.
+	CHECK(leia_sr_presence_apply(leia_sr_presence_with_weaver_viewer(LEIA_SR_PRESENCE_ABSENT,
+	                                                                 LEIA_SR_WEAVER_TRACKING_TRACKING, false, true),
+	                             true));
+	CHECK(!leia_sr_presence_apply(leia_sr_presence_with_weaver_viewer(LEIA_SR_PRESENCE_PRESENT,
+	                                                                  LEIA_SR_WEAVER_TRACKING_RESTED, false, true),
+	                              true));
+	CHECK(!leia_sr_presence_apply(leia_sr_presence_with_weaver_viewer(LEIA_SR_PRESENCE_ABSENT,
+	                                                                  LEIA_SR_WEAVER_TRACKING_LOST, false, true),
+	                              true));
+}
+
+static void
+test_simulated_viewer_text(void)
+{
+	CHECK(leia_sr_simulated_viewer_valid("0,0,700,63"));
+	CHECK(leia_sr_simulated_viewer_valid("-120.5, 40,600,63.0"));
+	const char *const bad[] = {"",         "0,0,700",     "0,0,700,63,",  "0,0,700,63 ", "0,0,700,63,1",
+	                           "0;0;700;63", "a,0,700,63", "0,,700,63",    "0,0,700,0",   "0,0,700,-63",
+	                           "0,0,0,63", "0,0,-700,63", "nan,0,700,63", "0,0,inf,63",  "0,0,700,63;0,0,600,63"};
+	CHECK(!leia_sr_simulated_viewer_valid(NULL));
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		CHECK(!leia_sr_simulated_viewer_valid(bad[i]));
+	}
+}
+
 int
 main(void)
 {
@@ -270,6 +329,8 @@ main(void)
 	test_apply_unknown_is_todays_heuristic();
 	test_rested_weaver_wins_over_presence();
 	test_manual_mode_weaver_state_decides();
+	test_env_simulated_viewer();
+	test_simulated_viewer_text();
 	if (g_failures != 0) {
 		fprintf(stderr, "test_sr_presence: %d failure(s)\n", g_failures);
 		return EXIT_FAILURE;

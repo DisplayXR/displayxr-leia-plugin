@@ -23,6 +23,8 @@
 
 #include <sr/sr_weaver.h>
 
+#include <windows.h>
+
 #include <cstdlib>
 #include <mutex>
 #include <new>
@@ -345,6 +347,30 @@ leia_sr_v2_weaver_tracking(SrWeaver weaver)
 	(void)weaver;
 	return LEIA_SR_WEAVER_TRACKING_UNKNOWN;
 #endif
+}
+
+bool
+leia_sr_v2_env_simulated_viewer(bool pinned, const char *arm)
+{
+	if (pinned) {
+		return false;
+	}
+	// The process environment block, NOT the CRT's copy: it is what SR reads.
+	char value[256] = {};
+	const DWORD n = GetEnvironmentVariableA("SR_SIMULATED_VIEWER", value, sizeof(value));
+	if (n == 0) {
+		return false;
+	}
+	if (n >= sizeof(value) || !leia_sr_simulated_viewer_valid(value)) {
+		U_LOG_W("SR %s weaver: SR_SIMULATED_VIEWER is set but is not a single \"x,y,z,ipd\" viewer (mm) - "
+		        "look-around keeps following the display's own presence",
+		        arm);
+		return false;
+	}
+	U_LOG_W("SR %s weaver: SR_SIMULATED_VIEWER=%s is set - look-around follows the simulated viewer (reported as "
+	        "tracked while the weaver says so)",
+	        arm, value);
+	return true;
 }
 
 bool
