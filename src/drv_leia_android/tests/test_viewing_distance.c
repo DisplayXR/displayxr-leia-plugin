@@ -8,6 +8,7 @@
 #include "leia_viewing_distance.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,6 +31,22 @@ put(const char *text)
 		fputs(text, f);
 		fclose(f);
 	}
+}
+
+#define WRITERS 4
+#define ROUNDS 2000
+
+// Keeps replacing the record; counts the stores and loads that failed.
+static void *
+writer(void *arg)
+{
+	const int id = *(const int *)arg;
+	long bad = 0;
+	for (int i = 0; i < ROUNDS; i++) {
+		bad += !leia_vd_store(PATH, 300.0f + (float)(10 * id + i % 7));
+		bad += leia_vd_load(PATH) == 0.0f;
+	}
+	return (void *)bad;
 }
 
 int
@@ -68,6 +85,20 @@ main(void)
 	CHECK(leia_vd_load(PATH) == 380.0f);
 	CHECK(!leia_vd_store(NULL, 380.0f));
 	CHECK(!leia_vd_store("no/such/dir/rec", 380.0f));
+
+	// Several writers at once: no store fails, and no reader finds the record
+	// missing or cut short.
+	pthread_t threads[WRITERS];
+	int ids[WRITERS];
+	for (int i = 0; i < WRITERS; i++) {
+		ids[i] = i;
+		CHECK(pthread_create(&threads[i], NULL, writer, &ids[i]) == 0);
+	}
+	for (int i = 0; i < WRITERS; i++) {
+		void *bad_count = NULL;
+		CHECK(pthread_join(threads[i], &bad_count) == 0);
+		CHECK(bad_count == NULL);
+	}
 
 	// Not a record of ours, cut short, or out of range.
 	const char *bad[] = {"", "v1", "v1 38", "v2 3800\n", "3800\n", "v1 20\n", "v1 9999999\n", "v1 38x0\n"};

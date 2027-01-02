@@ -487,7 +487,7 @@ add_executable(test_viewing_distance
     ../drv_leia_android/tests/test_viewing_distance.c
     ../drv_leia_android/leia_viewing_distance.c)
 target_include_directories(test_viewing_distance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
-target_link_libraries(test_viewing_distance PRIVATE m)
+target_link_libraries(test_viewing_distance PRIVATE m Threads::Threads)
 add_test(NAME test_viewing_distance COMMAND test_viewing_distance)
 
 # --- Host unit test: Android eye pair, the head-roll fallback's quarter turn ---
