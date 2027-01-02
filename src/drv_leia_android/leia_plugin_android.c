@@ -293,7 +293,8 @@ leia_plugin_android_get_display_info(struct xrt_plugin_instance *inst,
 	out_info->recommended_view_scale_y = LEIA_BASELINE_TILE_RATIO;
 	out_info->nominal_viewer_x_m = 0.0f;
 	out_info->nominal_viewer_y_m = 0.0f;
-	out_info->nominal_viewer_z_m = 0.50f;
+	// One value for the process (the runtime asks again at every client connect).
+	out_info->nominal_viewer_z_m = leia_cnsdk_nominal_viewing_distance_m();
 
 	// MANAGED vs MANUAL is about WHO owns the tracking-loss lifecycle, not pose
 	// injection (docs/specs/vendor/eye-tracking-modes.md). CNSDK can do both on

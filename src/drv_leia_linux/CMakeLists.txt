@@ -480,6 +480,16 @@ add_executable(test_noface_hold
 target_include_directories(test_noface_hold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
 add_test(NAME test_noface_hold COMMAND test_noface_hold)
 
+# --- Host unit test: Android nominal viewing distance, choice and record ---
+# Explicit, else calculated, else the fallback; the record survives a restart
+# and anything that is not one reads as absent.
+add_executable(test_viewing_distance
+    ../drv_leia_android/tests/test_viewing_distance.c
+    ../drv_leia_android/leia_viewing_distance.c)
+target_include_directories(test_viewing_distance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../drv_leia_android)
+target_link_libraries(test_viewing_distance PRIVATE m)
+add_test(NAME test_viewing_distance COMMAND test_viewing_distance)
+
 # --- Host unit test: Android eye pair, the head-roll fallback's quarter turn ---
 # Measured against served eye pairs per display orientation, latched after a
 # few agreeing samples, applied only in the orientation it was measured in.

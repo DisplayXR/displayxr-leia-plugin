@@ -140,6 +140,11 @@ set(DRV_LEIA_ANDROID_SOURCES
     # host-tested (tests/test_noface_hold.c, Linux CI).
     leia_noface_hold.c
     leia_noface_hold.h
+    # The nominal viewing distance: one value per process, and the record that
+    # carries the device's value to the next start. Pure C, host-tested
+    # (tests/test_viewing_distance.c, Linux CI).
+    leia_viewing_distance.c
+    leia_viewing_distance.h
     # The head-roll fallback's quarter turn, measured per orientation. Pure C,
     # host-tested (tests/test_roll_frame.c, Linux CI).
     leia_roll_frame.c
