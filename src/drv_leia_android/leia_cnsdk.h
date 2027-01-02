@@ -79,6 +79,15 @@ bool
 leia_cnsdk_get_android_panel_px(uint32_t *out_w, uint32_t *out_h, float *out_w_m, float *out_h_m);
 
 /*!
+ * The device's nominal viewing distance in metres: one value for the life of
+ * the process, the same in every orientation. Needs no CNSDK core; see
+ * leia_viewing_distance.h for where it comes from.
+ * `debug.dxr.leia.nominal_mm` overrides it, read at the first call.
+ */
+float
+leia_cnsdk_nominal_viewing_distance_m(void);
+
+/*!
  * Read all `debug.dxr.leia.*` calibration setprops and log them.
  *
  * Idempotent (cached after first call). Safe to call from the plug-in

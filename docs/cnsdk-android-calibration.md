@@ -24,6 +24,7 @@ so you can iterate without rebuilding/reinstalling the plug-in:
 | `debug.dxr.leia.face_flip_z` | 0 | Negate `out_z` in `leia_cnsdk_get_primary_face` |
 | `debug.dxr.leia.face_swap_xy` | 0 | Swap `out_x` and `out_y` (applied BEFORE the flips) |
 | `debug.dxr.leia.capture_lux` | 0 | Call `leia_core_set_face_tracking_capture_lux(core, 1)` **before** face tracking is enabled, so the value rides in the head-tracking `ClientHello` (see below) |
+| `debug.dxr.leia.nominal_mm` | unset | Nominal viewing distance reported to the runtime, in mm (100 to 3000). Read once per process, so restart the app. Unset: the value the device gave at the app's previous start, else 350 |
 
 Values: `1`/`true`/`t`/`yes`/`y` → enabled; anything else → disabled.
 

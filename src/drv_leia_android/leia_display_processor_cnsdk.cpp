@@ -79,9 +79,10 @@ constexpr uint32_t kDefaultDisplayPixelW = 2560;
 constexpr uint32_t kDefaultDisplayPixelH = 1600;
 
 // Hardcoded IPD-only eye positions. Origin = display center; z is
-// toward the user. 65 mm IPD, ~50 cm viewing distance.
+// toward the user. 65 mm IPD, at the nominal viewing distance reported to the
+// runtime (leia_cnsdk_nominal_viewing_distance_m): a camera rig puts its
+// camera there, so an untracked viewer anywhere else would move the picture.
 constexpr float kIpdHalfM       = 0.0325f;
-constexpr float kEyeViewerDistM = 0.5f;
 
 /*
  * Frames in flight (runtime#2905). The runtime's XR_DXR_weave engine keeps up to
@@ -3418,7 +3419,7 @@ get_predicted_eye_positions_ipd(struct xrt_display_processor *xdp,
 	bool have_pair = false;
 	float l[3] = {0, 0, 0};
 	float r[3] = {0, 0, 0};
-	float fx = 0.0f, fy = 0.0f, fz = kEyeViewerDistM;
+	float fx = 0.0f, fy = 0.0f, fz = leia_cnsdk_nominal_viewing_distance_m();
 
 	// One query for the pair, else the face point. It holds a "nobody" answer
 	// for about one tracker frame, so the several calls the runtime makes per

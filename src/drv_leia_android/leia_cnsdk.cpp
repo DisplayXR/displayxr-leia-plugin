@@ -16,6 +16,7 @@
 #include "leia_stereo_camera_android.h"
 #include "leia_stereo_camera_android_calib.h"
 #include "leia_stereo_camera_android_user_calib.h"
+#include "leia_viewing_distance.h"
 
 #include "util/u_logging.h"
 #include "os/os_time.h"
@@ -1279,6 +1280,43 @@ tracking_rest_tick(struct leia_cnsdk *cnsdk, int64_t now_ns)
 	return true;
 }
 
+/*
+ * The nominal viewing distance (leia_viewing_distance.h).
+ */
+
+std::once_flag g_vd_once;
+float g_vd_mm = LEIA_VD_FALLBACK_MM; //!< this process's value, set once
+std::string g_vd_path;               //!< the record; empty when the files directory is unknown
+
+/*!
+ * Worker, core initialized: store the device's distance for the app's next
+ * start. This process keeps the value it began with.
+ */
+void
+store_viewing_distance(struct leia_core *core)
+{
+	(void)leia_cnsdk_nominal_viewing_distance_m(); // resolves the path, if nobody asked yet
+
+	// The display config's own value or the calculated one, chosen by the SDK:
+	// a newer CNSDK only, so looked up at run time. An older service behind a
+	// newer loader answers false.
+	using get_nominal_fn = leia_bool (*)(struct leia_core *, float *);
+	const auto get_nominal =
+	    reinterpret_cast<get_nominal_fn>(cnsdk_sym("leia_core_get_nominal_viewing_distance"));
+	float explicit_mm = 0.0f;
+	if (get_nominal == nullptr || !get_nominal(core, &explicit_mm)) {
+		explicit_mm = 0.0f;
+	}
+	float calculated_mm = 0.0f;
+	if (!leia_core_get_viewing_distance(core, LEIA_VD_EYE_DISTANCE_MM, &calculated_mm)) {
+		calculated_mm = 0.0f;
+	}
+	const float mm = leia_vd_from_sdk(explicit_mm, calculated_mm);
+	const bool stored = mm > 0.0f && leia_vd_store(g_vd_path.c_str(), mm);
+	U_LOG_W("nominal viewing distance: this process uses %.1f mm; the device says %.1f mm (%s), %s", g_vd_mm, mm,
+	        explicit_mm > 0.0f ? "nominal getter" : "calculated", stored ? "stored for the next start" : "NOT stored");
+}
+
 void
 face_tracking_worker(struct leia_cnsdk *cnsdk)
 {
@@ -1446,6 +1484,7 @@ face_tracking_worker(struct leia_cnsdk *cnsdk)
 		}
 		snapshot_stereo_calibrations(cfg);
 		leia_device_config_release(cfg);
+		store_viewing_distance(cnsdk->core);
 		cnsdk->display_metrics_cached.store(true, std::memory_order_release);
 		DXR_HW_DBG("worker: natural_orientation=%d", natural_ori);
 		DXR_HW_DBG("worker: cached metrics: panel=%ux%u px, view(tile)=%ux%u px, "
@@ -2594,6 +2633,78 @@ leia_cnsdk_get_android_panel_px(uint32_t *out_w, uint32_t *out_h, float *out_w_m
 	void *ctx = g_host_get_android_activity != nullptr ? g_host_get_android_activity()
 	                                                   : android_globals_get_activity();
 	return android_panel_px((JavaVM *)vm, (jobject)ctx, out_w, out_h, out_w_m, out_h_m);
+}
+
+/*!
+ * The host process's own files directory (Context.getFilesDir()), "" when it
+ * cannot be determined. Attaches the calling thread for the call if needed.
+ */
+static std::string
+android_files_dir(JavaVM *vm, jobject ctx)
+{
+	std::string dir;
+	if (vm == nullptr || ctx == nullptr) {
+		return dir;
+	}
+	JNIEnv *env = nullptr;
+	bool attached = false;
+	if (vm->GetEnv((void **)&env, JNI_VERSION_1_6) != JNI_OK || env == nullptr) {
+		if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
+			return dir;
+		}
+		attached = true;
+	}
+	if (env->PushLocalFrame(8) == 0) {
+		jclass ctx_cls = env->GetObjectClass(ctx);
+		jmethodID get_files = env->GetMethodID(ctx_cls, "getFilesDir", "()Ljava/io/File;");
+		jobject file = get_files != nullptr ? env->CallObjectMethod(ctx, get_files) : nullptr;
+		if (file != nullptr && !env->ExceptionCheck()) {
+			jmethodID get_path =
+			    env->GetMethodID(env->GetObjectClass(file), "getAbsolutePath", "()Ljava/lang/String;");
+			jstring path = get_path != nullptr ? (jstring)env->CallObjectMethod(file, get_path) : nullptr;
+			if (path != nullptr && !env->ExceptionCheck()) {
+				const char *c = env->GetStringUTFChars(path, nullptr);
+				if (c != nullptr) {
+					dir = c;
+					env->ReleaseStringUTFChars(path, c);
+				}
+			}
+		}
+		if (env->ExceptionCheck()) {
+			env->ExceptionClear();
+		}
+		env->PopLocalFrame(nullptr);
+	}
+	if (attached) {
+		vm->DetachCurrentThread();
+	}
+	return dir;
+}
+
+extern "C" float
+leia_cnsdk_nominal_viewing_distance_m(void)
+{
+	std::call_once(g_vd_once, []() {
+		void *vm = g_host_get_android_vm != nullptr ? g_host_get_android_vm() : (void *)android_globals_get_vm();
+		void *ctx = g_host_get_android_activity != nullptr ? g_host_get_android_activity()
+		                                                   : android_globals_get_activity();
+		const std::string dir = android_files_dir((JavaVM *)vm, (jobject)ctx);
+		if (!dir.empty()) {
+			g_vd_path = dir + "/" LEIA_VD_RECORD_NAME;
+		}
+		char prop[PROP_VALUE_MAX] = {0};
+		float override_mm = 0.0f;
+		if (__system_property_get("debug.dxr.leia.nominal_mm", prop) > 0) {
+			override_mm = (float)atof(prop);
+		}
+		const float stored_mm = leia_vd_load(g_vd_path.c_str());
+		g_vd_mm = leia_vd_choose(override_mm, stored_mm);
+		U_LOG_W("nominal viewing distance: %.1f mm for this process (%s)", g_vd_mm,
+		        leia_vd_valid(override_mm) ? "debug.dxr.leia.nominal_mm"
+		        : stored_mm > 0.0f         ? "stored by the previous start"
+		                                   : "fallback, nothing stored yet");
+	});
+	return g_vd_mm / 1000.0f;
 }
 
 
